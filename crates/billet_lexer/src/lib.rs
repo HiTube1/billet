@@ -885,4 +885,19 @@ mod tests {
             vec![TokenKind::LdVol, TokenKind::StVol, TokenKind::Eof]
         );
     }
+
+    #[test]
+    fn rejects_unicode_surrogates_and_out_of_range_escapes() {
+        let (_, d1) = lex_src(br#"val a = "\u{D800}""#);
+        assert!(d1.has_errors(), "UTF-16 surrogate \\u{{D800}} must fail");
+        assert!(d1.items().iter().any(|d| d.code == "E0005"));
+
+        let (_, d2) = lex_src(br#"val b = "\u{DFFF}""#);
+        assert!(d2.has_errors(), "UTF-16 surrogate \\u{{DFFF}} must fail");
+        assert!(d2.items().iter().any(|d| d.code == "E0005"));
+
+        let (_, d3) = lex_src(br#"val c = "\u{110000}""#);
+        assert!(d3.has_errors(), "out-of-range \\u{{110000}} must fail");
+        assert!(d3.items().iter().any(|d| d.code == "E0005"));
+    }
 }

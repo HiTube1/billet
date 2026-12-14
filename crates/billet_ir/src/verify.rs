@@ -101,11 +101,16 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
                         return Err(err("0-byte Memzero is forbidden".into()));
                     }
                 }
-                IrOp::BinOp { lhs, rhs, .. } => {
+                IrOp::BinOp {
+                    lhs, rhs, width, ..
+                } => {
                     check_vreg(lhs)?;
                     check_vreg(rhs)?;
+                    if !matches!(width, 1 | 2 | 4 | 8) {
+                        return Err(err(format!("invalid binop width {width}")));
+                    }
                 }
-                IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => {
+                IrOp::Unary { src, .. } | IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
                     check_vreg(src)?;
                 }
                 IrOp::BoundsCheck { idx, len } => {

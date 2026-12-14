@@ -1,9 +1,11 @@
 pub mod encode;
+pub mod fmt_asm;
 pub mod regalloc;
 pub mod runtime;
 
 use billet_ir::{
-    BlockId, IrBinOp, IrFunc, IrInst, IrOp, IrUnaryOp, SysCallKind, Terminator, VReg, VerifiedIr,
+    BlockId, FloatCastKind, IrBinOp, IrFunc, IrInst, IrOp, IrUnaryOp, SysCallKind, Terminator,
+    VReg, VerifiedIr,
 };
 use billet_sema::ty::{align_up, PassMode};
 use encode::{CondCode, Encoder, Reg};
@@ -47,6 +49,13 @@ pub struct Reloc {
     pub kind: RelocKind,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UnwindOp {
+    PushNonvol { prolog_off: u8, reg: Reg },
+    SetFpreg { prolog_off: u8 },
+    Alloc { prolog_off: u8, size: u32 },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnwindRecord {
     pub start: u32,
@@ -54,6 +63,7 @@ pub struct UnwindRecord {
     pub prolog_size: u8,
     pub stack_alloc: u32,
     pub saved_regs: Vec<Reg>,
+    pub ops: Vec<UnwindOp>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,15 +211,35 @@ fn compile_func(
         .unwrap_or(saved_bytes.saturating_add(needed_below_saved));
     let sub_rsp = total_frame.saturating_sub(saved_bytes);
 
-    // Emit prologue
+    // Emit prologue and record exact Win64 UNWIND_CODE offsets
+    let mut unwind_ops: Vec<UnwindOp> = Vec::new();
+    let prolog_off = |pos: usize| -> u8 {
+        u8::try_from(
+            u32::try_from(pos)
+                .unwrap_or(fn_start)
+                .saturating_sub(fn_start),
+        )
+        .unwrap_or(255)
+    };
     enc.push_r64(Reg::Rbp);
+    unwind_ops.push(UnwindOp::PushNonvol {
+        prolog_off: prolog_off(enc.pos()),
+        reg: Reg::Rbp,
+    });
     enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
+    unwind_ops.push(UnwindOp::SetFpreg {
+        prolog_off: prolog_off(enc.pos()),
+    });
     for &r in &saved_regs {
         enc.push_r64(r);
+        unwind_ops.push(UnwindOp::PushNonvol {
+            prolog_off: prolog_off(enc.pos()),
+            reg: r,
+        });
     }
 
     if target == Target::Win64 && sub_rsp >= 4096 {
-        // Win64 _chkstk 4096-byte page-probe loop
+        // Win64 _chkstk 4096-byte page-probe loop (including final remainder page probe!)
         let frame_i64 = i64::try_from(sub_rsp).map_err(|_| "frame too large".to_owned())?;
         enc.mov_r64_imm64(Reg::Rax, frame_i64);
         let probe_loop = enc.pos();
@@ -223,9 +253,18 @@ fn compile_func(
         let probe_done = enc.pos();
         enc.patch_rel32_local(jbe_done, probe_done)?;
         enc.sub_r64_r64(Reg::Rsp, Reg::Rax);
+        enc.test_mem_r64(Reg::Rsp, 0, Reg::Rax);
+        unwind_ops.push(UnwindOp::Alloc {
+            prolog_off: prolog_off(enc.pos()),
+            size: u32::try_from(sub_rsp).unwrap_or(0),
+        });
     } else if sub_rsp > 0 {
         let sub_i32 = i32::try_from(sub_rsp).map_err(|_| "frame too large".to_owned())?;
         enc.sub_r64_imm32(Reg::Rsp, sub_i32);
+        unwind_ops.push(UnwindOp::Alloc {
+            prolog_off: prolog_off(enc.pos()),
+            size: u32::try_from(sub_rsp).unwrap_or(0),
+        });
     }
     let prolog_end = u32::try_from(enc.pos()).unwrap_or(fn_start);
 
@@ -335,6 +374,7 @@ fn compile_func(
             prolog_size: u8::try_from(prolog_end.saturating_sub(fn_start)).unwrap_or(0),
             stack_alloc: u32::try_from(sub_rsp).unwrap_or(0),
             saved_regs: uw_regs,
+            ops: unwind_ops,
         });
     }
 
@@ -476,6 +516,106 @@ fn emit_inst(
                     enc.setcc_al(CondCode::E);
                     enc.movzx_r64_r8(Reg::Rax, Reg::Rax);
                 }
+                IrUnaryOp::F32Neg => {
+                    enc.mov_r64_imm64(Reg::R10, 0x8000_0000_i64);
+                    enc.xor_r64_r64(Reg::Rax, Reg::R10);
+                }
+                IrUnaryOp::F64Neg => {
+                    enc.mov_r64_imm64(Reg::R10, i64::MIN);
+                    enc.xor_r64_r64(Reg::Rax, Reg::R10);
+                }
+            }
+            if let Some(d) = inst.dst {
+                store_vreg(enc, alloc, d, Reg::Rax);
+            }
+        }
+        IrOp::FloatCast { src, kind } => {
+            load_vreg(enc, alloc, src, Reg::Rax);
+            match kind {
+                FloatCastKind::SIntToF32 => {
+                    enc.cvtsi2ss_xmm_r64(0, Reg::Rax);
+                    enc.movd_r32_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::UIntToF32 => {
+                    enc.test_r64_r64(Reg::Rax, Reg::Rax);
+                    let js_big = enc.jcc_rel32(CondCode::L);
+                    enc.cvtsi2ss_xmm_r64(0, Reg::Rax);
+                    let jmp_done = enc.jmp_rel32();
+                    let big = enc.pos();
+                    enc.patch_rel32_local(js_big, big)?;
+                    enc.mov_r64_r64(Reg::R10, Reg::Rax);
+                    enc.mov_r32_imm32(Reg::Rcx, 1);
+                    enc.shr_r64_cl(Reg::Rax);
+                    enc.and_r64_imm32(Reg::R10, 1);
+                    enc.or_r64_r64(Reg::Rax, Reg::R10);
+                    enc.cvtsi2ss_xmm_r64(0, Reg::Rax);
+                    enc.addss(0, 0);
+                    let done = enc.pos();
+                    enc.patch_rel32_local(jmp_done, done)?;
+                    enc.movd_r32_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::SIntToF64 => {
+                    enc.cvtsi2sd_xmm_r64(0, Reg::Rax);
+                    enc.movq_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::UIntToF64 => {
+                    enc.test_r64_r64(Reg::Rax, Reg::Rax);
+                    let js_big = enc.jcc_rel32(CondCode::L);
+                    enc.cvtsi2sd_xmm_r64(0, Reg::Rax);
+                    let jmp_done = enc.jmp_rel32();
+                    let big = enc.pos();
+                    enc.patch_rel32_local(js_big, big)?;
+                    enc.mov_r64_r64(Reg::R10, Reg::Rax);
+                    enc.mov_r32_imm32(Reg::Rcx, 1);
+                    enc.shr_r64_cl(Reg::Rax);
+                    enc.and_r64_imm32(Reg::R10, 1);
+                    enc.or_r64_r64(Reg::Rax, Reg::R10);
+                    enc.cvtsi2sd_xmm_r64(0, Reg::Rax);
+                    enc.addsd(0, 0);
+                    let done = enc.pos();
+                    enc.patch_rel32_local(jmp_done, done)?;
+                    enc.movq_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::F32ToSInt => {
+                    enc.movd_xmm_r32(0, Reg::Rax);
+                    enc.cvttss2si_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::F32ToUInt => {
+                    enc.movd_xmm_r32(0, Reg::Rax);
+                    enc.cvtss2sd(0, 0);
+                    enc.cvttsd2si_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::F64ToSInt => {
+                    enc.movq_xmm_r64(0, Reg::Rax);
+                    enc.cvttsd2si_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::F64ToUInt => {
+                    enc.movq_xmm_r64(0, Reg::Rax);
+                    enc.mov_r64_imm64(Reg::R10, 0x43E0_0000_0000_0000_i64); // 2^63
+                    enc.movq_xmm_r64(1, Reg::R10);
+                    enc.ucomisd(0, 1);
+                    let jae_big = enc.jcc_rel32(CondCode::Ae);
+                    enc.cvttsd2si_r64_xmm(Reg::Rax, 0);
+                    let jmp_done = enc.jmp_rel32();
+                    let big = enc.pos();
+                    enc.patch_rel32_local(jae_big, big)?;
+                    enc.subsd(0, 1);
+                    enc.cvttsd2si_r64_xmm(Reg::Rax, 0);
+                    enc.mov_r64_imm64(Reg::R10, i64::MIN);
+                    enc.xor_r64_r64(Reg::Rax, Reg::R10);
+                    let done = enc.pos();
+                    enc.patch_rel32_local(jmp_done, done)?;
+                }
+                FloatCastKind::F32ToF64 => {
+                    enc.movd_xmm_r32(0, Reg::Rax);
+                    enc.cvtss2sd(0, 0);
+                    enc.movq_r64_xmm(Reg::Rax, 0);
+                }
+                FloatCastKind::F64ToF32 => {
+                    enc.movq_xmm_r64(0, Reg::Rax);
+                    enc.cvtsd2ss(0, 0);
+                    enc.movd_r32_xmm(Reg::Rax, 0);
+                }
             }
             if let Some(d) = inst.dst {
                 store_vreg(enc, alloc, d, Reg::Rax);
@@ -510,13 +650,18 @@ fn emit_inst(
             relocs.push(Reloc {
                 patch_off: u32::try_from(p).unwrap_or(0),
                 kind: RelocKind::TextRel32 {
-                    target_sym: "__billet_trap_abort".into(),
+                    target_sym: "__billet_trap_bounds".into(),
                 },
             });
             let ok_pos = enc.pos();
             enc.patch_rel32_local(jb_ok, ok_pos)?;
         }
-        IrOp::BinOp { op, lhs, rhs } => {
+        IrOp::BinOp {
+            op,
+            lhs,
+            rhs,
+            width,
+        } => {
             load_vreg(enc, alloc, lhs, Reg::Rax);
             load_vreg(enc, alloc, rhs, Reg::R10);
             match op {
@@ -526,34 +671,51 @@ fn emit_inst(
                 IrBinOp::BitAnd => enc.and_r64_r64(Reg::Rax, Reg::R10),
                 IrBinOp::BitOr => enc.or_r64_r64(Reg::Rax, Reg::R10),
                 IrBinOp::BitXor => enc.xor_r64_r64(Reg::Rax, Reg::R10),
-                IrBinOp::Shl => {
+                IrBinOp::Shl | IrBinOp::LShr | IrBinOp::AShr => {
+                    let bit_width = i32::from(width).saturating_mul(8);
+                    enc.cmp_r64_imm32(Reg::R10, bit_width);
+                    let jb_ok = enc.jcc_rel32(CondCode::B);
+                    let p = enc.call_rel32();
+                    relocs.push(Reloc {
+                        patch_off: u32::try_from(p).unwrap_or(0),
+                        kind: RelocKind::TextRel32 {
+                            target_sym: "__billet_trap_shift_oob".into(),
+                        },
+                    });
+                    let ok = enc.pos();
+                    enc.patch_rel32_local(jb_ok, ok)?;
                     enc.mov_r64_r64(Reg::Rcx, Reg::R10);
-                    enc.shl_r64_cl(Reg::Rax);
-                }
-                IrBinOp::LShr => {
-                    enc.mov_r64_r64(Reg::Rcx, Reg::R10);
-                    enc.shr_r64_cl(Reg::Rax);
-                }
-                IrBinOp::AShr => {
-                    enc.mov_r64_r64(Reg::Rcx, Reg::R10);
-                    enc.sar_r64_cl(Reg::Rax);
+                    match op {
+                        IrBinOp::Shl => enc.shl_r64_cl(Reg::Rax),
+                        IrBinOp::LShr => enc.shr_r64_cl(Reg::Rax),
+                        IrBinOp::AShr => enc.sar_r64_cl(Reg::Rax),
+                        _ => unreachable!(),
+                    }
                 }
                 IrBinOp::SDiv | IrBinOp::SMod => {
-                    // Guard against divisor == 0 AND i64::MIN / -1
+                    // Guard against divisor == 0 AND i64::MIN / -1 with distinct trap messages
                     enc.test_r64_r64(Reg::R10, Reg::R10);
-                    let jz_trap = enc.jcc_rel32(CondCode::E);
+                    let jne_nz = enc.jcc_rel32(CondCode::Ne);
+                    let p0 = enc.call_rel32();
+                    relocs.push(Reloc {
+                        patch_off: u32::try_from(p0).unwrap_or(0),
+                        kind: RelocKind::TextRel32 {
+                            target_sym: "__billet_trap_div_zero".into(),
+                        },
+                    });
+                    let nz_pos = enc.pos();
+                    enc.patch_rel32_local(jne_nz, nz_pos)?;
+
                     enc.cmp_r64_imm32(Reg::R10, -1);
                     let jne_ok = enc.jcc_rel32(CondCode::Ne);
                     enc.mov_r64_imm64(Reg::R11, i64::MIN);
                     enc.cmp_r64_r64(Reg::Rax, Reg::R11);
                     let jne_ok2 = enc.jcc_rel32(CondCode::Ne);
-                    let trap_pos = enc.pos();
-                    enc.patch_rel32_local(jz_trap, trap_pos)?;
-                    let p = enc.call_rel32();
+                    let p1 = enc.call_rel32();
                     relocs.push(Reloc {
-                        patch_off: u32::try_from(p).unwrap_or(0),
+                        patch_off: u32::try_from(p1).unwrap_or(0),
                         kind: RelocKind::TextRel32 {
-                            target_sym: "__billet_trap_abort".into(),
+                            target_sym: "__billet_trap_div_overflow".into(),
                         },
                     });
                     let div_ok = enc.pos();
@@ -572,7 +734,7 @@ fn emit_inst(
                     relocs.push(Reloc {
                         patch_off: u32::try_from(p).unwrap_or(0),
                         kind: RelocKind::TextRel32 {
-                            target_sym: "__billet_trap_abort".into(),
+                            target_sym: "__billet_trap_div_zero".into(),
                         },
                     });
                     let div_ok = enc.pos();
@@ -608,6 +770,112 @@ fn emit_inst(
                         _ => unreachable!(),
                     };
                     enc.setcc_al(cc);
+                    enc.movzx_r64_r8(Reg::Rax, Reg::Rax);
+                }
+                IrBinOp::F32Add | IrBinOp::F32Sub | IrBinOp::F32Mul | IrBinOp::F32Div => {
+                    enc.movd_xmm_r32(0, Reg::Rax);
+                    enc.movd_xmm_r32(1, Reg::R10);
+                    match op {
+                        IrBinOp::F32Add => enc.addss(0, 1),
+                        IrBinOp::F32Sub => enc.subss(0, 1),
+                        IrBinOp::F32Mul => enc.mulss(0, 1),
+                        IrBinOp::F32Div => enc.divss(0, 1),
+                        _ => unreachable!(),
+                    }
+                    enc.movd_r32_xmm(Reg::Rax, 0);
+                }
+                IrBinOp::F64Add | IrBinOp::F64Sub | IrBinOp::F64Mul | IrBinOp::F64Div => {
+                    enc.movq_xmm_r64(0, Reg::Rax);
+                    enc.movq_xmm_r64(1, Reg::R10);
+                    match op {
+                        IrBinOp::F64Add => enc.addsd(0, 1),
+                        IrBinOp::F64Sub => enc.subsd(0, 1),
+                        IrBinOp::F64Mul => enc.mulsd(0, 1),
+                        IrBinOp::F64Div => enc.divsd(0, 1),
+                        _ => unreachable!(),
+                    }
+                    enc.movq_r64_xmm(Reg::Rax, 0);
+                }
+                IrBinOp::F32Eq
+                | IrBinOp::F32Ne
+                | IrBinOp::F32Lt
+                | IrBinOp::F32Le
+                | IrBinOp::F32Gt
+                | IrBinOp::F32Ge => {
+                    enc.movd_xmm_r32(0, Reg::Rax);
+                    enc.movd_xmm_r32(1, Reg::R10);
+                    match op {
+                        IrBinOp::F32Eq => {
+                            enc.ucomiss(0, 1);
+                            enc.setcc_al(CondCode::E);
+                            enc.setcc_cl(CondCode::Np);
+                            enc.and_al_cl();
+                        }
+                        IrBinOp::F32Ne => {
+                            enc.ucomiss(0, 1);
+                            enc.setcc_al(CondCode::Ne);
+                            enc.setcc_cl(CondCode::P);
+                            enc.or_al_cl();
+                        }
+                        IrBinOp::F32Gt => {
+                            enc.ucomiss(0, 1);
+                            enc.setcc_al(CondCode::A);
+                        }
+                        IrBinOp::F32Ge => {
+                            enc.ucomiss(0, 1);
+                            enc.setcc_al(CondCode::Ae);
+                        }
+                        IrBinOp::F32Lt => {
+                            enc.ucomiss(1, 0);
+                            enc.setcc_al(CondCode::A);
+                        }
+                        IrBinOp::F32Le => {
+                            enc.ucomiss(1, 0);
+                            enc.setcc_al(CondCode::Ae);
+                        }
+                        _ => unreachable!(),
+                    }
+                    enc.movzx_r64_r8(Reg::Rax, Reg::Rax);
+                }
+                IrBinOp::F64Eq
+                | IrBinOp::F64Ne
+                | IrBinOp::F64Lt
+                | IrBinOp::F64Le
+                | IrBinOp::F64Gt
+                | IrBinOp::F64Ge => {
+                    enc.movq_xmm_r64(0, Reg::Rax);
+                    enc.movq_xmm_r64(1, Reg::R10);
+                    match op {
+                        IrBinOp::F64Eq => {
+                            enc.ucomisd(0, 1);
+                            enc.setcc_al(CondCode::E);
+                            enc.setcc_cl(CondCode::Np);
+                            enc.and_al_cl();
+                        }
+                        IrBinOp::F64Ne => {
+                            enc.ucomisd(0, 1);
+                            enc.setcc_al(CondCode::Ne);
+                            enc.setcc_cl(CondCode::P);
+                            enc.or_al_cl();
+                        }
+                        IrBinOp::F64Gt => {
+                            enc.ucomisd(0, 1);
+                            enc.setcc_al(CondCode::A);
+                        }
+                        IrBinOp::F64Ge => {
+                            enc.ucomisd(0, 1);
+                            enc.setcc_al(CondCode::Ae);
+                        }
+                        IrBinOp::F64Lt => {
+                            enc.ucomisd(1, 0);
+                            enc.setcc_al(CondCode::A);
+                        }
+                        IrBinOp::F64Le => {
+                            enc.ucomisd(1, 0);
+                            enc.setcc_al(CondCode::Ae);
+                        }
+                        _ => unreachable!(),
+                    }
                     enc.movzx_r64_r8(Reg::Rax, Reg::Rax);
                 }
             }
@@ -668,6 +936,18 @@ fn emit_inst(
                         }
                     }
                     "__billet_write_int"
+                }
+                SysCallKind::IoWriteFloat { stderr, is_f32 } => {
+                    if let (Some(&r0), Some(&r1), Some(&r2)) =
+                        (arg_regs.first(), arg_regs.get(1), arg_regs.get(2))
+                    {
+                        enc.mov_r32_imm32(r0, u32::from(stderr));
+                        enc.mov_r32_imm32(r1, u32::from(is_f32));
+                        if let Some(&val) = args.first() {
+                            load_vreg(enc, alloc, val, r2);
+                        }
+                    }
+                    "__billet_write_float"
                 }
                 SysCallKind::IoWriteBool { stderr } => {
                     if let (Some(&r0), Some(&r1)) = (arg_regs.first(), arg_regs.get(1)) {

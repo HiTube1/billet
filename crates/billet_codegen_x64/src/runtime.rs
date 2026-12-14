@@ -1,24 +1,64 @@
 use crate::encode::{CondCode, Encoder, Reg};
-use crate::{Reloc, RelocKind, Target, UnwindRecord};
+use crate::{Reloc, RelocKind, Target, UnwindOp, UnwindRecord};
 use std::collections::BTreeMap;
 
 pub struct RuntimeRodata {
     pub true_off: u32,
     pub false_off: u32,
     pub nl_off: u32,
+    pub nan_off: u32,
+    pub inf_off: u32,
+    pub minus_off: u32,
+    pub dot_off: u32,
+    pub trap_div_zero: (u32, u32),
+    pub trap_div_overflow: (u32, u32),
+    pub trap_bounds: (u32, u32),
+    pub trap_shift_oob: (u32, u32),
+    pub trap_abort: (u32, u32),
+}
+
+fn push_rodata(rodata: &mut Vec<u8>, s: &[u8]) -> (u32, u32) {
+    let off = u32::try_from(rodata.len()).unwrap_or(0);
+    rodata.extend_from_slice(s);
+    let len = u32::try_from(s.len()).unwrap_or(0);
+    (off, len)
 }
 
 pub fn emit_runtime_rodata(rodata: &mut Vec<u8>) -> RuntimeRodata {
-    let true_off = u32::try_from(rodata.len()).unwrap_or(0);
-    rodata.extend_from_slice(b"true");
-    let false_off = u32::try_from(rodata.len()).unwrap_or(0);
-    rodata.extend_from_slice(b"false");
-    let nl_off = u32::try_from(rodata.len()).unwrap_or(0);
-    rodata.extend_from_slice(b"\n");
+    let (true_off, _) = push_rodata(rodata, b"true");
+    let (false_off, _) = push_rodata(rodata, b"false");
+    let (nl_off, _) = push_rodata(rodata, b"\n");
+    let (nan_off, _) = push_rodata(rodata, b"NaN");
+    let (inf_off, _) = push_rodata(rodata, b"Inf");
+    let (minus_off, _) = push_rodata(rodata, b"-");
+    let (dot_off, _) = push_rodata(rodata, b".");
+    let trap_div_zero = push_rodata(
+        rodata,
+        b"billet runtime trap: integer division or modulo by zero\n",
+    );
+    let trap_div_overflow = push_rodata(
+        rodata,
+        b"billet runtime trap: signed integer division overflow (i64::MIN / -1)\n",
+    );
+    let trap_bounds = push_rodata(rodata, b"billet runtime trap: slice index out of bounds\n");
+    let trap_shift_oob = push_rodata(
+        rodata,
+        b"billet runtime trap: shift count out of range (>= bit width)\n",
+    );
+    let trap_abort = push_rodata(rodata, b"billet runtime trap: explicit trap\n");
     RuntimeRodata {
         true_off,
         false_off,
         nl_off,
+        nan_off,
+        inf_off,
+        minus_off,
+        dot_off,
+        trap_div_zero,
+        trap_div_overflow,
+        trap_bounds,
+        trap_shift_oob,
+        trap_abort,
     }
 }
 
@@ -33,10 +73,50 @@ pub fn emit_runtime_helpers(
 ) -> Result<(), String> {
     emit_start(target, enc, symbols, relocs, entry_fn_name)?;
     emit_os_exit(target, enc, symbols, relocs);
-    emit_trap_abort(target, enc, symbols, relocs);
+    emit_trap_helper(
+        target,
+        enc,
+        symbols,
+        relocs,
+        "__billet_trap_abort",
+        rt_ro.trap_abort,
+    );
+    emit_trap_helper(
+        target,
+        enc,
+        symbols,
+        relocs,
+        "__billet_trap_div_zero",
+        rt_ro.trap_div_zero,
+    );
+    emit_trap_helper(
+        target,
+        enc,
+        symbols,
+        relocs,
+        "__billet_trap_div_overflow",
+        rt_ro.trap_div_overflow,
+    );
+    emit_trap_helper(
+        target,
+        enc,
+        symbols,
+        relocs,
+        "__billet_trap_bounds",
+        rt_ro.trap_bounds,
+    );
+    emit_trap_helper(
+        target,
+        enc,
+        symbols,
+        relocs,
+        "__billet_trap_shift_oob",
+        rt_ro.trap_shift_oob,
+    );
     emit_write_bytes(target, enc, symbols, relocs, pdata)?;
     emit_read_bytes(target, enc, symbols, relocs, pdata)?;
     emit_write_int(target, enc, symbols, relocs, pdata)?;
+    emit_write_float(target, enc, symbols, relocs, pdata, rt_ro)?;
     emit_write_bool(target, enc, symbols, relocs, rt_ro);
     emit_write_newline(target, enc, symbols, relocs, rt_ro);
     emit_mem_zero(target, enc, symbols)?;
@@ -125,16 +205,41 @@ fn emit_os_exit(
     }
 }
 
-fn emit_trap_abort(
+fn emit_trap_helper(
     target: Target,
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
+    sym_name: &str,
+    msg: (u32, u32),
 ) {
-    symbols.insert("__billet_trap_abort".into(), sym_pos(enc));
-    match target {
+    symbols.insert(sym_name.to_owned(), sym_pos(enc));
+    let (a0, a1, a2) = match target {
         Target::Win64 => {
             enc.sub_r64_imm32(Reg::Rsp, 40);
+            (Reg::Rcx, Reg::Rdx, Reg::R8)
+        }
+        Target::LinuxX64 => {
+            enc.and_r64_imm32(Reg::Rsp, -16);
+            (Reg::Rdi, Reg::Rsi, Reg::Rdx)
+        }
+    };
+    enc.mov_r32_imm32(a0, 1); // stderr = true
+    let p_msg = enc.lea_r64_rip_rel32(a1);
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_msg).unwrap_or(0),
+        kind: RelocKind::RodataRipRel32 { rodata_off: msg.0 },
+    });
+    enc.mov_r32_imm32(a2, msg.1);
+    let p_wr = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wr).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+    match target {
+        Target::Win64 => {
             enc.mov_r32_imm32(Reg::Rcx, 101);
             let patch = enc.call_rip_rel32();
             relocs.push(Reloc {
@@ -167,12 +272,37 @@ fn emit_write_bytes(
     match target {
         Target::Win64 => {
             // rcx = is_stderr, rdx = ptr, r8 = len
+            let mut ops = Vec::new();
             enc.push_r64(Reg::Rbp);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::Rbp,
+            });
             enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
+            ops.push(UnwindOp::SetFpreg {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+            });
             enc.push_r64(Reg::R12);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::R12,
+            });
             enc.push_r64(Reg::R13);
-            enc.sub_r64_imm32(Reg::Rsp, 64);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::R13,
+            });
+            enc.push_r64(Reg::R14);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::R14,
+            });
+            enc.sub_r64_imm32(Reg::Rsp, 72); // 3*8 + 72 = 96 (16B aligned)
             let prolog_end = sym_pos(enc);
+            ops.push(UnwindOp::Alloc {
+                prolog_off: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(255),
+                size: 72,
+            });
 
             enc.mov_r64_r64(Reg::R12, Reg::Rdx);
             enc.mov_r64_r64(Reg::R13, Reg::R8);
@@ -194,12 +324,16 @@ fn emit_write_bytes(
                     func: "GetStdHandle".into(),
                 },
             });
+            enc.mov_r64_r64(Reg::R14, Reg::Rax); // handle
 
-            enc.mov_r64_r64(Reg::Rcx, Reg::Rax);
+            // Loop to handle short writes cleanly
+            let write_loop = enc.pos();
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            enc.mov_mem_r64(Reg::Rbp, -32, Reg::Rax); // written = 0
+            enc.mov_r64_r64(Reg::Rcx, Reg::R14);
             enc.mov_r64_r64(Reg::Rdx, Reg::R12);
             enc.mov_r64_r64(Reg::R8, Reg::R13);
-            enc.lea_r64_mem(Reg::R9, Reg::Rbp, -24);
-            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            enc.lea_r64_mem(Reg::R9, Reg::Rbp, -32);
             enc.mov_mem_r64(Reg::Rsp, 32, Reg::Rax);
             let p_write = enc.call_rip_rel32();
             relocs.push(Reloc {
@@ -209,10 +343,24 @@ fn emit_write_bytes(
                     func: "WriteFile".into(),
                 },
             });
+            enc.mov_r32_r32(Reg::Rax, Reg::Rax); // zero-extend BOOL
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_err = enc.jcc_rel32(CondCode::E);
+            enc.mov_r32_mem(Reg::Rax, Reg::Rbp, -32);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_zero = enc.jcc_rel32(CondCode::E);
+            enc.add_r64_r64(Reg::R12, Reg::Rax);
+            enc.sub_r64_r64(Reg::R13, Reg::Rax);
+            enc.test_r64_r64(Reg::R13, Reg::R13);
+            let jne_more = enc.jcc_rel32(CondCode::Ne);
+            enc.patch_rel32_local(jne_more, write_loop)?;
 
             let done = enc.pos();
             enc.patch_rel32_local(jz_done, done)?;
-            enc.add_r64_imm32(Reg::Rsp, 64);
+            enc.patch_rel32_local(jz_err, done)?;
+            enc.patch_rel32_local(jz_zero, done)?;
+            enc.add_r64_imm32(Reg::Rsp, 72);
+            enc.pop_r64(Reg::R14);
             enc.pop_r64(Reg::R13);
             enc.pop_r64(Reg::R12);
             enc.pop_r64(Reg::Rbp);
@@ -221,8 +369,9 @@ fn emit_write_bytes(
                 start,
                 end: sym_pos(enc),
                 prolog_size: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(0),
-                stack_alloc: 64,
-                saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13],
+                stack_alloc: 72,
+                saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13, Reg::R14],
+                ops,
             });
         }
         Target::LinuxX64 => {
@@ -258,12 +407,32 @@ fn emit_read_bytes(
     match target {
         Target::Win64 => {
             // rcx = ptr, rdx = len
+            let mut ops = Vec::new();
             enc.push_r64(Reg::Rbp);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::Rbp,
+            });
             enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
+            ops.push(UnwindOp::SetFpreg {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+            });
             enc.push_r64(Reg::R12);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::R12,
+            });
             enc.push_r64(Reg::R13);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+                reg: Reg::R13,
+            });
             enc.sub_r64_imm32(Reg::Rsp, 64);
             let prolog_end = sym_pos(enc);
+            ops.push(UnwindOp::Alloc {
+                prolog_off: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(255),
+                size: 64,
+            });
 
             enc.mov_r64_r64(Reg::R12, Reg::Rcx);
             enc.mov_r64_r64(Reg::R13, Reg::Rdx);
@@ -304,6 +473,7 @@ fn emit_read_bytes(
                 prolog_size: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(0),
                 stack_alloc: 64,
                 saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13],
+                ops,
             });
         }
         Target::LinuxX64 => {
@@ -334,14 +504,42 @@ fn emit_write_int(
     let start = sym_pos(enc);
     symbols.insert("__billet_write_int".into(), start);
 
+    let mut ops = Vec::new();
     enc.push_r64(Reg::Rbp);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::Rbp,
+    });
     enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
+    ops.push(UnwindOp::SetFpreg {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+    });
     enc.push_r64(Reg::R12);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R12,
+    });
     enc.push_r64(Reg::R13);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R13,
+    });
     enc.push_r64(Reg::R14);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R14,
+    });
     enc.push_r64(Reg::R15);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R15,
+    });
     enc.sub_r64_imm32(Reg::Rsp, 80); // 32B shadow + 48B buffer, 16B aligned
     let prolog_end = sym_pos(enc);
+    ops.push(UnwindOp::Alloc {
+        prolog_off: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(255),
+        size: 80,
+    });
 
     match target {
         Target::Win64 => {
@@ -441,6 +639,278 @@ fn emit_write_int(
             prolog_size: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(0),
             stack_alloc: 80,
             saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
+            ops,
+        });
+    }
+    Ok(())
+}
+
+/// Formats an `f32` or `f64` (passed as raw bits) using SSE2: handles `NaN`, `Inf`, `-Inf`,
+/// negative numbers, and decimal output with up to 6 fractional digits (trailing zeros trimmed).
+fn emit_write_float(
+    target: Target,
+    enc: &mut Encoder,
+    symbols: &mut BTreeMap<String, u32>,
+    relocs: &mut Vec<Reloc>,
+    pdata: &mut Vec<UnwindRecord>,
+    rt_ro: &RuntimeRodata,
+) -> Result<(), String> {
+    let start = sym_pos(enc);
+    symbols.insert("__billet_write_float".into(), start);
+
+    let mut ops = Vec::new();
+    enc.push_r64(Reg::Rbp);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::Rbp,
+    });
+    enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
+    ops.push(UnwindOp::SetFpreg {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+    });
+    enc.push_r64(Reg::R12);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R12,
+    });
+    enc.push_r64(Reg::R13);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R13,
+    });
+    enc.push_r64(Reg::R14);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R14,
+    });
+    enc.push_r64(Reg::R15);
+    ops.push(UnwindOp::PushNonvol {
+        prolog_off: u8::try_from(sym_pos(enc).saturating_sub(start)).unwrap_or(255),
+        reg: Reg::R15,
+    });
+    enc.sub_r64_imm32(Reg::Rsp, 64); // 4*8 + 64 = 96 (16B aligned)
+    let prolog_end = sym_pos(enc);
+    ops.push(UnwindOp::Alloc {
+        prolog_off: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(255),
+        size: 64,
+    });
+
+    let (a0, a1, a2) = match target {
+        Target::Win64 => (Reg::Rcx, Reg::Rdx, Reg::R8),
+        Target::LinuxX64 => (Reg::Rdi, Reg::Rsi, Reg::Rdx),
+    };
+    enc.mov_r64_r64(Reg::R12, a0); // stderr
+    enc.mov_r64_r64(Reg::R13, a1); // is_f32
+    enc.mov_r64_r64(Reg::R14, a2); // bits
+
+    // Convert f32 -> f64 in XMM0 if is_f32 != 0
+    enc.test_r64_r64(Reg::R13, Reg::R13);
+    let jz_is_f64 = enc.jcc_rel32(CondCode::E);
+    enc.movd_xmm_r32(0, Reg::R14);
+    enc.cvtss2sd(0, 0);
+    enc.movq_r64_xmm(Reg::R14, 0);
+    let jmp_have_f64 = enc.jmp_rel32();
+    let is_f64_pos = enc.pos();
+    enc.patch_rel32_local(jz_is_f64, is_f64_pos)?;
+    enc.movq_xmm_r64(0, Reg::R14);
+    let have_f64_pos = enc.pos();
+    enc.patch_rel32_local(jmp_have_f64, have_f64_pos)?;
+
+    // Check NaN: ucomisd xmm0, xmm0 -> PF=1
+    enc.ucomisd(0, 0);
+    let jnp_not_nan = enc.jcc_rel32(CondCode::Np);
+    enc.mov_r64_r64(a0, Reg::R12);
+    let p_nan = enc.lea_r64_rip_rel32(a1);
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_nan).unwrap_or(0),
+        kind: RelocKind::RodataRipRel32 {
+            rodata_off: rt_ro.nan_off,
+        },
+    });
+    enc.mov_r32_imm32(a2, 3);
+    let p_wr_nan = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wr_nan).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+    let jmp_done_nan = enc.jmp_rel32();
+
+    let not_nan = enc.pos();
+    enc.patch_rel32_local(jnp_not_nan, not_nan)?;
+
+    // Check sign bit (bit 63 of R14)
+    enc.test_r64_r64(Reg::R14, Reg::R14);
+    let jge_pos = enc.jcc_rel32(CondCode::Ge);
+    // Print '-' and clear sign bit
+    enc.mov_r64_imm64(Reg::R10, 0x7FFF_FFFF_FFFF_FFFF_i64);
+    enc.and_r64_r64(Reg::R14, Reg::R10);
+    enc.mov_r64_r64(a0, Reg::R12);
+    let p_min = enc.lea_r64_rip_rel32(a1);
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_min).unwrap_or(0),
+        kind: RelocKind::RodataRipRel32 {
+            rodata_off: rt_ro.minus_off,
+        },
+    });
+    enc.mov_r32_imm32(a2, 1);
+    let p_wr_min = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wr_min).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+    let pos_ready = enc.pos();
+    enc.patch_rel32_local(jge_pos, pos_ready)?;
+
+    // Check Inf: R14 == 0x7FF0_0000_0000_0000
+    enc.mov_r64_imm64(Reg::R10, 0x7FF0_0000_0000_0000_i64);
+    enc.cmp_r64_r64(Reg::R14, Reg::R10);
+    let jne_finite = enc.jcc_rel32(CondCode::Ne);
+    enc.mov_r64_r64(a0, Reg::R12);
+    let p_inf = enc.lea_r64_rip_rel32(a1);
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_inf).unwrap_or(0),
+        kind: RelocKind::RodataRipRel32 {
+            rodata_off: rt_ro.inf_off,
+        },
+    });
+    enc.mov_r32_imm32(a2, 3);
+    let p_wr_inf = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wr_inf).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+    let jmp_done_inf = enc.jmp_rel32();
+
+    let finite_pos = enc.pos();
+    enc.patch_rel32_local(jne_finite, finite_pos)?;
+
+    // Finite non-negative value in R14 -> XMM0
+    enc.movq_xmm_r64(0, Reg::R14);
+    enc.cvttsd2si_r64_xmm(Reg::R15, 0); // R15 = integer part
+    enc.cvtsi2sd_xmm_r64(1, Reg::R15);
+    enc.subsd(0, 1); // XMM0 = fractional part in [0, 1)
+    enc.mov_r64_imm64(
+        Reg::R10,
+        i64::from_ne_bytes(1_000_000.0_f64.to_bits().to_ne_bytes()),
+    );
+    enc.movq_xmm_r64(1, Reg::R10);
+    enc.mulsd(0, 1);
+    enc.mov_r64_imm64(
+        Reg::R10,
+        i64::from_ne_bytes(0.5_f64.to_bits().to_ne_bytes()),
+    );
+    enc.movq_xmm_r64(1, Reg::R10);
+    enc.addsd(0, 1);
+    enc.cvttsd2si_r64_xmm(Reg::R13, 0); // R13 = rounded 6-digit fraction (0..=1_000_000)
+
+    // Carry if R13 >= 1_000_000
+    enc.cmp_r64_imm32(Reg::R13, 1_000_000);
+    let jl_no_carry = enc.jcc_rel32(CondCode::L);
+    enc.add_r64_imm32(Reg::R15, 1);
+    enc.xor_r32_r32(Reg::R13, Reg::R13);
+    let no_carry = enc.pos();
+    enc.patch_rel32_local(jl_no_carry, no_carry)?;
+
+    // Print integer part via __billet_write_int(stderr=R12, signed=0, val=R15)
+    enc.mov_r64_r64(a0, Reg::R12);
+    enc.xor_r32_r32(a1, a1);
+    enc.mov_r64_r64(a2, Reg::R15);
+    let p_wint = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wint).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_int".into(),
+        },
+    });
+
+    // Print '.'
+    enc.mov_r64_r64(a0, Reg::R12);
+    let p_dot = enc.lea_r64_rip_rel32(a1);
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_dot).unwrap_or(0),
+        kind: RelocKind::RodataRipRel32 {
+            rodata_off: rt_ro.dot_off,
+        },
+    });
+    enc.mov_r32_imm32(a2, 1);
+    let p_wdot = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wdot).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+
+    // Format 6 fractional digits into [rbp - 48 .. rbp - 42]
+    enc.mov_r64_r64(Reg::Rax, Reg::R13);
+    enc.mov_r32_imm32(Reg::R10, 10);
+    enc.mov_r32_imm32(Reg::R11, 6);
+    enc.lea_r64_mem(Reg::R9, Reg::Rbp, -42); // one past end
+    let dig_loop = enc.pos();
+    enc.xor_r32_r32(Reg::Rdx, Reg::Rdx);
+    enc.div_r64(Reg::R10);
+    enc.add_r64_imm32(Reg::Rdx, i32::from(b'0'));
+    enc.sub_r64_imm32(Reg::R9, 1);
+    enc.mov_m8_r8(Reg::R9, 0, Reg::Rdx);
+    enc.sub_r64_imm32(Reg::R11, 1);
+    enc.test_r64_r64(Reg::R11, Reg::R11);
+    let jne_dig = enc.jcc_rel32(CondCode::Ne);
+    enc.patch_rel32_local(jne_dig, dig_loop)?;
+
+    // Trim trailing '0's, keeping at least 1 digit (R15 = len = 6 down to 1)
+    enc.mov_r32_imm32(Reg::R15, 6);
+    let trim_loop = enc.pos();
+    enc.cmp_r64_imm32(Reg::R15, 1);
+    let jle_trim_done = enc.jcc_rel32(CondCode::Le);
+    enc.lea_r64_mem(Reg::R10, Reg::Rbp, -48);
+    enc.add_r64_r64(Reg::R10, Reg::R15);
+    enc.movzx_r64_m8(Reg::Rax, Reg::R10, -1);
+    enc.cmp_r64_imm32(Reg::Rax, i32::from(b'0'));
+    let jne_trim_done = enc.jcc_rel32(CondCode::Ne);
+    enc.sub_r64_imm32(Reg::R15, 1);
+    let jmp_trim = enc.jmp_rel32();
+    enc.patch_rel32_local(jmp_trim, trim_loop)?;
+    let trim_done = enc.pos();
+    enc.patch_rel32_local(jle_trim_done, trim_done)?;
+    enc.patch_rel32_local(jne_trim_done, trim_done)?;
+
+    // Print fractional digits
+    enc.mov_r64_r64(a0, Reg::R12);
+    enc.lea_r64_mem(a1, Reg::Rbp, -48);
+    enc.mov_r64_r64(a2, Reg::R15);
+    let p_wfrac = enc.call_rel32();
+    relocs.push(Reloc {
+        patch_off: u32::try_from(p_wfrac).unwrap_or(0),
+        kind: RelocKind::TextRel32 {
+            target_sym: "__billet_write_bytes".into(),
+        },
+    });
+
+    let done = enc.pos();
+    enc.patch_rel32_local(jmp_done_nan, done)?;
+    enc.patch_rel32_local(jmp_done_inf, done)?;
+    enc.add_r64_imm32(Reg::Rsp, 64);
+    enc.pop_r64(Reg::R15);
+    enc.pop_r64(Reg::R14);
+    enc.pop_r64(Reg::R13);
+    enc.pop_r64(Reg::R12);
+    enc.pop_r64(Reg::Rbp);
+    enc.ret();
+
+    if target == Target::Win64 {
+        pdata.push(UnwindRecord {
+            start,
+            end: sym_pos(enc),
+            prolog_size: u8::try_from(prolog_end.saturating_sub(start)).unwrap_or(0),
+            stack_alloc: 64,
+            saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
+            ops,
         });
     }
     Ok(())

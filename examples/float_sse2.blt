@@ -1,0 +1,36 @@
+// examples/float_sse2.blt
+// SSE2 hardware floating-point (f32 / f64), casts, and IEEE-754 NaN semantics
+inc sys.io
+
+proc main() : i32 {
+    val a: f64 = 1.5
+    val b: f64 = 2.25
+    val sum: f64 = a + b
+    val prod: f64 = a * b
+    val neg: f64 = -a
+
+    io.out("sum=", sum, " prod=", prod, " neg=", neg)
+
+    // f32 arithmetic and f32 <-> f64 <-> i64 casts
+    val x32: f32 = f32(3.5)
+    val y32: f32 = f32(2.0)
+    val q32: f32 = x32 / y32
+    val as_int: i64 = i64(sum * 4.0)
+    io.out("q32=", q32, " as_int=", as_int)
+
+    // IEEE-754 NaN semantics: NaN == NaN is false, NaN != NaN is true
+    val z: f64 = 0.0
+    val nan: f64 = z / z
+    val eq_nan: bool = nan == nan
+    val ne_nan: bool = nan != nan
+    if eq_nan {
+        ret 1
+    }
+    if !ne_nan {
+        ret 2
+    }
+    if as_int != 15 {
+        ret 3
+    }
+    ret 0
+}

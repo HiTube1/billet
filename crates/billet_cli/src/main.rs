@@ -3,7 +3,8 @@ mod safe_path;
 
 use billet_codegen_x64::Target;
 use billet_ir::OptLevel;
-use safe_path::{read_source_capped, write_file_atomic, SafeRelPath};
+use driver::EmitFlags;
+use safe_path::{read_source_capped, write_file_atomic, write_unique_temp_exe, SafeRelPath};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,28 +87,91 @@ fn print_usage() {
         "billet {VERSION} — standalone native x86-64 compiler\n\
          \n\
          USAGE:\n\
-         \tbillet check <file.blt>\n\
-         \tbillet build [--target win64|linux-x64] [-O0|-O2] [-o <output>] <file.blt>\n\
+         \tbillet check [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-O0|-O2] <file.blt>\n\
+         \tbillet build [--target win64|linux-x64] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
          \tbillet run [-O0|-O2] <file.blt>\n\
          \tbillet test <file.blt | dir>\n\
          \tbillet --version"
     );
 }
 
+fn parse_emit_flag(flag: &str, emit: &mut EmitFlags) -> Result<bool, String> {
+    match flag {
+        "--emit-tokens" => {
+            if emit.tokens {
+                return Err("duplicate `--emit-tokens` flag".into());
+            }
+            emit.tokens = true;
+            Ok(true)
+        }
+        "--emit-ast" => {
+            if emit.ast {
+                return Err("duplicate `--emit-ast` flag".into());
+            }
+            emit.ast = true;
+            Ok(true)
+        }
+        "--emit-ir" => {
+            if emit.ir {
+                return Err("duplicate `--emit-ir` flag".into());
+            }
+            emit.ir = true;
+            Ok(true)
+        }
+        "--emit-asm" => {
+            if emit.asm {
+                return Err("duplicate `--emit-asm` flag".into());
+            }
+            emit.asm = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
-    if args.len() != 1 {
-        return Err("`billet check` expects exactly one `<file.blt>` argument".into());
+    let mut emit = EmitFlags::default();
+    let mut opt: Option<OptLevel> = None;
+    let mut input: Option<PathBuf> = None;
+
+    for a in args {
+        if parse_emit_flag(a, &mut emit)? {
+            continue;
+        }
+        match a.as_str() {
+            "-O0" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O0);
+            }
+            "-O2" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O2);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `billet check`"));
+            }
+            raw => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra input file `{raw}`"));
+                }
+                input = Some(validate_cli_path(raw)?);
+            }
+        }
     }
-    let Some(raw) = args.first() else {
-        return Err("missing input file".into());
-    };
-    if raw.starts_with('-') {
-        return Err(format!("unknown flag `{raw}` for `billet check`"));
-    }
-    let path = validate_cli_path(raw)?;
+    let path = input.ok_or_else(|| "missing input `.blt` file".to_owned())?;
     let src = read_source_capped(&path)?;
     let name = path.display().to_string();
-    driver::check_bytes(&name, &src)?;
+    driver::check_bytes_with_emit(
+        &name,
+        &src,
+        host_target(),
+        opt.unwrap_or(OptLevel::O2),
+        emit,
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -116,12 +180,17 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut opt: Option<OptLevel> = None;
     let mut output: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
+    let mut emit = EmitFlags::default();
 
     let mut i = 0usize;
     while i < args.len() {
         let Some(a) = args.get(i).map(String::as_str) else {
             break;
         };
+        if parse_emit_flag(a, &mut emit)? {
+            i += 1;
+            continue;
+        }
         match a {
             "--target" => {
                 if target.is_some() {
@@ -184,7 +253,13 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let out_path = output.unwrap_or_else(|| default_out_path(&in_path, tgt));
 
     let src = read_source_capped(&in_path)?;
-    let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
+    let bytes = driver::compile_bytes_with_emit(
+        &in_path.display().to_string(),
+        &src,
+        tgt,
+        opt_level,
+        emit,
+    )?;
     write_file_atomic(&out_path, &bytes)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -224,8 +299,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
 
     let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
-    let tmp_exe = env::temp_dir().join(format!("billet_run_{}.{ext}", std::process::id()));
-    write_file_atomic(&tmp_exe, &bytes)?;
+    let tmp_exe = write_unique_temp_exe("billet_run", ext, &bytes)?;
 
     let status = Command::new(&tmp_exe)
         .status()
@@ -272,12 +346,7 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
         match driver::compile_bytes(&file.display().to_string(), &src, tgt, OptLevel::O2) {
             Ok(bytes) => {
                 let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
-                let tmp = env::temp_dir().join(format!(
-                    "billet_test_{}_{}.{ext}",
-                    std::process::id(),
-                    passed + failed
-                ));
-                write_file_atomic(&tmp, &bytes)?;
+                let tmp = write_unique_temp_exe("billet_test", ext, &bytes)?;
                 let ok = Command::new(&tmp).status().is_ok_and(|s| s.success());
                 let _ = fs::remove_file(&tmp);
                 if ok {
@@ -316,5 +385,13 @@ mod tests {
 
         let args3 = vec!["build".into(), "--target".into()];
         assert!(run_cli(&args3).is_err());
+
+        let args4 = vec![
+            "check".into(),
+            "--emit-ir".into(),
+            "--emit-ir".into(),
+            "a.blt".into(),
+        ];
+        assert!(run_cli(&args4).is_err());
     }
 }

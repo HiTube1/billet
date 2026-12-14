@@ -50,6 +50,8 @@ pub enum CondCode {
     Ge = 0x8D,
     Le = 0x8E,
     G = 0x8F,
+    P = 0x8A,
+    Np = 0x8B,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -516,6 +518,172 @@ impl Encoder {
         self.emit_u8(0x0F);
         self.emit_u8(op2);
         self.emit_u8(0xC0); // AL
+    }
+
+    pub fn setcc_cl(&mut self, cc: CondCode) {
+        let op2 = (cc as u8).wrapping_add(0x10);
+        self.emit_u8(0x0F);
+        self.emit_u8(op2);
+        self.emit_u8(0xC1); // CL
+    }
+
+    pub fn and_al_cl(&mut self) {
+        self.emit_u8(0x20);
+        self.emit_u8(0xC8);
+    }
+
+    pub fn or_al_cl(&mut self) {
+        self.emit_u8(0x08);
+        self.emit_u8(0xC8);
+    }
+
+    // ---- SSE2 scalar floating-point instructions (XMM0..XMM7) ----
+
+    pub fn movq_xmm_r64(&mut self, xmm: u8, src: Reg) {
+        self.emit_u8(0x66);
+        self.emit_rex(true, false, false, src.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | src.low3());
+    }
+
+    pub fn movq_r64_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.emit_u8(0x66);
+        self.emit_rex(true, false, false, dst.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | dst.low3());
+    }
+
+    pub fn movd_xmm_r32(&mut self, xmm: u8, src: Reg) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, false, false, src.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x6E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | src.low3());
+    }
+
+    pub fn movd_r32_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.emit_u8(0x66);
+        self.emit_rex_opt(false, false, false, dst.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x7E);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | dst.low3());
+    }
+
+    pub fn addsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn subsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn mulsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn divsd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn ucomisd(&mut self, a: u8, b: u8) {
+        self.emit_u8(0x66);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_u8(0xC0 | ((a & 7) << 3) | (b & 7));
+    }
+
+    pub fn addss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x58);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn subss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5C);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn mulss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x59);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn divss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5E);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn ucomiss(&mut self, a: u8, b: u8) {
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2E);
+        self.emit_u8(0xC0 | ((a & 7) << 3) | (b & 7));
+    }
+
+    pub fn cvtsi2sd_xmm_r64(&mut self, xmm: u8, src: Reg) {
+        self.emit_u8(0xF2);
+        self.emit_rex(true, false, false, src.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | src.low3());
+    }
+
+    pub fn cvtsi2ss_xmm_r64(&mut self, xmm: u8, src: Reg) {
+        self.emit_u8(0xF3);
+        self.emit_rex(true, false, false, src.is_ext());
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2A);
+        self.emit_u8(0xC0 | ((xmm & 7) << 3) | src.low3());
+    }
+
+    pub fn cvttsd2si_r64_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.emit_u8(0xF2);
+        self.emit_rex(true, dst.is_ext(), false, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | (dst.low3() << 3) | (xmm & 7));
+    }
+
+    pub fn cvttss2si_r64_xmm(&mut self, dst: Reg, xmm: u8) {
+        self.emit_u8(0xF3);
+        self.emit_rex(true, dst.is_ext(), false, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x2C);
+        self.emit_u8(0xC0 | (dst.low3() << 3) | (xmm & 7));
+    }
+
+    pub fn cvtss2sd(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF3);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5A);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    pub fn cvtsd2ss(&mut self, dst: u8, src: u8) {
+        self.emit_u8(0xF2);
+        self.emit_u8(0x0F);
+        self.emit_u8(0x5A);
+        self.emit_u8(0xC0 | ((dst & 7) << 3) | (src & 7));
     }
 
     pub fn jmp_rel32(&mut self) -> usize {

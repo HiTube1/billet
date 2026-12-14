@@ -1,5 +1,5 @@
 use crate::{align_up_u32, patch_rel32, LinkError};
-use billet_codegen_x64::{ObjModule, RelocKind, Target, UnwindRecord};
+use billet_codegen_x64::{ObjModule, RelocKind, Target, UnwindOp, UnwindRecord};
 use std::collections::{BTreeMap, BTreeSet};
 
 const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
@@ -182,7 +182,7 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         }
     }
 
-    // Build .xdata (UNWIND_INFO) inside .rdata and sorted .pdata (RUNTIME_FUNCTION)
+    // Build .xdata (UNWIND_INFO v1 + UNWIND_CODE[]) inside .rdata and sorted .pdata (RUNTIME_FUNCTION)
     let mut sorted_pdata: Vec<UnwindRecord> = obj.pdata.clone();
     sorted_pdata.sort_by_key(|u| u.start);
     let mut pdata_bytes: Vec<u8> = Vec::with_capacity(sorted_pdata.len().saturating_mul(12));
@@ -194,11 +194,7 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         let xdata_rva = rdata_rva
             .checked_add(xdata_off)
             .ok_or(LinkError::ImageOverflow)?;
-        // Minimal valid UNWIND_INFO v1 header (4 bytes, 0 unwind codes, frame reg = RBP)
-        rdata.push(0x01); // Version 1, Flags 0
-        rdata.push(rec.prolog_size);
-        rdata.push(0x00); // CountOfCodes
-        rdata.push(0x05); // FrameRegister = RBP (5), FrameOffset = 0
+        encode_unwind_info(rec, &mut rdata)?;
 
         let begin_rva = TEXT_RVA
             .checked_add(rec.start)
@@ -229,6 +225,16 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     let size_of_image = pdata_rva
         .checked_add(align_up_u32(pdata_vsize.max(1), SECTION_ALIGN)?)
         .ok_or(LinkError::ImageOverflow)?;
+
+    // ASLR invariant: DYNAMIC_BASE (0x0040) without a .reloc table requires 100% RIP-relative
+    // relocations and zero absolute (Abs64) fixups.
+    for reloc in &obj.relocs {
+        match &reloc.kind {
+            RelocKind::TextRel32 { .. }
+            | RelocKind::RodataRipRel32 { .. }
+            | RelocKind::Win64ImportRipRel32 { .. } => {}
+        }
+    }
 
     // Patch all relocations in `.text`
     for reloc in &obj.relocs {
@@ -437,4 +443,70 @@ fn write_u64_at(buf: &mut [u8], off: usize, v: u64) {
     if let Some(s) = buf.get_mut(off..off + 8) {
         s.copy_from_slice(&v.to_le_bytes());
     }
+}
+
+/// Encodes a Win64 x64 `UNWIND_INFO` (Version 1) structure and its reversed `UNWIND_CODE[]`
+/// array (padded to an even number of `u16` slots for 4-byte alignment) into `out`.
+fn encode_unwind_info(rec: &UnwindRecord, out: &mut Vec<u8>) -> Result<(), LinkError> {
+    const UWOP_PUSH_NONVOL: u8 = 0;
+    const UWOP_ALLOC_LARGE: u8 = 1;
+    const UWOP_ALLOC_SMALL: u8 = 2;
+    const UWOP_SET_FPREG: u8 = 3;
+
+    let mut codes: Vec<u16> = Vec::new();
+    let mut has_fpreg = false;
+
+    // Win64 UNWIND_CODE entries must be sorted in descending order of CodeOffset
+    // (reverse order of prolog execution).
+    for op in rec.ops.iter().rev() {
+        match *op {
+            UnwindOp::PushNonvol { prolog_off, reg } => {
+                let op_byte = (reg.id() << 4) | UWOP_PUSH_NONVOL;
+                codes.push(u16::from_le_bytes([prolog_off, op_byte]));
+            }
+            UnwindOp::SetFpreg { prolog_off } => {
+                has_fpreg = true;
+                let op_byte = UWOP_SET_FPREG;
+                codes.push(u16::from_le_bytes([prolog_off, op_byte]));
+            }
+            UnwindOp::Alloc { prolog_off, size } => {
+                if size == 0 {
+                    continue;
+                }
+                if (8..=128).contains(&size) && size.is_multiple_of(8) {
+                    let info =
+                        u8::try_from((size / 8) - 1).map_err(|_| LinkError::ImageOverflow)?;
+                    let op_byte = (info << 4) | UWOP_ALLOC_SMALL;
+                    codes.push(u16::from_le_bytes([prolog_off, op_byte]));
+                } else if size <= 524_280 && size.is_multiple_of(8) {
+                    let op_byte = UWOP_ALLOC_LARGE; // OpInfo = 0 -> scaled by 8 in 1 extra u16
+                    let scaled = u16::try_from(size / 8).map_err(|_| LinkError::ImageOverflow)?;
+                    codes.push(u16::from_le_bytes([prolog_off, op_byte]));
+                    codes.push(scaled);
+                } else {
+                    let op_byte = (1u8 << 4) | UWOP_ALLOC_LARGE; // OpInfo = 1 -> raw u32 in 2 extra u16s
+                    let lo = u16::try_from(size & 0xFFFF).map_err(|_| LinkError::ImageOverflow)?;
+                    let hi = u16::try_from(size >> 16).map_err(|_| LinkError::ImageOverflow)?;
+                    codes.push(u16::from_le_bytes([prolog_off, op_byte]));
+                    codes.push(lo);
+                    codes.push(hi);
+                }
+            }
+        }
+    }
+
+    let count_of_codes = u8::try_from(codes.len()).map_err(|_| LinkError::ImageOverflow)?;
+    let frame_reg_byte = if has_fpreg { 0x05 } else { 0x00 }; // RBP = 5, FrameOffset = 0
+
+    out.push(0x01); // Version 1, Flags 0
+    out.push(rec.prolog_size);
+    out.push(count_of_codes);
+    out.push(frame_reg_byte);
+    for slot in &codes {
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+    if !codes.len().is_multiple_of(2) {
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    Ok(())
 }

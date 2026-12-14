@@ -7,7 +7,20 @@
 
 **Billet** (`.blt`) is a standalone, zero-dependency systems programming language and native x86-64 compiler written in pure Rust (`std` only — zero `crates.io` dependencies, zero LLVM, zero `clang`/`gcc`/`link.exe`).
 
-Billet pairs **memory-safe high-level ergonomics** (`val`/`var`, bounds-checked fat slices `T[]`, optionals `T?`, explicit error unions `T!E` with `trap`/`catch`, LIFO `at_ret`, arena `zone`s) with **explicit low-level hardware control** (`raw { ... }`, pointer arithmetic, `ld.vol`/`st.vol` volatile MMIO, `@size_of`/`@align_of`) in one clean block-structured syntax.
+Billet pairs **memory-safe high-level ergonomics** (`val`/`var`, exact-width integers, SSE2 `f32`/`f64`, bounds-checked fat slices `T[]`, explicit error unions `T!E` with `trap`/`catch`, LIFO `at_ret`) with **explicit low-level hardware control** (`raw { ... }`, pointer arithmetic, `ld.vol`/`st.vol` volatile MMIO, `@size_of`/`@align_of`) in one clean block-structured syntax.
+
+## Implementation Status
+
+### Implemented in v0.1.1
+- **Core language & types**: `val`/`var`, `bool`, `byte`/`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64` (exact-width wrapping & sign extension at `-O0` and `-O2`), hardware SSE2 `f32`/`f64` with IEEE-754 `NaN` comparisons, `data` structs, `flag` enums, fixed arrays `T[N]`, bounds-checked fat slices `T[]`, error unions `T!E` (`trap`/`catch`), LIFO `at_ret`, `cmp` exhaustiveness, and `raw` pointer/MMIO blocks.
+- **Native x86-64 backend & linkers**: Linear Scan register allocation with loop-backedge liveness, deterministic Windows PE32+ `.exe` (`kernel32.dll` only, spec-compliant `.pdata`/`.xdata` `UNWIND_INFO` v1, `_chkstk` page probing, ASLR + NX) and static Linux ELF64 (`ET_EXEC`, strict `W^X`, zero `libc`).
+- **Runtime safety & observability**: Descriptive stderr trap messages + exit `101` for division by zero, `i64::MIN / -1`, slice out-of-bounds, and shift count `>= bit_width`; built-in compiler debugger (`--emit-tokens`, `--emit-ast`, `--emit-ir`, `--emit-asm`).
+
+### Planned for v0.2
+- Optional types (`T?` with `some`/`none` constructors and `?` unwrapping) — currently rejected with `E0215`.
+- User-defined multi-file module imports and package manager (`billet.toml`).
+- Arena `zone` allocators with lexical escape analysis.
+- DWARF / PDB debug symbols and ARM64 backend.
 
 ## Quick Example
 
@@ -48,7 +61,7 @@ Any host (Windows, Ubuntu, Arch Linux) compiles `.blt` directly to both targets 
 
 | Target Flag | Binary Format | Runtime Dependencies | Calling Convention |
 |---|---|---|---|
-| `--target win64` | Windows x86-64 PE32+ `.exe` | `kernel32.dll` only | Microsoft x64 (`RCX, RDX, R8, R9` + 32B shadow + `.pdata`) |
+| `--target win64` | Windows x86-64 PE32+ `.exe` | `kernel32.dll` only | Microsoft x64 (`RCX, RDX, R8, R9` + 32B shadow + `.pdata`/`.xdata`) |
 | `--target linux-x64` | Static Linux x86-64 ELF64 (`ET_EXEC`) | None (direct `syscall`, zero `glibc`/`libc`) | System V AMD64 (`RDI, RSI, RDX, RCX, R8, R9`) |
 
 ## Quickstart
@@ -57,8 +70,9 @@ Any host (Windows, Ubuntu, Arch Linux) compiles `.blt` directly to both targets 
 # Build the compiler (pure Rust std, zero external crates)
 cargo build --release -j 2
 
-# Check syntax and types
+# Check syntax and types (with optional compiler debugger dumps)
 billet check examples/port_parser.blt
+billet check --emit-ir --emit-asm examples/float_sse2.blt
 
 # Compile and run natively
 billet run examples/port_parser.blt
@@ -67,8 +81,9 @@ billet run examples/port_parser.blt
 billet build --target win64 -O2 -o port_parser.exe examples/port_parser.blt
 billet build --target linux-x64 -O2 -o port_parser examples/port_parser.blt
 
-# Run compiler test suite
+# Run full CI suite and cleanroom policy audit
 cargo xtask ci
+cargo xtask audit
 ```
 
 ## Documentation

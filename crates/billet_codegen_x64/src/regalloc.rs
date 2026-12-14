@@ -1,5 +1,5 @@
 use crate::encode::Reg;
-use billet_ir::{IrFunc, IrOp, Terminator, VReg};
+use billet_ir::{BlockId, IrFunc, IrOp, Terminator, VReg};
 use std::collections::{BTreeMap, HashMap};
 
 /// Callee-saved allocatable register pool — immune to `div`/`idiv`, shifts, `rep movsb`, and `call` clobbers.
@@ -47,7 +47,10 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
     }
 
     let mut pos = 1usize;
+    let mut bb_start_pos: HashMap<BlockId, usize> = HashMap::new();
+    let mut term_edges: Vec<(usize, BlockId)> = Vec::new();
     for bb in &func.blocks {
+        bb_start_pos.insert(bb.id, pos);
         for &bp in &bb.params {
             touch(bp, pos);
         }
@@ -72,7 +75,9 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
                     touch(lhs, pos);
                     touch(rhs, pos);
                 }
-                IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => touch(src, pos),
+                IrOp::Unary { src, .. } | IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
+                    touch(src, pos)
+                }
                 IrOp::BoundsCheck { idx, len } => {
                     touch(idx, pos);
                     touch(len, pos);
@@ -95,16 +100,18 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
             pos += 1;
         }
         match &bb.term {
-            Terminator::Jump { args, .. } => {
+            Terminator::Jump { target, args } => {
                 for &a in args {
                     touch(a, pos);
                 }
+                term_edges.push((pos, *target));
             }
             Terminator::Branch {
                 cond,
+                then_bb,
                 then_args,
+                else_bb,
                 else_args,
-                ..
             } => {
                 touch(*cond, pos);
                 for &a in then_args {
@@ -113,11 +120,38 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
                 for &a in else_args {
                     touch(a, pos);
                 }
+                term_edges.push((pos, *then_bb));
+                term_edges.push((pos, *else_bb));
             }
             Terminator::Ret(Some(v)) => touch(*v, pos),
             Terminator::Ret(None) | Terminator::TrapAbort => {}
         }
         pos += 1;
+    }
+
+    // Loop-backedge liveness extension: extend every interval active across a loop header
+    // up to at least the backedge position (fixpoint for nested loops).
+    let mut backedges: Vec<(usize, usize)> = Vec::new();
+    for (jump_pos, target_bb) in term_edges {
+        if let Some(&header_pos) = bb_start_pos.get(&target_bb) {
+            if header_pos <= jump_pos {
+                backedges.push((header_pos, jump_pos));
+            }
+        }
+    }
+    if !backedges.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(header_pos, backedge_pos) in &backedges {
+                for iv in intervals.values_mut() {
+                    if iv.0 <= header_pos && iv.1 >= header_pos && iv.1 < backedge_pos {
+                        iv.1 = backedge_pos;
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
 
     let mut list: Vec<LiveInterval> = intervals
@@ -177,5 +211,121 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
         locations,
         used_callee_regs,
         spill_bytes: u64::try_from(spill_count).unwrap_or(0).saturating_mul(8),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use billet_ir::{IrBinOp, IrBlock, IrInst};
+    use billet_sema::ty::{PassMode, ProcId};
+
+    #[test]
+    fn extends_live_intervals_across_loop_backedge_without_overlap() {
+        let v = |i: usize| VReg::from_index(i).unwrap_or_else(|| unreachable!());
+        let b = |i: usize| BlockId::from_index(i).unwrap_or_else(|| unreachable!());
+        let v_inv = v(0);
+        let v_a = v(1);
+        let v_b = v(2);
+        let v_c = v(3);
+        let v_d = v(4);
+        let v_e = v(5);
+        let v_cond = v(6);
+
+        let func = IrFunc {
+            id: ProcId::from_index(0).unwrap_or_else(|| unreachable!()),
+            name: "loop_test".into(),
+            params: vec![],
+            has_sret: false,
+            ret_mode: PassMode::Void,
+            slots: vec![],
+            blocks: vec![
+                IrBlock {
+                    id: b(0),
+                    params: vec![],
+                    insts: vec![IrInst {
+                        dst: Some(v_inv),
+                        op: IrOp::ConstInt(42),
+                    }],
+                    term: Terminator::Jump {
+                        target: b(1),
+                        args: vec![],
+                    },
+                },
+                IrBlock {
+                    id: b(1),
+                    params: vec![],
+                    insts: vec![
+                        // Use v_inv early in loop body
+                        IrInst {
+                            dst: Some(v_a),
+                            op: IrOp::BinOp {
+                                op: IrBinOp::Add,
+                                lhs: v_inv,
+                                rhs: v_inv,
+                                width: 8,
+                            },
+                        },
+                        // Create register pressure AFTER last textual use of v_inv inside loop
+                        IrInst {
+                            dst: Some(v_b),
+                            op: IrOp::ConstInt(1),
+                        },
+                        IrInst {
+                            dst: Some(v_c),
+                            op: IrOp::ConstInt(2),
+                        },
+                        IrInst {
+                            dst: Some(v_d),
+                            op: IrOp::ConstInt(3),
+                        },
+                        IrInst {
+                            dst: Some(v_e),
+                            op: IrOp::ConstInt(4),
+                        },
+                        IrInst {
+                            dst: Some(v_cond),
+                            op: IrOp::BinOp {
+                                op: IrBinOp::Add,
+                                lhs: v_b,
+                                rhs: v_c,
+                                width: 8,
+                            },
+                        },
+                        IrInst {
+                            dst: None,
+                            op: IrOp::BoundsCheck { idx: v_d, len: v_e },
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: v_cond,
+                        then_bb: b(1),
+                        then_args: vec![],
+                        else_bb: b(2),
+                        else_args: vec![],
+                    },
+                },
+                IrBlock {
+                    id: b(2),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Ret(Some(v_a)),
+                },
+            ],
+            call_args: vec![],
+            next_vreg: 7,
+        };
+
+        let res = allocate_regs(&func, -64);
+        let inv_loc = res.locations.get(&v_inv).copied();
+        assert!(inv_loc.is_some());
+        // v_inv must NOT share a register with any VReg live later in the loop body!
+        for other in [v_a, v_b, v_c, v_d, v_e, v_cond] {
+            let other_loc = res.locations.get(&other).copied();
+            assert_ne!(
+                inv_loc, other_loc,
+                "loop-carried v_inv collided with {other:?} at {inv_loc:?}"
+            );
+        }
     }
 }

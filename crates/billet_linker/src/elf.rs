@@ -95,23 +95,33 @@ pub fn link_elf(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     write_u16(&mut image, 62, 0); // e_shstrndx
 
     // Program Header 0: PT_LOAD (.text, PF_R | PF_X = 5)
+    let text_flags: u32 = 5;
+    // Program Header 1: PT_LOAD (.rodata, PF_R = 4)
+    let rodata_flags: u32 = 4;
+    // Strict W^X security invariant: no PT_LOAD segment may be both writable (PF_W=2) and executable (PF_X=1).
+    const PF_WX: u32 = 2 | 1;
+    if (text_flags & PF_WX) == PF_WX || (rodata_flags & PF_WX) == PF_WX {
+        return Err(LinkError::UnsupportedReloc(
+            "ELF64 W^X violation: RWX PT_LOAD segment forbidden".into(),
+        ));
+    }
+
     write_phdr(
         &mut image,
         64,
         1,
-        5,
+        text_flags,
         TEXT_OFFSET,
         TEXT_VADDR,
         text_len,
         text_len,
         PAGE_SIZE,
     );
-    // Program Header 1: PT_LOAD (.rodata, PF_R = 4)
     write_phdr(
         &mut image,
         64 + 56,
         1,
-        4,
+        rodata_flags,
         rodata_offset,
         rodata_vaddr,
         rodata_len,

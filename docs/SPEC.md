@@ -22,11 +22,11 @@ Every type has an explicit bit width and deterministic layout:
 | `u16` / `i16` | 2 | 2 | 16-bit integer |
 | `u32` / `i32` | 4 | 4 | 32-bit integer |
 | `u64` / `i64` | 8 | 8 | 64-bit integer |
-| `f32` / `f64` | 4 / 8 | 4 / 8 | IEEE-754 float |
+| `f32` / `f64` | 4 / 8 | 4 / 8 | IEEE-754 hardware SSE2 float (`NaN == NaN` is `false`, `NaN != NaN` is `true`) |
 | `T*` | 8 | 8 | Raw 64-bit pointer |
 | `T[N]` | `N * size(T)` | `align(T)` | Fixed inline array |
 | `T[]` | 16 | 8 | Fat slice `{ ptr: T*, len: u64 }`, bounds-checked |
-| `T?` | `align_up(1, A) + S` | `A` | Tagged optional `{ has_val: u8, val: T }` |
+| `T?` | — | — | Planned for v0.2 (rejected in v0.1.1 with `E0215`) |
 | `T!E` | `align_up(1, A) + max(S, E)` | `A` | Tagged error union `{ tag: u8, payload }` |
 | `flag` | 1 or 2 | 1 or 2 | `u8` (`<= 256` variants) or `u16` |
 | `data` | C-compatible layout | max field align | Explicit field offsets |
@@ -34,9 +34,14 @@ Every type has an explicit bit width and deterministic layout:
 ### Safe vs `raw` Operations
 
 - `val` bindings are immutable; `var` bindings are mutable.
-- Slice indexing `s[i]` performs mandatory runtime bounds checking (`i < s.len`).
-- Pointer dereferencing (`*p`), pointer arithmetic, raw address casts, and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`.
-- Explicit casts (`u16(x)`, `u32(x)`, `i64(x)`, `byte(x)`) are required; implicit narrowing is forbidden.
+- Narrow integer operations (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`) wrap and sign-extend to their exact declared width at both `-O0` and `-O2`.
+- Runtime traps write a descriptive message to `stderr` and exit with code `101`:
+  - `billet runtime trap: integer division or modulo by zero`
+  - `billet runtime trap: signed integer division overflow (i64::MIN / -1)`
+  - `billet runtime trap: slice index out of bounds`
+  - `billet runtime trap: shift count out of range (>= bit width)`
+- Pointer dereferencing (`*p`), pointer arithmetic, raw address casts (both to and from `T*`), and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`.
+- Explicit casts (`u16(x)`, `u32(x)`, `i64(x)`, `f32(x)`, `f64(x)`, `byte(x)`) are required; implicit narrowing is forbidden. Bitwise, shift, and `%` operators on floats are rejected (`E0207`).
 
 ## 3. Grammar
 

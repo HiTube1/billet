@@ -1,3 +1,4 @@
+pub mod fmt_ir;
 pub mod lower;
 pub mod opt;
 pub mod verify;
@@ -72,6 +73,26 @@ pub enum IrBinOp {
     ULe,
     UGt,
     UGe,
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
+    F32Eq,
+    F32Ne,
+    F32Lt,
+    F32Le,
+    F32Gt,
+    F32Ge,
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    F64Eq,
+    F64Ne,
+    F64Lt,
+    F64Le,
+    F64Gt,
+    F64Ge,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -80,6 +101,23 @@ pub enum IrUnaryOp {
     Neg,
     Not,
     BitNot,
+    F32Neg,
+    F64Neg,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FloatCastKind {
+    SIntToF32,
+    UIntToF32,
+    SIntToF64,
+    UIntToF64,
+    F32ToSInt,
+    F32ToUInt,
+    F64ToSInt,
+    F64ToUInt,
+    F32ToF64,
+    F64ToF32,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -87,6 +125,7 @@ pub enum IrUnaryOp {
 pub enum SysCallKind {
     IoWriteBytes { stderr: bool },
     IoWriteInt { stderr: bool, signed: bool },
+    IoWriteFloat { stderr: bool, is_f32: bool },
     IoWriteBool { stderr: bool },
     IoWriteNewline { stderr: bool },
     IoRead,
@@ -135,6 +174,7 @@ pub enum IrOp {
         op: IrBinOp,
         lhs: VReg,
         rhs: VReg,
+        width: u8,
     },
     Unary {
         op: IrUnaryOp,
@@ -146,6 +186,10 @@ pub enum IrOp {
         from_signed: bool,
         to_width: u8,
         to_signed: bool,
+    },
+    FloatCast {
+        src: VReg,
+        kind: FloatCastKind,
     },
     BoundsCheck {
         idx: VReg,
@@ -185,7 +229,13 @@ impl IrInst {
                 | IrOp::Call { .. }
                 | IrOp::SysCall { .. }
                 | IrOp::BinOp {
-                    op: IrBinOp::SDiv | IrBinOp::UDiv | IrBinOp::SMod | IrBinOp::UMod,
+                    op: IrBinOp::SDiv
+                        | IrBinOp::UDiv
+                        | IrBinOp::SMod
+                        | IrBinOp::UMod
+                        | IrBinOp::Shl
+                        | IrBinOp::LShr
+                        | IrBinOp::AShr,
                     ..
                 }
         )

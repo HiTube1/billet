@@ -63,6 +63,11 @@ fn examples_and_pass_tests_match_o0_and_o2() {
             "mmio",
         ),
         (
+            "examples/float_sse2.blt",
+            "sum=3.75 prod=3.375 neg=-1.5\nq32=1.75 as_int=15\n",
+            "float_sse2",
+        ),
+        (
             "tests/pass/mem_and_errors.blt",
             "copied=4 eq=true a=42 b=99\n",
             "mem_err",
@@ -170,4 +175,239 @@ fn cross_target_deterministic_win64_pe_and_linux_elf64() {
     assert_eq!(lb1.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
     assert_eq!(lb1.get(16..18), Some(&2u16.to_le_bytes()[..])); // ET_EXEC
     assert_eq!(lb1.get(18..20), Some(&62u16.to_le_bytes()[..])); // EM_X86_64
+}
+
+fn compile_and_run_inline(src: &str, opt_flag: &str, tag: &str) -> (Option<i32>, String, String) {
+    let pid = std::process::id();
+    let src_path = env::temp_dir().join(format!("billet_inline_{tag}_{opt_flag}_{pid}.blt"));
+    let ext = if cfg!(windows) { "exe" } else { "bin" };
+    let out_path = env::temp_dir().join(format!("billet_inline_{tag}_{opt_flag}_{pid}.{ext}"));
+    let _ = fs::write(&src_path, src);
+
+    let build = Command::new(billet_bin())
+        .arg("build")
+        .arg(opt_flag)
+        .arg("-o")
+        .arg(&out_path)
+        .arg(&src_path)
+        .output();
+    let _ = fs::remove_file(&src_path);
+    let Ok(b) = build else {
+        panic!("failed to spawn billet build for {tag}");
+    };
+    assert!(
+        b.status.success(),
+        "billet build {opt_flag} failed for {tag}:\n{}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+
+    let run = Command::new(&out_path).output();
+    let _ = fs::remove_file(&out_path);
+    let Ok(r) = run else {
+        panic!("failed to execute {tag}");
+    };
+    (
+        r.status.code(),
+        String::from_utf8_lossy(&r.stdout).into_owned(),
+        String::from_utf8_lossy(&r.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn narrow_int_width_wrapping_and_signed_o0_equals_o2() {
+    let src = r#"
+inc sys.io
+
+proc add_u8(a: u8, b: u8) : u8 { ret a + b }
+proc add_i8(a: i8, b: i8) : i8 { ret a + b }
+proc add_u16(a: u16, b: u16) : u16 { ret a + b }
+proc add_i32(a: i32, b: i32) : i32 { ret a + b }
+
+proc main() : i32 {
+    val u8_const_ok: bool = (u8(200) + u8(100)) == u8(44)
+    val u8_rt_ok: bool = add_u8(u8(200), u8(100)) == u8(44)
+    val i8_const_ok: bool = (i8(100) + i8(100)) < i8(0)
+    val i8_rt_ok: bool = add_i8(i8(100), i8(100)) < i8(0)
+    val u16_ok: bool = add_u16(u16(65530), u16(10)) == u16(4)
+    val i32_ok: bool = add_i32(i32(2147483647), i32(1)) < i32(0)
+    io.out(u8_const_ok, " ", u8_rt_ok, " ", i8_const_ok, " ", i8_rt_ok, " ", u16_ok, " ", i32_ok)
+    ret 0
+}
+"#;
+    let (c0, out0, _) = compile_and_run_inline(src, "-O0", "narrow");
+    let (c2, out2, _) = compile_and_run_inline(src, "-O2", "narrow");
+    assert_eq!(c0, Some(0));
+    assert_eq!(c2, Some(0));
+    assert_eq!(out0, "true true true true true true\n");
+    assert_eq!(out2, "true true true true true true\n");
+}
+
+#[test]
+fn runtime_traps_emit_descriptive_stderr_and_exit_101() {
+    let cases = [
+        (
+            "div_zero",
+            "proc div(a: i64, b: i64) : i64 { ret a / b }\nproc main() : i32 { val x = div(10, 0)\n ret i32(x) }\n",
+            "billet runtime trap: integer division or modulo by zero",
+        ),
+        (
+            "div_overflow",
+            "proc div(a: i64, b: i64) : i64 { ret a / b }\nproc main() : i32 { val m: i64 = -9223372036854775807 - 1\n val x = div(m, -1)\n ret i32(x) }\n",
+            "billet runtime trap: signed integer division overflow (i64::MIN / -1)",
+        ),
+        (
+            "slice_oob",
+            "proc get(s: byte[], i: u64) : byte { ret s[i] }\nproc main() : i32 { var b: byte[3] = zero\n val x = get(b, 5)\n ret i32(x) }\n",
+            "billet runtime trap: slice index out of bounds",
+        ),
+        (
+            "shift_oob_u8",
+            "proc sh(a: u8, b: u8) : u8 { ret a << b }\nproc main() : i32 { val x = sh(u8(1), u8(8))\n ret i32(x) }\n",
+            "billet runtime trap: shift count out of range (>= bit width)",
+        ),
+        (
+            "shift_oob_u64",
+            "proc sh(a: u64, b: u64) : u64 { ret a >> b }\nproc main() : i32 { val x = sh(u64(1), u64(64))\n ret i32(x) }\n",
+            "billet runtime trap: shift count out of range (>= bit width)",
+        ),
+    ];
+
+    for (tag, src, expected_msg) in cases {
+        let (code, _stdout, stderr) = compile_and_run_inline(src, "-O0", tag);
+        assert_eq!(code, Some(101), "{tag} should trap with exit code 101");
+        assert!(
+            stderr.contains(expected_msg),
+            "{tag} stderr mismatch: expected `{expected_msg}`, got `{stderr}`"
+        );
+    }
+}
+
+#[test]
+fn io_out_edge_cases_i64_min_u64_max_zero_empty_str() {
+    let src = r#"
+inc sys.io
+
+proc main() : i32 {
+    val min_i64: i64 = -9223372036854775807 - 1
+    val max_u64: u64 = 18446744073709551615
+    val z: i64 = 0
+    io.out("", min_i64, "|", max_u64, "|", z)
+    ret 0
+}
+"#;
+    let (c0, out0, _) = compile_and_run_inline(src, "-O0", "io_edge");
+    let (c2, out2, _) = compile_and_run_inline(src, "-O2", "io_edge");
+    assert_eq!(c0, Some(0));
+    assert_eq!(c2, Some(0));
+    assert_eq!(out0, "-9223372036854775808|18446744073709551615|0\n");
+    assert_eq!(out2, out0);
+}
+
+#[test]
+fn large_stack_frame_chkstk_4096_8192_16384_bytes() {
+    let src = r#"
+inc sys.io
+
+proc probe_4096() : u64 {
+    var buf: byte[4096] = zero
+    buf[0] = byte(10)
+    buf[2048] = byte(20)
+    buf[4095] = byte(30)
+    ret u64(buf[0]) + u64(buf[2048]) + u64(buf[4095])
+}
+
+proc probe_8192() : u64 {
+    var buf: byte[8192] = zero
+    buf[0] = byte(1)
+    buf[4096] = byte(2)
+    buf[8191] = byte(3)
+    ret u64(buf[0]) + u64(buf[4096]) + u64(buf[8191])
+}
+
+proc probe_16384() : u64 {
+    var buf: byte[16384] = zero
+    buf[0] = byte(7)
+    buf[8192] = byte(8)
+    buf[16383] = byte(9)
+    ret u64(buf[0]) + u64(buf[8192]) + u64(buf[16383])
+}
+
+proc main() : i32 {
+    io.out(probe_4096(), ",", probe_8192(), ",", probe_16384())
+    ret 0
+}
+"#;
+    let (c, out, _) = compile_and_run_inline(src, "-O2", "chkstk");
+    assert_eq!(c, Some(0));
+    assert_eq!(out, "60,6,24\n");
+}
+
+#[test]
+fn compiler_debugger_emit_flags_tokens_ast_ir_asm() {
+    let root = workspace_root();
+    let hello = root.join("examples/hello.blt");
+    let Ok(out) = Command::new(billet_bin())
+        .args([
+            "check",
+            "--emit-tokens",
+            "--emit-ast",
+            "--emit-ir",
+            "--emit-asm",
+        ])
+        .arg(&hello)
+        .output()
+    else {
+        panic!("failed to run billet check --emit-*");
+    };
+    assert!(
+        out.status.success(),
+        "billet check --emit-* failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("=== TOKENS ==="));
+    assert!(stdout.contains("=== AST ==="));
+    assert!(stdout.contains("=== IR ==="));
+    assert!(stdout.contains("=== ASM ==="));
+}
+
+#[test]
+fn negative_sema_v0_1_1_rejects_optional_float_bitwise_and_ptr_cast() {
+    let pid = std::process::id();
+    let cases = [
+        (
+            "opt_ty",
+            "proc f(x: i32?) : i32 { ret 0 }\nproc main() : i32 { ret 0 }\n",
+            "E0215",
+        ),
+        (
+            "flt_rem",
+            "proc main() : i32 { val x: f64 = 1.0 % 2.0\n ret 0 }\n",
+            "E0207",
+        ),
+        (
+            "flt_shl",
+            "proc main() : i32 { val x: f64 = 1.0 << 2.0\n ret 0 }\n",
+            "E0207",
+        ),
+        (
+            "ptr_cast",
+            "proc f(p: u8*) : u64 { ret u64(p) }\nproc main() : i32 { ret 0 }\n",
+            "E0205",
+        ),
+    ];
+    for (tag, src, expected_code) in cases {
+        let p = env::temp_dir().join(format!("billet_neg_{tag}_{pid}.blt"));
+        let _ = fs::write(&p, src);
+        let Ok(out) = Command::new(billet_bin()).arg("check").arg(&p).output() else {
+            panic!("failed to run billet check for {tag}");
+        };
+        let _ = fs::remove_file(&p);
+        assert!(!out.status.success(), "{tag} must fail typechecking");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "{tag} expected {expected_code}, got:\n{stderr}"
+        );
+    }
 }

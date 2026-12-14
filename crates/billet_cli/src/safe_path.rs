@@ -1,6 +1,18 @@
-use std::fs;
-use std::io::Read as _;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn next_nonce() -> u64 {
+    let seq = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(0)
+    });
+    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
 
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap
 
@@ -114,10 +126,46 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("billet_out");
-    let tmp_name = format!("{file_name}.tmp.{pid}");
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)
-        .map_err(|e| format!("failed to write temp output `{}`: {e}", tmp_path.display()))?;
+
+    let mut tmp_path = PathBuf::new();
+    let mut created_file = None;
+    for _ in 0..16 {
+        let nonce = next_nonce();
+        let candidate = path.with_file_name(format!("{file_name}.tmp.{pid}.{nonce:016x}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                created_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp output `{}`: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    let mut file = created_file.ok_or_else(|| {
+        format!(
+            "failed to allocate unique temp output next to `{}`",
+            path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp output `{}`: {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
 
     #[cfg(unix)]
     {
@@ -138,6 +186,49 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         })?;
     }
     Ok(())
+}
+
+/// Atomically creates a brand-new unique temporary executable file using `O_CREAT | O_EXCL`
+/// (`OpenOptions::create_new(true)`) with PID + high-resolution nonce to prevent temp-file
+/// symlink/TOCTOU races.
+pub fn write_unique_temp_exe(prefix: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nonce = next_nonce();
+        let candidate = dir.join(format!("{prefix}_{pid}_{nonce:016x}.{ext}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes) {
+                    drop(f);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!(
+                        "failed to write temporary executable `{}`: {e}",
+                        candidate.display()
+                    ));
+                }
+                drop(f);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temporary executable `{}`: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("failed to allocate unique temporary executable path after 16 attempts".into())
 }
 
 #[cfg(test)]

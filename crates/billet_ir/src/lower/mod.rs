@@ -1,0 +1,369 @@
+mod abi;
+mod expr;
+mod intrinsics;
+mod stmt;
+
+use crate::{
+    BlockId, IrBinOp, IrBlock, IrFunc, IrInst, IrModule, IrOp, IrParam, SlotId, StackSlot,
+    Terminator, VReg,
+};
+use billet_ast::{AstModule, AtRetBody, ExprId};
+use billet_sema::ty::{AbiClass, LocalId, PassMode, TyId};
+use billet_sema::{TypedModule, TypedProc};
+use billet_span::StringInterner;
+use std::collections::HashMap;
+
+pub fn lower(ast: &AstModule, typed: &TypedModule, interner: &StringInterner) -> IrModule {
+    let mut rodata = Vec::new();
+    let mut funcs = Vec::with_capacity(typed.procs.len());
+    let mut entry_proc = None;
+
+    for tproc in &typed.procs {
+        let name = interner.resolve(tproc.sig.name).to_owned();
+        if name == "main" {
+            entry_proc = Some(tproc.sig.id);
+        }
+        let f = lower_proc(ast, typed, tproc, &name, &mut rodata);
+        funcs.push(f);
+    }
+
+    IrModule {
+        funcs,
+        rodata,
+        entry_proc,
+    }
+}
+
+struct LoopTargets {
+    continue_bb: BlockId,
+    break_bb: BlockId,
+    defer_depth: usize,
+}
+
+struct FnLowerer<'a> {
+    ast: &'a AstModule,
+    typed: &'a TypedModule,
+    tproc: &'a TypedProc,
+    rodata: &'a mut Vec<Vec<u8>>,
+    params: Vec<IrParam>,
+    has_sret: bool,
+    sret_vreg: Option<VReg>,
+    ret_ty: TyId,
+    ret_abi: AbiClass,
+    ret_mode: PassMode,
+    slots: Vec<StackSlot>,
+    local_slots: HashMap<LocalId, (SlotId, TyId)>,
+    blocks: Vec<IrBlock>,
+    cur_bb: usize,
+    terminated: bool,
+    call_args: Vec<VReg>,
+    next_vreg: u32,
+    defer_stack: Vec<AtRetBody>,
+    loop_stack: Vec<LoopTargets>,
+}
+
+fn lower_proc(
+    ast: &AstModule,
+    typed: &TypedModule,
+    tproc: &TypedProc,
+    name: &str,
+    rodata: &mut Vec<Vec<u8>>,
+) -> IrFunc {
+    let ret_ty = tproc.sig.ret_ty;
+    let ret_abi = typed.types.abi_of(ret_ty);
+    let ret_mode = ret_abi.pass_mode();
+    let has_sret = matches!(ret_mode, PassMode::IndirectPtr { .. });
+
+    let mut l = FnLowerer {
+        ast,
+        typed,
+        tproc,
+        rodata,
+        params: Vec::new(),
+        has_sret,
+        sret_vreg: None,
+        ret_ty,
+        ret_abi,
+        ret_mode,
+        slots: Vec::new(),
+        local_slots: HashMap::new(),
+        blocks: Vec::new(),
+        cur_bb: 0,
+        terminated: false,
+        call_args: Vec::new(),
+        next_vreg: 0,
+        defer_stack: Vec::new(),
+        loop_stack: Vec::new(),
+    };
+
+    let entry = l.new_block();
+    l.switch_block(entry);
+
+    if has_sret {
+        let sret = l.new_vreg();
+        l.sret_vreg = Some(sret);
+        l.params.push(IrParam {
+            vreg: sret,
+            mode: PassMode::DirectReg {
+                width: 8,
+                signed: false,
+                is_float: false,
+            },
+        });
+    }
+
+    for loc in &tproc.locals {
+        let abi = typed.types.abi_of(loc.ty);
+        let size = abi.size().max(1);
+        let align = abi.align().max(1);
+        let slot = l.alloc_slot(size, align);
+        l.local_slots.insert(loc.id, (slot, loc.ty));
+    }
+
+    let mut param_idx = 0usize;
+    for loc in &tproc.locals {
+        if !loc.is_param {
+            continue;
+        }
+        if param_idx >= tproc.sig.params.len() {
+            break;
+        }
+        param_idx += 1;
+        let abi = typed.types.abi_of(loc.ty);
+        let pmode = abi.pass_mode();
+        if pmode == PassMode::Void {
+            continue;
+        }
+        let v = l.new_vreg();
+        l.params.push(IrParam {
+            vreg: v,
+            mode: pmode,
+        });
+        if let Some(&(slot, _)) = l.local_slots.get(&loc.id) {
+            let dst = l.emit_stack_addr(slot);
+            match pmode {
+                PassMode::Void => {}
+                PassMode::DirectReg { width, .. } => {
+                    l.emit(
+                        None,
+                        IrOp::Store {
+                            addr: dst,
+                            val: v,
+                            width,
+                        },
+                    );
+                }
+                PassMode::IndirectPtr { size, .. } => {
+                    if let Ok(sz) = u32::try_from(size) {
+                        if sz > 0 {
+                            l.emit(
+                                None,
+                                IrOp::Memcpy {
+                                    dst,
+                                    src: v,
+                                    size: sz,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = l.lower_block(tproc.body, None);
+
+    if !l.terminated {
+        l.emit_defers_down_to(0);
+        match l.ret_mode {
+            PassMode::Void => l.terminate(Terminator::Ret(None)),
+            PassMode::DirectReg { .. } => {
+                let z = l.emit_const(0);
+                l.terminate(Terminator::Ret(Some(z)));
+            }
+            PassMode::IndirectPtr { .. } => {
+                l.terminate(Terminator::Ret(l.sret_vreg));
+            }
+        }
+    }
+
+    IrFunc {
+        id: tproc.sig.id,
+        name: name.to_owned(),
+        params: l.params,
+        has_sret: l.has_sret,
+        ret_mode: l.ret_mode,
+        slots: l.slots,
+        blocks: l.blocks,
+        call_args: l.call_args,
+        next_vreg: l.next_vreg,
+    }
+}
+
+impl<'a> FnLowerer<'a> {
+    fn new_vreg(&mut self) -> VReg {
+        let idx = usize::try_from(self.next_vreg).unwrap_or(0);
+        self.next_vreg = self.next_vreg.saturating_add(1);
+        VReg::from_index(idx).unwrap_or_else(|| unreachable!())
+    }
+
+    fn alloc_slot(&mut self, size: u64, align: u64) -> SlotId {
+        let id = SlotId::from_index(self.slots.len()).unwrap_or_else(|| unreachable!());
+        self.slots.push(StackSlot {
+            id,
+            size: size.max(1),
+            align: align.max(1),
+        });
+        id
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId::from_index(self.blocks.len()).unwrap_or_else(|| unreachable!());
+        self.blocks.push(IrBlock {
+            id,
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::TrapAbort,
+        });
+        id
+    }
+
+    fn switch_block(&mut self, id: BlockId) {
+        self.cur_bb = id.index();
+        self.terminated = false;
+    }
+
+    fn emit(&mut self, dst: Option<VReg>, op: IrOp) {
+        if self.terminated {
+            return;
+        }
+        if let Some(bb) = self.blocks.get_mut(self.cur_bb) {
+            bb.insts.push(IrInst { dst, op });
+        }
+    }
+
+    fn terminate(&mut self, term: Terminator) {
+        if self.terminated {
+            return;
+        }
+        if let Some(bb) = self.blocks.get_mut(self.cur_bb) {
+            bb.term = term;
+        }
+        self.terminated = true;
+    }
+
+    fn emit_const(&mut self, val: i64) -> VReg {
+        let d = self.new_vreg();
+        self.emit(Some(d), IrOp::ConstInt(val));
+        d
+    }
+
+    fn emit_stack_addr(&mut self, slot: SlotId) -> VReg {
+        let d = self.new_vreg();
+        self.emit(Some(d), IrOp::StackAddr(slot));
+        d
+    }
+
+    fn emit_binop(&mut self, op: IrBinOp, lhs: VReg, rhs: VReg) -> VReg {
+        self.emit_binop_w(op, lhs, rhs, 8)
+    }
+
+    fn emit_binop_w(&mut self, op: IrBinOp, lhs: VReg, rhs: VReg, width: u8) -> VReg {
+        let d = self.new_vreg();
+        self.emit(
+            Some(d),
+            IrOp::BinOp {
+                op,
+                lhs,
+                rhs,
+                width,
+            },
+        );
+        d
+    }
+
+    fn emit_normalize_int(&mut self, src: VReg, width: u8, signed: bool) -> VReg {
+        if width >= 8 {
+            return src;
+        }
+        let d = self.new_vreg();
+        self.emit(
+            Some(d),
+            IrOp::Cast {
+                src,
+                from_width: 8,
+                from_signed: signed,
+                to_width: width,
+                to_signed: signed,
+            },
+        );
+        d
+    }
+
+    fn emit_add_const(&mut self, base: VReg, offset: u64) -> VReg {
+        if offset == 0 {
+            return base;
+        }
+        let off_i64 = i64::try_from(offset).unwrap_or(0);
+        let c = self.emit_const(off_i64);
+        self.emit_binop(IrBinOp::Add, base, c)
+    }
+
+    fn push_call_args(&mut self, args: &[VReg]) -> (u32, u16) {
+        let start = u32::try_from(self.call_args.len()).unwrap_or(0);
+        let len = u16::try_from(args.len()).unwrap_or(0);
+        self.call_args.extend_from_slice(args);
+        (start, len)
+    }
+
+    fn expr_ty(&self, id: ExprId) -> TyId {
+        self.typed
+            .expr_types
+            .get(id.index())
+            .copied()
+            .unwrap_or(self.typed.types.ty_error)
+    }
+
+    fn emit_store_val(&mut self, dst_addr: VReg, val: VReg, ty: TyId) {
+        match self.typed.types.abi_of(ty) {
+            AbiClass::Void => {}
+            AbiClass::Scalar { width, .. } => {
+                self.emit(
+                    None,
+                    IrOp::Store {
+                        addr: dst_addr,
+                        val,
+                        width,
+                    },
+                );
+            }
+            AbiClass::Aggregate { size: 0, .. } => {}
+            AbiClass::Aggregate { size, .. } => {
+                if let Ok(sz) = u32::try_from(size) {
+                    self.emit(
+                        None,
+                        IrOp::Memcpy {
+                            dst: dst_addr,
+                            src: val,
+                            size: sz,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn emit_defers_down_to(&mut self, mark: usize) {
+        let to_run: Vec<AtRetBody> = self.defer_stack.iter().skip(mark).rev().cloned().collect();
+        for body in to_run {
+            match body {
+                AtRetBody::Block(b) => {
+                    let _ = self.lower_block(b, None);
+                }
+                AtRetBody::Expr(e) => {
+                    let _ = self.lower_expr(e);
+                }
+            }
+        }
+    }
+}

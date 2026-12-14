@@ -1,0 +1,659 @@
+use crate::scope::LocalBinding;
+use crate::ty::{Ty, TyId};
+use crate::{Resolution, Sema, SysIntrinsic};
+use billet_ast::{BinaryOp, Expr, ExprId, UnaryOp};
+use billet_span::{Span, SymId};
+use std::collections::HashSet;
+
+impl<'a> Sema<'a> {
+    pub(super) fn check_expr(&mut self, expr_id: ExprId, expected: Option<TyId>) -> TyId {
+        let Some(expr) = self.ast.expr(expr_id).cloned() else {
+            return self.types.ty_error;
+        };
+        let span = self.ast.expr_span(expr_id).unwrap_or_else(|| {
+            Span::new(
+                billet_span::FileId::from_index(0).unwrap_or_else(|| unreachable!()),
+                0,
+                0,
+            )
+        });
+        let ty = match expr {
+            Expr::IntLit(_) => {
+                if let Some(exp) = expected {
+                    if self.types.is_int(exp) {
+                        exp
+                    } else {
+                        self.types.ty_i64
+                    }
+                } else {
+                    self.types.ty_i64
+                }
+            }
+            Expr::FloatLit(_) => {
+                if expected == Some(self.types.ty_f32) {
+                    self.types.ty_f32
+                } else {
+                    self.types.ty_f64
+                }
+            }
+            Expr::BoolLit(_) => self.types.ty_bool,
+            Expr::CharLit(_) => {
+                if let Some(exp) = expected {
+                    if self.types.is_int(exp) {
+                        exp
+                    } else {
+                        self.types.ty_u8
+                    }
+                } else {
+                    self.types.ty_u8
+                }
+            }
+            Expr::StrLit(_) => self.types.ty_byte_slice,
+            Expr::Zero => expected.unwrap_or(self.types.ty_i64),
+            Expr::Ident(sym) => self.check_ident(expr_id, sym, span),
+            Expr::Unary { op, operand } => self.check_unary(op, operand, expected, span),
+            Expr::Binary { op, lhs, rhs } => self.check_binary(op, lhs, rhs, expected, span),
+            Expr::Call { callee, args } => self.check_call(expr_id, callee, &args, span),
+            Expr::Index { base, index } => {
+                let bty = self.check_expr(base, None);
+                let ity = self.check_expr(index, Some(self.types.ty_u64));
+                if !self.types.is_int(ity) && ity != self.types.ty_error {
+                    self.error("E0207", span, "index must be an integer");
+                }
+                match self.types.get(bty) {
+                    Ty::Slice(elem) | Ty::Array { elem, .. } => elem,
+                    Ty::Ptr(elem) => {
+                        if self.in_raw_depth == 0 {
+                            self.error(
+                                "E0205",
+                                span,
+                                "indexing raw pointer requires `raw` block or `raw proc`",
+                            );
+                        }
+                        elem
+                    }
+                    Ty::Error => self.types.ty_error,
+                    _ => {
+                        self.error("E0207", span, "cannot index non-slice/array value");
+                        self.types.ty_error
+                    }
+                }
+            }
+            Expr::Field { base, field } => self.check_field(expr_id, base, field, span),
+            Expr::StructLit { name, fields } => self.check_struct_lit(name, &fields, span),
+            Expr::ArrayLit(elems) => self.check_array_lit(&elems, expected, span),
+            Expr::Catch {
+                expr: inner,
+                err_binding,
+                handler,
+            } => {
+                let ity = self.check_expr(inner, None);
+                match self.types.get(ity) {
+                    Ty::ErrorUnion { ok, err } => {
+                        self.scopes.push_scope();
+                        if let Some(lid) = self.alloc_local(err_binding, err, false, false) {
+                            self.cur_expr_locals.insert(expr_id, lid);
+                            self.scopes.define(
+                                err_binding,
+                                LocalBinding {
+                                    id: lid,
+                                    ty: err,
+                                    is_mut: false,
+                                },
+                            );
+                        }
+                        let hty = self.check_block(handler, Some(ok));
+                        self.scopes.pop_scope();
+                        if hty != self.types.ty_void && hty != ok && hty != self.types.ty_error {
+                            self.error(
+                                "E0207",
+                                span,
+                                "`catch` handler result type does not match ok type",
+                            );
+                        }
+                        ok
+                    }
+                    Ty::Error => self.types.ty_error,
+                    _ => {
+                        self.error("E0210", span, "`catch` requires an error union `T!E`");
+                        self.types.ty_error
+                    }
+                }
+            }
+            Expr::CmpExpr { scrutinee, arms } => self.check_cmp(scrutinee, &arms, expected, span),
+            Expr::LdVol(ptr) => {
+                if self.in_raw_depth == 0 {
+                    self.error(
+                        "E0205",
+                        span,
+                        "`ld.vol` is only allowed inside `raw { ... }` or `raw proc`",
+                    );
+                }
+                let pty = self.check_expr(ptr, None);
+                match self.types.get(pty) {
+                    Ty::Ptr(elem) => elem,
+                    Ty::Error => self.types.ty_error,
+                    _ => {
+                        self.error("E0207", span, "`ld.vol` requires a pointer `T*`");
+                        self.types.ty_error
+                    }
+                }
+            }
+            Expr::StVol { ptr, val } => {
+                if self.in_raw_depth == 0 {
+                    self.error(
+                        "E0205",
+                        span,
+                        "`st.vol` is only allowed inside `raw { ... }` or `raw proc`",
+                    );
+                }
+                let pty = self.check_expr(ptr, None);
+                match self.types.get(pty) {
+                    Ty::Ptr(elem) => {
+                        let vty = self.check_expr(val, Some(elem));
+                        self.check_assignable(elem, vty, val, span);
+                    }
+                    Ty::Error => {}
+                    _ => {
+                        self.error("E0207", span, "`st.vol` requires a pointer `T*`");
+                    }
+                }
+                self.types.ty_void
+            }
+            Expr::SizeOf(tid) => {
+                let t = self.resolve_type(tid);
+                let sz = self.types.abi_of(t).size();
+                self.const_eval.insert(expr_id, sz);
+                expected
+                    .filter(|&e| self.types.is_int(e))
+                    .unwrap_or(self.types.ty_u64)
+            }
+            Expr::AlignOf(tid) => {
+                let t = self.resolve_type(tid);
+                let al = self.types.abi_of(t).align();
+                self.const_eval.insert(expr_id, al);
+                expected
+                    .filter(|&e| self.types.is_int(e))
+                    .unwrap_or(self.types.ty_u64)
+            }
+        };
+        self.set_expr_ty(expr_id, ty)
+    }
+
+    fn check_ident(&mut self, expr_id: ExprId, sym: SymId, span: Span) -> TyId {
+        if let Some(binding) = self.scopes.lookup(sym) {
+            self.resolutions
+                .insert(expr_id, Resolution::Local(binding.id));
+            return binding.ty;
+        }
+        if let Some(&pid) = self.proc_by_name.get(&sym) {
+            self.resolutions.insert(expr_id, Resolution::Proc(pid));
+            return self.types.ty_void;
+        }
+        if let Some(&fid) = self.flag_by_name.get(&sym) {
+            self.resolutions
+                .insert(expr_id, Resolution::FlagNamespace(fid));
+            return self.types.ty_void;
+        }
+        if let Some(prim) = self.builtin_type_by_name(sym) {
+            self.resolutions.insert(expr_id, Resolution::Cast(prim));
+            return self.types.ty_void;
+        }
+        let name = self.interner.resolve(sym);
+        if matches!(name, "io" | "mem" | "os") {
+            let full = format!("sys.{name}");
+            if self.imported_modules.contains(&full) {
+                self.resolutions
+                    .insert(expr_id, Resolution::ModuleNamespace(sym));
+                return self.types.ty_void;
+            }
+        }
+        self.error("E0206", span, format!("unresolved identifier `{name}`"));
+        self.types.ty_error
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: ExprId,
+        expected: Option<TyId>,
+        span: Span,
+    ) -> TyId {
+        match op {
+            UnaryOp::Neg => {
+                let t = self.check_expr(operand, expected);
+                if !self.types.is_int(t) && !self.types.is_float(t) && t != self.types.ty_error {
+                    self.error("E0207", span, "unary `-` requires numeric operand");
+                }
+                t
+            }
+            UnaryOp::Not => {
+                let t = self.check_expr(operand, Some(self.types.ty_bool));
+                if t != self.types.ty_bool && t != self.types.ty_error {
+                    self.error("E0207", span, "logical `!` requires `bool` operand");
+                }
+                self.types.ty_bool
+            }
+            UnaryOp::BitNot => {
+                let t = self.check_expr(operand, expected);
+                if !self.types.is_int(t) && t != self.types.ty_error {
+                    self.error("E0207", span, "bitwise `~` requires integer operand");
+                }
+                t
+            }
+            UnaryOp::AddrOf => {
+                let t = self.check_expr(operand, None);
+                self.types.intern(Ty::Ptr(t))
+            }
+            UnaryOp::Deref => {
+                if self.in_raw_depth == 0 {
+                    self.error(
+                        "E0205",
+                        span,
+                        "pointer dereference `*ptr` is only allowed inside `raw { ... }` or `raw proc`",
+                    );
+                }
+                let t = self.check_expr(operand, None);
+                match self.types.get(t) {
+                    Ty::Ptr(inner) => inner,
+                    Ty::Error => self.types.ty_error,
+                    _ => {
+                        self.error("E0207", span, "cannot dereference non-pointer type");
+                        self.types.ty_error
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        expected: Option<TyId>,
+        span: Span,
+    ) -> TyId {
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let lt = self.check_expr(lhs, Some(self.types.ty_bool));
+                let rt = self.check_expr(rhs, Some(self.types.ty_bool));
+                if (lt != self.types.ty_bool && lt != self.types.ty_error)
+                    || (rt != self.types.ty_bool && rt != self.types.ty_error)
+                {
+                    self.error("E0207", span, "logical operator requires `bool` operands");
+                }
+                self.types.ty_bool
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let lt = self.check_expr(lhs, None);
+                let rt = self.check_expr(rhs, Some(lt));
+                if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                    self.error("E0207", span, "comparison operand types do not match");
+                }
+                self.types.ty_bool
+            }
+            BinaryOp::Add | BinaryOp::Sub => {
+                let lt = self.check_expr(lhs, expected);
+                if self.types.is_ptr(lt) {
+                    if self.in_raw_depth == 0 {
+                        self.error(
+                            "E0205",
+                            span,
+                            "pointer arithmetic is only allowed inside `raw { ... }` or `raw proc`",
+                        );
+                    }
+                    let rt = self.check_expr(rhs, Some(self.types.ty_u64));
+                    if !self.types.is_int(rt) && rt != self.types.ty_error {
+                        self.error("E0207", span, "pointer arithmetic offset must be integer");
+                    }
+                    return lt;
+                }
+                let rt = self.check_expr(rhs, Some(lt));
+                if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                    self.error(
+                        "E0207",
+                        span,
+                        "binary arithmetic operand types do not match",
+                    );
+                }
+                lt
+            }
+            BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr => {
+                let lt = self.check_expr(lhs, expected);
+                let rt = self.check_expr(rhs, Some(lt));
+                if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                    self.error("E0207", span, "binary operand types do not match");
+                }
+                if matches!(
+                    op,
+                    BinaryOp::Rem
+                        | BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                ) && matches!(self.types.get(lt), Ty::Float(_))
+                {
+                    self.error(
+                        "E0207",
+                        span,
+                        "bitwise, shift, and remainder operators require integer operands",
+                    );
+                }
+                lt
+            }
+        }
+    }
+
+    fn check_field(&mut self, expr_id: ExprId, base: ExprId, field: SymId, span: Span) -> TyId {
+        let bty = self.check_expr(base, None);
+        if let Some(&res) = self.resolutions.get(&base) {
+            match res {
+                Resolution::FlagNamespace(fid) => {
+                    if let Some(finfo) = self.types.flag(fid).cloned() {
+                        if let Some(&(_, tag, _)) =
+                            finfo.variants.iter().find(|(vn, _, _)| *vn == field)
+                        {
+                            self.resolutions
+                                .insert(expr_id, Resolution::FlagVariant { flag: fid, tag });
+                            return self.types.intern(Ty::Flag(fid));
+                        }
+                    }
+                    self.error(
+                        "E0206",
+                        span,
+                        format!("unknown flag variant `{}`", self.interner.resolve(field)),
+                    );
+                    return self.types.ty_error;
+                }
+                Resolution::ModuleNamespace(mod_sym) => {
+                    let m = self.interner.resolve(mod_sym);
+                    let f = self.interner.resolve(field);
+                    let intr = match (m, f) {
+                        ("io", "out") => Some(SysIntrinsic::IoOut),
+                        ("io", "err") => Some(SysIntrinsic::IoErr),
+                        ("io", "read") => Some(SysIntrinsic::IoRead),
+                        ("io", "clear") => Some(SysIntrinsic::IoClear),
+                        ("mem", "copy") => Some(SysIntrinsic::MemCopy),
+                        ("mem", "zero") => Some(SysIntrinsic::MemZero),
+                        ("mem", "eq") => Some(SysIntrinsic::MemEq),
+                        ("os", "exit") => Some(SysIntrinsic::OsExit),
+                        _ => None,
+                    };
+                    if let Some(i) = intr {
+                        self.resolutions.insert(expr_id, Resolution::Intrinsic(i));
+                        return self.types.ty_void;
+                    }
+                    self.error("E0206", span, format!("unknown intrinsic `{m}.{f}`"));
+                    return self.types.ty_error;
+                }
+                _ => {}
+            }
+        }
+
+        // Built-in `.len` on slices and arrays
+        if self.interner.resolve(field) == "len"
+            && matches!(self.types.get(bty), Ty::Slice(_) | Ty::Array { .. })
+        {
+            return self.types.ty_u64;
+        }
+
+        match self.types.get(bty) {
+            Ty::Data(did) => {
+                if let Some(dinfo) = self.types.data(did) {
+                    if let Some(fl) = dinfo.fields.iter().find(|fl| fl.name == field) {
+                        return fl.ty;
+                    }
+                }
+                self.error(
+                    "E0206",
+                    span,
+                    format!("no field `{}` on data struct", self.interner.resolve(field)),
+                );
+                self.types.ty_error
+            }
+            Ty::Error => self.types.ty_error,
+            _ => {
+                self.error("E0207", span, "field access on non-struct type");
+                self.types.ty_error
+            }
+        }
+    }
+
+    fn check_call(&mut self, expr_id: ExprId, callee: ExprId, args: &[ExprId], span: Span) -> TyId {
+        let _ = self.check_expr(callee, None);
+        let Some(&res) = self.resolutions.get(&callee) else {
+            self.error("E0207", span, "expression is not callable");
+            return self.types.ty_error;
+        };
+        match res {
+            Resolution::Cast(target_ty) => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "type cast expects exactly 1 argument");
+                    return target_ty;
+                }
+                if let Some(&arg) = args.first() {
+                    let src_ty = self.check_expr(arg, None);
+                    if (self.types.is_ptr(src_ty) || self.types.is_ptr(target_ty))
+                        && self.in_raw_depth == 0
+                    {
+                        self.error(
+                            "E0205",
+                            span,
+                            "casting to or from a raw pointer requires `raw` block or `raw proc`",
+                        );
+                    }
+                    self.cast_targets.insert(expr_id, target_ty);
+                }
+                target_ty
+            }
+            Resolution::Proc(pid) => {
+                let Some(sig) = self.proc_sigs.get(pid.index()).cloned() else {
+                    return self.types.ty_error;
+                };
+                if sig.is_raw && self.in_raw_depth == 0 {
+                    self.error(
+                        "E0205",
+                        span,
+                        format!(
+                            "calling `raw proc {}` requires `raw` block or `raw proc`",
+                            self.interner.resolve(sig.name)
+                        ),
+                    );
+                }
+                if args.len() != sig.params.len() {
+                    self.error(
+                        "E0207",
+                        span,
+                        format!(
+                            "expected {} arguments, found {}",
+                            sig.params.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (&arg, &(_, pty)) in args.iter().zip(sig.params.iter()) {
+                    let aty = self.check_expr(arg, Some(pty));
+                    self.check_assignable(pty, aty, arg, span);
+                }
+                sig.ret_ty
+            }
+            Resolution::Intrinsic(intr) => self.check_intrinsic_call(intr, args, span),
+            _ => {
+                self.error("E0207", span, "expression is not callable");
+                self.types.ty_error
+            }
+        }
+    }
+
+    fn check_intrinsic_call(&mut self, intr: SysIntrinsic, args: &[ExprId], span: Span) -> TyId {
+        match intr {
+            SysIntrinsic::IoOut | SysIntrinsic::IoErr => {
+                for &arg in args {
+                    let aty = self.check_expr(arg, None);
+                    if matches!(self.types.get(aty), Ty::Array { elem, .. } if elem == self.types.ty_u8)
+                    {
+                        self.coerce_array_to_slice.insert(arg);
+                    }
+                }
+                self.types.ty_void
+            }
+            SysIntrinsic::IoRead => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "`io.read` expects 1 `byte[]` argument");
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                self.types.ty_u64
+            }
+            SysIntrinsic::IoClear | SysIntrinsic::MemZero => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "expected 1 `byte[]` argument");
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                self.types.ty_void
+            }
+            SysIntrinsic::MemCopy => {
+                if args.len() != 2 {
+                    self.error("E0207", span, "`mem.copy` expects 2 `byte[]` arguments");
+                }
+                for &arg in args.iter().take(2) {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                self.types.ty_u64
+            }
+            SysIntrinsic::MemEq => {
+                if args.len() != 2 {
+                    self.error("E0207", span, "`mem.eq` expects 2 `byte[]` arguments");
+                }
+                for &arg in args.iter().take(2) {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                self.types.ty_bool
+            }
+            SysIntrinsic::OsExit => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "`os.exit` expects 1 `i32` argument");
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_i32));
+                    self.check_assignable(self.types.ty_i32, aty, arg, span);
+                }
+                self.types.ty_void
+            }
+        }
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        name: SymId,
+        fields: &[(SymId, ExprId, Span)],
+        span: Span,
+    ) -> TyId {
+        let Some(&did) = self.data_by_name.get(&name) else {
+            self.error(
+                "E0206",
+                span,
+                format!("unknown `data` struct `{}`", self.interner.resolve(name)),
+            );
+            return self.types.ty_error;
+        };
+        let Some(dinfo) = self.types.data(did).cloned() else {
+            return self.types.ty_error;
+        };
+        let mut provided = HashSet::new();
+        for &(fname, fexpr, fspan) in fields {
+            if let Some(fl) = dinfo.fields.iter().find(|fl| fl.name == fname) {
+                let ety = self.check_expr(fexpr, Some(fl.ty));
+                self.check_assignable(fl.ty, ety, fexpr, fspan);
+                provided.insert(fname);
+            } else {
+                self.error(
+                    "E0206",
+                    fspan,
+                    format!(
+                        "unknown field `{}` on `{}`",
+                        self.interner.resolve(fname),
+                        self.interner.resolve(name)
+                    ),
+                );
+            }
+        }
+        if provided.len() < dinfo.fields.len() {
+            self.error(
+                "E0207",
+                span,
+                format!(
+                    "missing fields in `{}` struct literal",
+                    self.interner.resolve(name)
+                ),
+            );
+        }
+        self.types.intern(Ty::Data(did))
+    }
+
+    fn check_array_lit(&mut self, elems: &[ExprId], expected: Option<TyId>, span: Span) -> TyId {
+        let exp_elem = expected.and_then(|e| match self.types.get(e) {
+            Ty::Array { elem, .. } | Ty::Slice(elem) => Some(elem),
+            _ => None,
+        });
+        let mut elem_ty = exp_elem;
+        for &e in elems {
+            let t = self.check_expr(e, elem_ty);
+            if elem_ty.is_none() {
+                elem_ty = Some(t);
+            } else if let Some(et) = elem_ty {
+                self.check_assignable(et, t, e, span);
+            }
+        }
+        let et = elem_ty.unwrap_or(self.types.ty_u8);
+        let len = u64::try_from(elems.len()).unwrap_or(0);
+        self.types.intern(Ty::Array { elem: et, len })
+    }
+
+    pub(super) fn check_assignable(
+        &mut self,
+        expected: TyId,
+        actual: TyId,
+        expr_id: ExprId,
+        span: Span,
+    ) {
+        if expected == actual || expected == self.types.ty_error || actual == self.types.ty_error {
+            return;
+        }
+        // Array T[N] -> Slice T[] coercion
+        if let (Ty::Slice(se), Ty::Array { elem: ae, .. }) =
+            (self.types.get(expected), self.types.get(actual))
+        {
+            if se == ae {
+                self.coerce_array_to_slice.insert(expr_id);
+                return;
+            }
+        }
+        self.error(
+            "E0207",
+            span,
+            "type mismatch: explicit cast required (implicit narrowing or conversion is forbidden)",
+        );
+    }
+}

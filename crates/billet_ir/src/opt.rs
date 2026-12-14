@@ -41,26 +41,47 @@ fn opt_func(func: &mut IrFunc) {
                 IrOp::Unary { op, src } => {
                     if let (Some(d), Some(&c)) = (inst.dst, consts.get(&src)) {
                         let folded = match op {
-                            IrUnaryOp::Neg => c.wrapping_neg(),
-                            IrUnaryOp::Not => i64::from(c == 0),
-                            IrUnaryOp::BitNot => !c,
+                            IrUnaryOp::Neg => Some(c.wrapping_neg()),
+                            IrUnaryOp::Not => Some(i64::from(c == 0)),
+                            IrUnaryOp::BitNot => Some(!c),
+                            IrUnaryOp::F32Neg => Some(c ^ 0x8000_0000_i64),
+                            IrUnaryOp::F64Neg => Some(c ^ i64::MIN),
                         };
+                        if let Some(val) = folded {
+                            inst.op = IrOp::ConstInt(val);
+                            consts.insert(d, val);
+                        }
+                    }
+                }
+                IrOp::Cast {
+                    src,
+                    to_width,
+                    to_signed,
+                    ..
+                } => {
+                    if let (Some(d), Some(&c)) = (inst.dst, consts.get(&src)) {
+                        let folded = normalize_int_width(c, to_width, to_signed);
                         inst.op = IrOp::ConstInt(folded);
                         consts.insert(d, folded);
                     }
                 }
-                IrOp::BinOp { op, lhs, rhs } => {
+                IrOp::BinOp {
+                    op,
+                    lhs,
+                    rhs,
+                    width,
+                } => {
                     let lc = consts.get(&lhs).copied();
                     let rc = consts.get(&rhs).copied();
                     if let (Some(a), Some(b)) = (lc, rc) {
-                        if let Some(folded) = fold_binop(op, a, b) {
+                        if let Some(folded) = fold_binop(op, a, b, width) {
                             inst.op = IrOp::ConstInt(folded);
                             if let Some(d) = inst.dst {
                                 consts.insert(d, folded);
                             }
                         }
                     } else if let Some(b) = rc {
-                        // Algebraic identity simplifications
+                        // Algebraic identity simplifications (integer only; never fold float or trapping ops)
                         match (op, b) {
                             (IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitOr | IrBinOp::BitXor, 0)
                             | (IrBinOp::Mul, 1) => {
@@ -118,7 +139,22 @@ fn opt_func(func: &mut IrFunc) {
     }
 }
 
-fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
+fn normalize_int_width(val: i64, width: u8, signed: bool) -> i64 {
+    let bits = u64::from_ne_bytes(val.to_ne_bytes());
+    let b = bits.to_ne_bytes();
+    match (width, signed) {
+        (1, false) => i64::from(b[0]),
+        (1, true) => i64::from(i8::from_ne_bytes([b[0]])),
+        (2, false) => i64::from(u16::from_ne_bytes([b[0], b[1]])),
+        (2, true) => i64::from(i16::from_ne_bytes([b[0], b[1]])),
+        (4, false) => i64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+        (4, true) => i64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+        _ => val,
+    }
+}
+
+fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
+    let bit_width = u32::from(width).saturating_mul(8);
     match op {
         IrBinOp::Add => Some(a.wrapping_add(b)),
         IrBinOp::Sub => Some(a.wrapping_sub(b)),
@@ -159,16 +195,16 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
         IrBinOp::BitOr => Some(a | b),
         IrBinOp::BitXor => Some(a ^ b),
         IrBinOp::Shl => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
             Some(a.wrapping_shl(sh))
         }
         IrBinOp::LShr => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
             let ua = u64::from_ne_bytes(a.to_ne_bytes());
             Some(i64::from_ne_bytes((ua >> sh).to_ne_bytes()))
         }
         IrBinOp::AShr => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
             Some(a >> sh)
         }
         IrBinOp::Eq => Some(i64::from(a == b)),
@@ -197,6 +233,26 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
             let ub = u64::from_ne_bytes(b.to_ne_bytes());
             Some(i64::from(ua >= ub))
         }
+        IrBinOp::F32Add
+        | IrBinOp::F32Sub
+        | IrBinOp::F32Mul
+        | IrBinOp::F32Div
+        | IrBinOp::F32Eq
+        | IrBinOp::F32Ne
+        | IrBinOp::F32Lt
+        | IrBinOp::F32Le
+        | IrBinOp::F32Gt
+        | IrBinOp::F32Ge
+        | IrBinOp::F64Add
+        | IrBinOp::F64Sub
+        | IrBinOp::F64Mul
+        | IrBinOp::F64Div
+        | IrBinOp::F64Eq
+        | IrBinOp::F64Ne
+        | IrBinOp::F64Lt
+        | IrBinOp::F64Le
+        | IrBinOp::F64Gt
+        | IrBinOp::F64Ge => None,
     }
 }
 
@@ -234,7 +290,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, copies: &HashMap<VReg, VReg>, call_args:
             *lhs = resolve_copy(*lhs, copies);
             *rhs = resolve_copy(*rhs, copies);
         }
-        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => {
+        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
             *src = resolve_copy(*src, copies);
         }
         IrOp::BoundsCheck { idx, len } => {
@@ -314,7 +370,7 @@ fn collect_inst_uses(inst: &IrInst, call_args: &[VReg], out: &mut HashSet<VReg>)
             out.insert(lhs);
             out.insert(rhs);
         }
-        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => {
+        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
             out.insert(src);
         }
         IrOp::BoundsCheck { idx, len } => {

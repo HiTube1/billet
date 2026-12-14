@@ -1,0 +1,23 @@
+[package]
+name = "billet_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "billet"
+path = "src/main.rs"
+
+[dependencies]
+billet_span = { path = "../billet_span" }
+billet_diag = { path = "../billet_diag" }
+billet_lexer = { path = "../billet_lexer" }
+billet_ast = { path = "../billet_ast" }
+billet_parser = { path = "../billet_parser" }
+billet_sema = { path = "../billet_sema" }
+billet_ir = { path = "../billet_ir" }
+billet_codegen_x64 = { path = "../billet_codegen_x64" }
+billet_linker = { path = "../billet_linker" }
+
+[lints]
+workspace = true

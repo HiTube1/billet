@@ -1,0 +1,320 @@
+mod driver;
+mod safe_path;
+
+use billet_codegen_x64::Target;
+use billet_ir::OptLevel;
+use safe_path::{read_source_capped, write_file_atomic, SafeRelPath};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn host_target() -> Target {
+    if cfg!(windows) {
+        Target::Win64
+    } else {
+        Target::LinuxX64
+    }
+}
+
+fn default_out_path(input: &Path, target: Target) -> PathBuf {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("a");
+    match target {
+        Target::Win64 => input.with_file_name(format!("{stem}.exe")),
+        Target::LinuxX64 => input.with_file_name(stem),
+    }
+}
+
+fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        // Still reject control characters and ADS on the filename component
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(format!("illegal control character in path `{raw}`"));
+        }
+        Ok(p.to_path_buf())
+    } else {
+        SafeRelPath::parse(raw)
+            .map(|sp| sp.as_path().to_path_buf())
+            .map_err(|e| format!("unsafe relative path `{raw}`: {e:?}"))
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run_cli(&args) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("billet: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli(args: &[String]) -> Result<ExitCode, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        return Err("missing subcommand".into());
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    match cmd {
+        "--version" | "-V" => {
+            if !rest.is_empty() {
+                return Err("unexpected extra arguments after `--version`".into());
+            }
+            println!("billet {VERSION}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "--help" | "-h" => {
+            print_usage();
+            Ok(ExitCode::SUCCESS)
+        }
+        "check" => cmd_check(rest),
+        "build" => cmd_build(rest),
+        "run" => cmd_run(rest),
+        "test" => cmd_test(rest),
+        other => Err(format!(
+            "unknown subcommand `{other}` (expected build, run, check, test, --version)"
+        )),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "billet {VERSION} — standalone native x86-64 compiler\n\
+         \n\
+         USAGE:\n\
+         \tbillet check <file.blt>\n\
+         \tbillet build [--target win64|linux-x64] [-O0|-O2] [-o <output>] <file.blt>\n\
+         \tbillet run [-O0|-O2] <file.blt>\n\
+         \tbillet test <file.blt | dir>\n\
+         \tbillet --version"
+    );
+}
+
+fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
+    if args.len() != 1 {
+        return Err("`billet check` expects exactly one `<file.blt>` argument".into());
+    }
+    let Some(raw) = args.first() else {
+        return Err("missing input file".into());
+    };
+    if raw.starts_with('-') {
+        return Err(format!("unknown flag `{raw}` for `billet check`"));
+    }
+    let path = validate_cli_path(raw)?;
+    let src = read_source_capped(&path)?;
+    let name = path.display().to_string();
+    driver::check_bytes(&name, &src)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+    let mut target: Option<Target> = None;
+    let mut opt: Option<OptLevel> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match a {
+            "--target" => {
+                if target.is_some() {
+                    return Err("duplicate `--target` flag".into());
+                }
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing value after `--target`".into());
+                };
+                target = Some(match val {
+                    "win64" => Target::Win64,
+                    "linux-x64" => Target::LinuxX64,
+                    other => {
+                        return Err(format!(
+                            "unsupported target `{other}` (expected win64 or linux-x64)"
+                        ))
+                    }
+                });
+                i += 2;
+            }
+            "-o" | "--output" => {
+                if output.is_some() {
+                    return Err("duplicate `-o` / `--output` flag".into());
+                }
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing path after `-o`".into());
+                };
+                output = Some(validate_cli_path(val)?);
+                i += 2;
+            }
+            "-O0" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O0);
+                i += 1;
+            }
+            "-O2" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O2);
+                i += 1;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `billet build`"));
+            }
+            raw => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra input file `{raw}`"));
+                }
+                input = Some(validate_cli_path(raw)?);
+                i += 1;
+            }
+        }
+    }
+
+    let in_path = input.ok_or_else(|| "missing input `.blt` file".to_owned())?;
+    let tgt = target.unwrap_or_else(host_target);
+    let opt_level = opt.unwrap_or(OptLevel::O2);
+    let out_path = output.unwrap_or_else(|| default_out_path(&in_path, tgt));
+
+    let src = read_source_capped(&in_path)?;
+    let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
+    write_file_atomic(&out_path, &bytes)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
+    let mut opt: Option<OptLevel> = None;
+    let mut input: Option<PathBuf> = None;
+    for a in args {
+        match a.as_str() {
+            "-O0" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O0);
+            }
+            "-O2" => {
+                if opt.is_some() {
+                    return Err("duplicate optimization flag".into());
+                }
+                opt = Some(OptLevel::O2);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `billet run`"));
+            }
+            raw => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra input `{raw}`"));
+                }
+                input = Some(validate_cli_path(raw)?);
+            }
+        }
+    }
+    let in_path = input.ok_or_else(|| "missing input `.blt` file".to_owned())?;
+    let tgt = host_target();
+    let opt_level = opt.unwrap_or(OptLevel::O2);
+    let src = read_source_capped(&in_path)?;
+    let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
+
+    let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
+    let tmp_exe = env::temp_dir().join(format!("billet_run_{}.{ext}", std::process::id()));
+    write_file_atomic(&tmp_exe, &bytes)?;
+
+    let status = Command::new(&tmp_exe)
+        .status()
+        .map_err(|e| format!("failed to execute compiled binary: {e}"))?;
+    let _ = fs::remove_file(&tmp_exe);
+
+    let code = status.code().unwrap_or(1);
+    let exit_u8 = u8::try_from(code).unwrap_or(1);
+    Ok(ExitCode::from(exit_u8))
+}
+
+fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
+    if args.len() != 1 {
+        return Err("`billet test` expects a single `.blt` file or directory".into());
+    }
+    let Some(raw) = args.first() else {
+        return Err("missing test path".into());
+    };
+    if raw.starts_with('-') {
+        return Err(format!("unknown flag `{raw}` for `billet test`"));
+    }
+    let path = validate_cli_path(raw)?;
+    let mut files = Vec::new();
+    if path.is_dir() {
+        let entries = fs::read_dir(&path)
+            .map_err(|e| format!("failed to read test dir `{}`: {e}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let ep = entry.path();
+            if ep.extension().and_then(|s| s.to_str()) == Some("blt") {
+                files.push(ep);
+            }
+        }
+        files.sort();
+    } else {
+        files.push(path);
+    }
+
+    let tgt = host_target();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for file in &files {
+        let src = read_source_capped(file)?;
+        match driver::compile_bytes(&file.display().to_string(), &src, tgt, OptLevel::O2) {
+            Ok(bytes) => {
+                let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
+                let tmp = env::temp_dir().join(format!(
+                    "billet_test_{}_{}.{ext}",
+                    std::process::id(),
+                    passed + failed
+                ));
+                write_file_atomic(&tmp, &bytes)?;
+                let ok = Command::new(&tmp).status().is_ok_and(|s| s.success());
+                let _ = fs::remove_file(&tmp);
+                if ok {
+                    println!("PASS {}", file.display());
+                    passed += 1;
+                } else {
+                    eprintln!("FAIL {} (non-zero exit)", file.display());
+                    failed += 1;
+                }
+            }
+            Err(err) => {
+                eprintln!("FAIL {}:\n{err}", file.display());
+                failed += 1;
+            }
+        }
+    }
+    println!("billet test: {passed} passed, {failed} failed");
+    if failed == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_fails_closed_on_unknown_and_duplicate_flags() {
+        let args1 = vec!["build".into(), "--bogus".into(), "a.blt".into()];
+        assert!(run_cli(&args1).is_err());
+
+        let args2 = vec!["build".into(), "-O0".into(), "-O2".into(), "a.blt".into()];
+        assert!(run_cli(&args2).is_err());
+
+        let args3 = vec!["build".into(), "--target".into()];
+        assert!(run_cli(&args3).is_err());
+    }
+}

@@ -1,0 +1,18 @@
+// examples/mmio_raw.blt
+inc sys.io
+
+proc main() : i32 {
+    var reg_sim: u32 = 0x10
+    val sz = @size_of(u32)
+    val al = @align_of(u32)
+    var read_back: u32 = 0
+
+    raw {
+        val ptr: u32* = &reg_sim
+        st.vol(ptr, 0xCAFE_BABE)
+        read_back = ld.vol(ptr)
+    }
+
+    io.out("mmio=", read_back, " size=", sz, " align=", al)
+    ret 0
+}

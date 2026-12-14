@@ -1,0 +1,371 @@
+use crate::verify::{verify_ir, VerifyError};
+use crate::{IrBinOp, IrFunc, IrInst, IrOp, IrUnaryOp, OptLevel, Terminator, VReg, VerifiedIr};
+use std::collections::{HashMap, HashSet};
+
+pub fn optimize(verified: VerifiedIr, level: OptLevel) -> Result<VerifiedIr, VerifyError> {
+    if level == OptLevel::O0 {
+        return Ok(verified);
+    }
+    let mut module = verified.into_inner();
+    for func in &mut module.funcs {
+        opt_func(func);
+    }
+    verify_ir(module)
+}
+
+fn opt_func(func: &mut IrFunc) {
+    // Pass 1: Per-basic-block constant folding & algebraic simplification (reset at EVERY BB entry!)
+    for bb in &mut func.blocks {
+        let mut consts: HashMap<VReg, i64> = HashMap::new();
+        let mut copies: HashMap<VReg, VReg> = HashMap::new();
+
+        for inst in &mut bb.insts {
+            rewrite_inst_uses(inst, &copies, &mut func.call_args);
+
+            match inst.op {
+                IrOp::ConstInt(c) => {
+                    if let Some(d) = inst.dst {
+                        consts.insert(d, c);
+                    }
+                }
+                IrOp::Copy(src) => {
+                    if let Some(d) = inst.dst {
+                        if let Some(&c) = consts.get(&src) {
+                            inst.op = IrOp::ConstInt(c);
+                            consts.insert(d, c);
+                        } else {
+                            copies.insert(d, src);
+                        }
+                    }
+                }
+                IrOp::Unary { op, src } => {
+                    if let (Some(d), Some(&c)) = (inst.dst, consts.get(&src)) {
+                        let folded = match op {
+                            IrUnaryOp::Neg => c.wrapping_neg(),
+                            IrUnaryOp::Not => i64::from(c == 0),
+                            IrUnaryOp::BitNot => !c,
+                        };
+                        inst.op = IrOp::ConstInt(folded);
+                        consts.insert(d, folded);
+                    }
+                }
+                IrOp::BinOp { op, lhs, rhs } => {
+                    let lc = consts.get(&lhs).copied();
+                    let rc = consts.get(&rhs).copied();
+                    if let (Some(a), Some(b)) = (lc, rc) {
+                        if let Some(folded) = fold_binop(op, a, b) {
+                            inst.op = IrOp::ConstInt(folded);
+                            if let Some(d) = inst.dst {
+                                consts.insert(d, folded);
+                            }
+                        }
+                    } else if let Some(b) = rc {
+                        // Algebraic identity simplifications
+                        match (op, b) {
+                            (IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitOr | IrBinOp::BitXor, 0)
+                            | (IrBinOp::Mul, 1) => {
+                                inst.op = IrOp::Copy(lhs);
+                                if let Some(d) = inst.dst {
+                                    copies.insert(d, lhs);
+                                }
+                            }
+                            (IrBinOp::Mul | IrBinOp::BitAnd, 0) => {
+                                inst.op = IrOp::ConstInt(0);
+                                if let Some(d) = inst.dst {
+                                    consts.insert(d, 0);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rewrite_term_uses(&mut bb.term, &copies);
+    }
+
+    // Pass 2: Function-wide Dead Code Elimination respecting `has_side_effects()`.
+    let mut used: HashSet<VReg> = HashSet::new();
+    for bb in &func.blocks {
+        collect_term_uses(&bb.term, &mut used);
+        for inst in &bb.insts {
+            if inst.has_side_effects() {
+                collect_inst_uses(inst, &func.call_args, &mut used);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst {
+                    if used.contains(&d) {
+                        let before = used.len();
+                        collect_inst_uses(inst, &func.call_args, &mut used);
+                        if used.len() > before {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for bb in &mut func.blocks {
+        bb.insts
+            .retain(|inst| inst.has_side_effects() || inst.dst.is_some_and(|d| used.contains(&d)));
+    }
+}
+
+fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        IrBinOp::Add => Some(a.wrapping_add(b)),
+        IrBinOp::Sub => Some(a.wrapping_sub(b)),
+        IrBinOp::Mul => Some(a.wrapping_mul(b)),
+        IrBinOp::SDiv => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a / b)
+            }
+        }
+        IrBinOp::SMod => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a % b)
+            }
+        }
+        IrBinOp::UDiv => {
+            if b == 0 {
+                None
+            } else {
+                let ua = u64::from_ne_bytes(a.to_ne_bytes());
+                let ub = u64::from_ne_bytes(b.to_ne_bytes());
+                Some(i64::from_ne_bytes((ua / ub).to_ne_bytes()))
+            }
+        }
+        IrBinOp::UMod => {
+            if b == 0 {
+                None
+            } else {
+                let ua = u64::from_ne_bytes(a.to_ne_bytes());
+                let ub = u64::from_ne_bytes(b.to_ne_bytes());
+                Some(i64::from_ne_bytes((ua % ub).to_ne_bytes()))
+            }
+        }
+        IrBinOp::BitAnd => Some(a & b),
+        IrBinOp::BitOr => Some(a | b),
+        IrBinOp::BitXor => Some(a ^ b),
+        IrBinOp::Shl => {
+            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            Some(a.wrapping_shl(sh))
+        }
+        IrBinOp::LShr => {
+            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            let ua = u64::from_ne_bytes(a.to_ne_bytes());
+            Some(i64::from_ne_bytes((ua >> sh).to_ne_bytes()))
+        }
+        IrBinOp::AShr => {
+            let sh = u32::try_from(b).ok().filter(|&s| s < 64)?;
+            Some(a >> sh)
+        }
+        IrBinOp::Eq => Some(i64::from(a == b)),
+        IrBinOp::Ne => Some(i64::from(a != b)),
+        IrBinOp::SLt => Some(i64::from(a < b)),
+        IrBinOp::SLe => Some(i64::from(a <= b)),
+        IrBinOp::SGt => Some(i64::from(a > b)),
+        IrBinOp::SGe => Some(i64::from(a >= b)),
+        IrBinOp::ULt => {
+            let ua = u64::from_ne_bytes(a.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            Some(i64::from(ua < ub))
+        }
+        IrBinOp::ULe => {
+            let ua = u64::from_ne_bytes(a.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            Some(i64::from(ua <= ub))
+        }
+        IrBinOp::UGt => {
+            let ua = u64::from_ne_bytes(a.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            Some(i64::from(ua > ub))
+        }
+        IrBinOp::UGe => {
+            let ua = u64::from_ne_bytes(a.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            Some(i64::from(ua >= ub))
+        }
+    }
+}
+
+fn resolve_copy(mut v: VReg, copies: &HashMap<VReg, VReg>) -> VReg {
+    let mut limit = 16;
+    while let Some(&next) = copies.get(&v) {
+        if next == v || limit == 0 {
+            break;
+        }
+        v = next;
+        limit -= 1;
+    }
+    v
+}
+
+fn rewrite_inst_uses(inst: &mut IrInst, copies: &HashMap<VReg, VReg>, call_args: &mut [VReg]) {
+    match &mut inst.op {
+        IrOp::ConstInt(_) | IrOp::ConstRodata(_) | IrOp::StackAddr(_) => {}
+        IrOp::Copy(v) => *v = resolve_copy(*v, copies),
+        IrOp::Load { addr, .. } | IrOp::LoadVol { addr, .. } => {
+            *addr = resolve_copy(*addr, copies);
+        }
+        IrOp::Store { addr, val, .. } | IrOp::StoreVol { addr, val, .. } => {
+            *addr = resolve_copy(*addr, copies);
+            *val = resolve_copy(*val, copies);
+        }
+        IrOp::Memcpy { dst, src, .. } => {
+            *dst = resolve_copy(*dst, copies);
+            *src = resolve_copy(*src, copies);
+        }
+        IrOp::Memzero { dst, .. } => {
+            *dst = resolve_copy(*dst, copies);
+        }
+        IrOp::BinOp { lhs, rhs, .. } => {
+            *lhs = resolve_copy(*lhs, copies);
+            *rhs = resolve_copy(*rhs, copies);
+        }
+        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => {
+            *src = resolve_copy(*src, copies);
+        }
+        IrOp::BoundsCheck { idx, len } => {
+            *idx = resolve_copy(*idx, copies);
+            *len = resolve_copy(*len, copies);
+        }
+        IrOp::Call {
+            args_start,
+            args_len,
+            ..
+        }
+        | IrOp::SysCall {
+            args_start,
+            args_len,
+            ..
+        } => {
+            let s = usize::try_from(*args_start).unwrap_or(0);
+            let l = usize::from(*args_len);
+            if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get_mut(s..e)) {
+                for a in slice {
+                    *a = resolve_copy(*a, copies);
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_term_uses(term: &mut Terminator, copies: &HashMap<VReg, VReg>) {
+    match term {
+        Terminator::Jump { args, .. } => {
+            for a in args {
+                *a = resolve_copy(*a, copies);
+            }
+        }
+        Terminator::Branch {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            *cond = resolve_copy(*cond, copies);
+            for a in then_args {
+                *a = resolve_copy(*a, copies);
+            }
+            for a in else_args {
+                *a = resolve_copy(*a, copies);
+            }
+        }
+        Terminator::Ret(Some(v)) => {
+            *v = resolve_copy(*v, copies);
+        }
+        Terminator::Ret(None) | Terminator::TrapAbort => {}
+    }
+}
+
+fn collect_inst_uses(inst: &IrInst, call_args: &[VReg], out: &mut HashSet<VReg>) {
+    match inst.op {
+        IrOp::ConstInt(_) | IrOp::ConstRodata(_) | IrOp::StackAddr(_) => {}
+        IrOp::Copy(v) => {
+            out.insert(v);
+        }
+        IrOp::Load { addr, .. } | IrOp::LoadVol { addr, .. } => {
+            out.insert(addr);
+        }
+        IrOp::Store { addr, val, .. } | IrOp::StoreVol { addr, val, .. } => {
+            out.insert(addr);
+            out.insert(val);
+        }
+        IrOp::Memcpy { dst, src, .. } => {
+            out.insert(dst);
+            out.insert(src);
+        }
+        IrOp::Memzero { dst, .. } => {
+            out.insert(dst);
+        }
+        IrOp::BinOp { lhs, rhs, .. } => {
+            out.insert(lhs);
+            out.insert(rhs);
+        }
+        IrOp::Unary { src, .. } | IrOp::Cast { src, .. } => {
+            out.insert(src);
+        }
+        IrOp::BoundsCheck { idx, len } => {
+            out.insert(idx);
+            out.insert(len);
+        }
+        IrOp::Call {
+            args_start,
+            args_len,
+            ..
+        }
+        | IrOp::SysCall {
+            args_start,
+            args_len,
+            ..
+        } => {
+            let s = usize::try_from(args_start).unwrap_or(0);
+            let l = usize::from(args_len);
+            if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get(s..e)) {
+                for &a in slice {
+                    out.insert(a);
+                }
+            }
+        }
+    }
+}
+
+fn collect_term_uses(term: &Terminator, out: &mut HashSet<VReg>) {
+    match term {
+        Terminator::Jump { args, .. } => {
+            for &a in args {
+                out.insert(a);
+            }
+        }
+        Terminator::Branch {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            out.insert(*cond);
+            for &a in then_args {
+                out.insert(a);
+            }
+            for &a in else_args {
+                out.insert(a);
+            }
+        }
+        Terminator::Ret(Some(v)) => {
+            out.insert(*v);
+        }
+        Terminator::Ret(None) | Terminator::TrapAbort => {}
+    }
+}

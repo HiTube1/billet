@@ -1,0 +1,18 @@
+[package]
+name = "billet_codegen_x64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+billet_span = { path = "../billet_span" }
+billet_diag = { path = "../billet_diag" }
+billet_sema = { path = "../billet_sema" }
+billet_ir = { path = "../billet_ir" }
+
+[dev-dependencies]
+billet_lexer = { path = "../billet_lexer" }
+billet_parser = { path = "../billet_parser" }
+
+[lints]
+workspace = true

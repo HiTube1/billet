@@ -1,0 +1,7 @@
+// examples/hello.blt
+inc sys.io
+
+proc main() : i32 {
+    io.out("Hello from Billet v0.1!")
+    ret 0
+}

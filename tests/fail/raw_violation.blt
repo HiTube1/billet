@@ -1,0 +1,7 @@
+// tests/fail/raw_violation.blt
+proc main() : i32 {
+    var x: u32 = 1
+    val p: u32* = &x
+    val y = *p
+    ret i32(y)
+}

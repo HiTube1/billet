@@ -1,0 +1,7 @@
+// tests/fail/circular_data.blt
+data Node {
+    next: Node
+}
+proc main() : i32 {
+    ret 0
+}

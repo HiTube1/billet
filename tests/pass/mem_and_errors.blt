@@ -1,0 +1,24 @@
+// tests/pass/mem_and_errors.blt
+inc sys.io
+inc sys.mem
+
+flag Err { Bad }
+
+proc fail_if_zero(x: i32) : i32!Err {
+    if x == 0 { trap Err.Bad }
+    ret x * 2
+}
+
+proc main() : i32 {
+    var dst: byte[4] = zero
+    val copied = mem.copy(dst, "ABCD")
+    val eq = mem.eq(dst, "ABCD")
+    val a = fail_if_zero(21) catch e {
+        cmp e { Err.Bad : -1 }
+    }
+    val b = fail_if_zero(0) catch e {
+        cmp e { Err.Bad : 99 }
+    }
+    io.out("copied=", copied, " eq=", eq, " a=", a, " b=", b)
+    ret 0
+}

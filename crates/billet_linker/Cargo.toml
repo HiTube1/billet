@@ -1,0 +1,11 @@
+[package]
+name = "billet_linker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+billet_codegen_x64 = { path = "../billet_codegen_x64" }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "billet_ast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+billet_span = { path = "../billet_span" }
+
+[lints]
+workspace = true

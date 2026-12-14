@@ -1,0 +1,61 @@
+// tests/abi/structs_and_at_ret.blt
+// Torture test for 1, 2, 3, 4, 5, 6, 7, 8, 16, 32-byte structs + sret + LIFO at_ret!
+inc sys.io
+
+data S1 { a: u8 }
+data S2 { a: u8, b: u8 }
+data S3 { a: u8, b: u8, c: u8 }
+data S4 { a: u32 }
+data S5 { a: u8, b: u8, c: u8, d: u8, e: u8 }
+data S6 { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8 }
+data S7 { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8 }
+data S8 { a: u64 }
+data S16 { a: u64, b: u64 }
+data S32 { a: u64, b: u64, c: u64, d: u64 }
+
+proc mk1(v: u8) : S1 { ret S1 { a: v } }
+proc mk2(v: u8) : S2 { ret S2 { a: v, b: v + 1 } }
+proc mk3(v: u8) : S3 { ret S3 { a: v, b: v + 1, c: v + 2 } }
+proc mk4(v: u32) : S4 { ret S4 { a: v } }
+proc mk5(v: u8) : S5 { ret S5 { a: v, b: v + 1, c: v + 2, d: v + 3, e: v + 4 } }
+proc mk6(v: u8) : S6 { ret S6 { a: v, b: v + 1, c: v + 2, d: v + 3, e: v + 4, f: v + 5 } }
+proc mk7(v: u8) : S7 { ret S7 { a: v, b: v + 1, c: v + 2, d: v + 3, e: v + 4, f: v + 5, g: v + 6 } }
+proc mk8(v: u64) : S8 { ret S8 { a: v } }
+proc mk16(v: u64) : S16 { ret S16 { a: v, b: v + 10 } }
+proc mk32(v: u64) : S32 { ret S32 { a: v, b: v + 1, c: v + 2, d: v + 3 } }
+
+proc pass3(s: S3) : u32 { ret u32(s.a) + u32(s.b) + u32(s.c) }
+proc pass5(s: S5) : u32 { ret u32(s.a) + u32(s.e) }
+proc pass7(s: S7) : u32 { ret u32(s.a) + u32(s.g) }
+proc pass32(s: S32) : u64 { ret s.a + s.b + s.c + s.d }
+
+// Verify ret expr (including sret) is captured BEFORE LIFO at_ret cleanups mutate locals!
+proc ret_before_at_ret() : S3 {
+    var local = S3 { a: 7, b: 8, c: 9 }
+    at_ret io.out("defer-1")
+    at_ret {
+        local.a = 99
+        io.out("defer-2")
+    }
+    ret local
+}
+
+proc main() : i32 {
+    val s1 = mk1(1)
+    val s2 = mk2(2)
+    val s3 = mk3(3)
+    val s4 = mk4(400)
+    val s5 = mk5(5)
+    val s6 = mk6(6)
+    val s7 = mk7(7)
+    val s8 = mk8(8000)
+    val s16 = mk16(100)
+    val s32 = mk32(10)
+    val d3 = ret_before_at_ret()
+
+    io.out("1=", u32(s1.a), " 2=", u32(s2.a) + u32(s2.b), " 3=", pass3(s3))
+    io.out("4=", s4.a, " 5=", pass5(s5), " 6=", u32(s6.a) + u32(s6.f), " 7=", pass7(s7))
+    io.out("8=", s8.a, " 16=", s16.a + s16.b, " 32=", pass32(s32))
+    io.out("d3=", u32(d3.a), ",", u32(d3.b), ",", u32(d3.c))
+    ret 0
+}

@@ -1,0 +1,14 @@
+[package]
+name = "billet_parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+billet_span = { path = "../billet_span" }
+billet_diag = { path = "../billet_diag" }
+billet_lexer = { path = "../billet_lexer" }
+billet_ast = { path = "../billet_ast" }
+
+[lints]
+workspace = true

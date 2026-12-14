@@ -1,0 +1,51 @@
+// examples/abi_struct.blt
+inc sys.io
+
+data S3 {
+    a: u8
+    b: u8
+    c: u8
+}
+
+data S7 {
+    a: u8
+    b: u8
+    c: u8
+    d: u8
+    e: u8
+    f: u8
+    g: u8
+}
+
+data S16 {
+    x: i64
+    y: i64
+}
+
+proc make_s3(base: u8) : S3 {
+    ret S3 { a: base, b: base + 1, c: base + 2 }
+}
+
+proc make_s7(base: u8) : S7 {
+    ret S7 {
+        a: base,
+        b: base + 1,
+        c: base + 2,
+        d: base + 3,
+        e: base + 4,
+        f: base + 5,
+        g: base + 6,
+    }
+}
+
+proc sum_s16(v: S16) : i64 {
+    ret v.x + v.y
+}
+
+proc main() : i32 {
+    val s3 = make_s3(10)
+    val s7 = make_s7(1)
+    val s16 = S16 { x: 1000, y: 337 }
+    io.out("S3=", u32(s3.a) + u32(s3.b) + u32(s3.c), " S7=", u32(s7.a) + u32(s7.g), " S16=", sum_s16(s16))
+    ret 0
+}

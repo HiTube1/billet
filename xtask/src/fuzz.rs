@@ -876,8 +876,8 @@ fn run_v015_adversarial_suites(rng: &mut Rng) -> Result<usize, String> {
         checked += 1;
     }
 
-    // 3. Struct ABI & self-aliasing generator (`S3`/`S5`/`S7` inside `Outer`, `sret` self-aliasing `x = rotate(x)`, float structs, `u16` flags).
-    let abi_cases: [(&str, &str); 3] = [
+    // 3. Struct ABI & self-aliasing generator (`S3`/`S5`/`S7` inside `Outer`, `sret` self-aliasing `x = rotate(x)`, float structs, `u16` flags, nested `at_ret`, scalar slice returns).
+    let abi_cases: [(&str, &str); 6] = [
         (
             "adv_abi_outer_s3_s7.blt",
             "inc sys.io\ndata S3 { a: u8, b: u8, c: u8 }\ndata S7 { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8 }\ndata Outer { s3: S3, guard: u64, s7: S7 }\nproc make_outer() : Outer {\n    ret Outer { s3: S3 { a: u8(3), b: u8(4), c: u8(5) }, guard: u64(0x11223344), s7: S7 { a: u8(1), b: u8(2), c: u8(3), d: u8(4), e: u8(5), f: u8(6), g: u8(7) } };\n}\nproc main() : i32 {\n    val o: Outer = make_outer();\n    io.out(u64(o.s3.c), \" \", o.guard, \" \", u64(o.s7.g));\n    ret i32(0);\n}\n",
@@ -889,6 +889,18 @@ fn run_v015_adversarial_suites(rng: &mut Rng) -> Result<usize, String> {
         (
             "adv_abi_float_struct.blt",
             "inc sys.io\ndata Vec2 { x: f64, y: f32 }\nproc add_v(a: Vec2, b: Vec2) : Vec2 { ret Vec2 { x: a.x + b.x, y: a.y + b.y }; }\nproc main() : i32 {\n    val r: Vec2 = add_v(Vec2 { x: 1.5, y: f32(2.25) }, Vec2 { x: 2.5, y: f32(3.75) });\n    io.out(i64(r.x), \" \", i64(r.y));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_v015_844_nested_at_ret.blt",
+            "inc sys.io\nproc run() : i32 {\n    var x: i32 = 1;\n    at_ret {\n        io.out(\"a\");\n        at_ret { io.out(\"b\"); at_ret { io.out(\"c\"); } }\n        x = 99;\n    }\n    ret x;\n}\nproc main() : i32 {\n    val v: i32 = run();\n    io.out(v);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_v015_844_scalar_slice_ret.blt",
+            "inc sys.io\ndata Entry { n: i32, s: byte[] }\nproc get_len() : u64 { var b: byte[4] = [byte(1), byte(2), byte(3), byte(4)]; val s: byte[] = b; ret s.len; }\nproc get_elem() : byte { var b: byte[3] = [byte(7), byte(8), byte(9)]; val s: byte[] = b; ret s[1]; }\nproc main() : i32 {\n    val e: Entry = Entry { n: i32(get_len()), s: \"hi\" };\n    val k: i32 = cmp e.n { 4 : 40, _ : 0 };\n    io.out(k, \" \", u64(get_elem()), \" \", e.s.len);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_v015_844_zst_ptr_stride.blt",
+            "inc sys.io\ndata Empty {}\nproc main() : i32 {\n    var e: Empty = zero;\n    var ok: bool = false;\n    raw {\n        val p: Empty* = &e;\n        ok = ((p + 1) == p) && (&p[1] == p);\n    }\n    io.out(ok);\n    ret i32(0);\n}\n",
         ),
     ];
     for (name, src) in abi_cases {

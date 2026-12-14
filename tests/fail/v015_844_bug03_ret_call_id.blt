@@ -1,0 +1,7 @@
+// expect-error: E0216
+proc id(s: byte[]) : byte[] { ret s }
+proc leak() : byte[] {
+    var buf: byte[4] = [1, 2, 3, 4]
+    ret id(buf)
+}
+proc main() : i32 { ret 0 }

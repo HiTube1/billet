@@ -1,0 +1,6 @@
+// expect-error: E0212
+proc main() : i32 {
+    var buf: byte[4] = [1, 2, 3, 4]
+    buf.len = 999
+    ret 0
+}

@@ -1,0 +1,7 @@
+// expect-error: E0207
+proc noop() {}
+proc main() : i32 {
+    cmp noop() {
+        _ : { ret 0 }
+    }
+}

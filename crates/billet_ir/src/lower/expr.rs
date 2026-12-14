@@ -29,6 +29,7 @@ impl<'a> FnLowerer<'a> {
                         return self.emit_stack_addr(slot);
                     }
                 }
+                self.terminate(Terminator::TrapAbort);
                 self.emit_const(0)
             }
             Expr::Field { base, field } => {
@@ -41,7 +42,8 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
-                baddr
+                self.terminate(Terminator::TrapAbort);
+                self.emit_const(0)
             }
             Expr::Index { base, index } => {
                 let bty = self.expr_ty(base);
@@ -132,7 +134,10 @@ impl<'a> FnLowerer<'a> {
                             self.emit_binop(IrBinOp::Add, ptr, off)
                         }
                     }
-                    _ => self.emit_const(0),
+                    _ => {
+                        self.terminate(Terminator::TrapAbort);
+                        self.emit_const(0)
+                    }
                 }
             }
             Expr::Unary {
@@ -823,11 +828,18 @@ impl<'a> FnLowerer<'a> {
             if op == BinaryOp::Ne {
                 return self.emit_binop(IrBinOp::Ne, lv, rv);
             }
-            let esz = self.typed.types.abi_of(elem).size().max(1);
+            let esz = self.typed.types.abi_of(elem).size();
+            if esz == 0 {
+                return lv;
+            }
             let scaled = if esz == 1 {
                 rv
             } else {
-                let c = self.emit_const(i64::try_from(esz).unwrap_or(1));
+                let Ok(esz_i64) = i64::try_from(esz) else {
+                    self.terminate(Terminator::TrapAbort);
+                    return lv;
+                };
+                let c = self.emit_const(esz_i64);
                 self.emit_binop(IrBinOp::Mul, rv, c)
             };
             let bop = if op == BinaryOp::Sub {
@@ -956,6 +968,13 @@ impl<'a> FnLowerer<'a> {
         res_ty: TyId,
     ) -> Option<VReg> {
         let sty = self.expr_ty(scrutinee);
+        if !matches!(
+            self.typed.types.get(sty),
+            Ty::Int(_) | Ty::Bool | Ty::Flag(_)
+        ) {
+            self.terminate(Terminator::TrapAbort);
+            return want_val.then(|| self.emit_const(0));
+        }
         let sval = self.lower_expr(scrutinee);
         let s_slot = self.alloc_slot(8, 8);
         let saddr = self.emit_stack_addr(s_slot);

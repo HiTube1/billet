@@ -1,0 +1,8 @@
+// expect-error: E0207
+data Pair { a: i32, b: i32 }
+proc main() : i32 {
+    val p: Pair = Pair { a: 1, b: 2 }
+    cmp p {
+        _ : { ret 0 }
+    }
+}

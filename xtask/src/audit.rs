@@ -364,8 +364,14 @@ pub fn run_audit() -> ExitCode {
         let mut in_deps = false;
         for (idx, raw_line) in text.lines().enumerate() {
             let trimmed = raw_line.trim();
-            if trimmed.starts_with('[') {
-                in_deps = trimmed == "[dependencies]" || trimmed == "[dev-dependencies]";
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let header = &trimmed[1..trimmed.len() - 1];
+                in_deps = header == "dependencies"
+                    || header == "dev-dependencies"
+                    || header == "build-dependencies"
+                    || header.ends_with(".dependencies")
+                    || header.ends_with(".dev-dependencies")
+                    || header.ends_with(".build-dependencies");
                 continue;
             }
             if !in_deps || trimmed.is_empty() || trimmed.starts_with('#') {

@@ -1,0 +1,5 @@
+// expect-error: E0007
+proc main() : i32 {
+    val c: byte = 'я'
+    ret i32(c)
+}

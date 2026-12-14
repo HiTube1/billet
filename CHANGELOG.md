@@ -2,6 +2,20 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.1.5+844] - 2026-12-14
+
+### Critical Soundness Fixes, Nested `at_ret`, CLI Hardening & 6-Stage Verification Matrix
+- **BUG-01 (`.len` Write Memory Safety)**: `check_lvalue_mutable` (`crates/billet_sema/src/stmt.rs`) now requires `Expr::Field` receivers on assignment LHS to be `Ty::Data(_)` with a real field, rejecting `.len` writes on slices and arrays with `E0212`. `lower_lvalue_inner` (`crates/billet_ir/src/lower/expr.rs`) removed silent fallback-to-offset-0 (`baddr`) and now fails closed with `TrapAbort`.
+- **BUG-02 & BUG-03 (Interprocedural UAR Escape Analysis)**: Extended `crates/billet_sema/src/escape.rs` to track `caller_escaping` storage seeded from `mut T[]` / `T*` parameters and reject direct (`out[0].s = buf`) and indirect (`store(out, buf)`) local-stack writes (`E0216`). Propagated `stack_derived` and `backing_locals` through ref-returning calls (`ret id(buf)`, `ret id_mut(buf)`, `val p = id(buf); ret p`, `ret wrap(id(buf))`).
+- **BUG-05 (Zero False Positives on Scalar Value Returns)**: Added depth-bounded `ty_can_contain_ref` in `crates/billet_sema/src/escape.rs` so returning copyable scalars (`ret s.len`, `ret s[0]`, `ret buf[0]`, `ret s[0].count`) and POD structs from local arrays/slices compiles cleanly without false-positive `E0216`.
+- **BUG-06 (Nested `at_ret` LIFO Execution)**: Replaced single `lowering_defer: bool` in `crates/billet_ir/src/lower/mod.rs` with depth-bounded (`MAX_DEFER_DEPTH = 32`) nested defer execution so `at_ret` blocks nested inside other `at_ret` blocks execute in strict LIFO order.
+- **BUG-09 (Strict `cmp` Scrutinee & Unreachable Arms)**: `check_cmp` (`crates/billet_sema/src/stmt.rs`) now unconditionally validates scrutinees are `int`, `bool`, `byte`, or `flag` (`E0207`) and rejects unreachable arms after `_` (`E0208`); `lower_cmp` (`crates/billet_ir/src/lower/expr.rs`) fails closed on non-scalar scrutinees.
+- **BUG-11 (ZST Pointer Arithmetic Consistency)**: Unified `p + n`, `p - n`, and `p[n]` in `crates/billet_ir/src/lower/expr.rs` to use exact `size_of(T) == 0` stride for zero-sized `data Empty {}` types, documented in `docs/SPEC.md`.
+- **BUG-12 (Single-Error UTF-8 Char Literal Recovery)**: `lex_char` (`crates/billet_lexer/src/lib.rs`) now emits a recovery `TokenKind::CharLit` (`0`) token after reporting `E0007`, eliminating cascading parser `E0111` errors.
+- **BUG-04, BUG-07, BUG-08, BUG-10 (CLI & Filesystem Hardening)**: `write_file_atomic` (`crates/billet_cli/src/safe_path.rs`) now rejects directories and non-regular files before any temp/backup creation; `read_source_capped` verifies `meta.is_file()` both before and after opening; `billet build` prevents overwriting the source file (`-o same` or extensionless inputs on Linux); `validate_cli_path` and `SafeRelPath::parse` reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) across both relative and absolute path components.
+- **AUDIT-13 (`xtask/src/audit.rs`)**: Expanded dependency audit to cover `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, and all `[target.*.dependencies]`/`[target.*.dev-dependencies]`/`[target.*.build-dependencies]` tables.
+- **Regression & Differential Verification Suite**: Added 15 new negative tests (`tests/fail/v015_844_*.blt`), 3 new executable pass suites (`tests/pass/v015_844_*.blt`), full CLI adversarial tests in `crates/billet_cli/tests/e2e.rs`, and 3 new differential fuzz cases in `xtask/src/fuzz.rs`.
+
 ## [0.1.5+155] - 2026-12-14
 
 ### Total Soundness, `T[]` vs `mut T[]` Type Split & Zero-Escape Hardening

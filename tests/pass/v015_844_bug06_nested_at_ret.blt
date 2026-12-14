@@ -1,0 +1,64 @@
+inc sys.io
+
+proc nested_defers() : i32 {
+    at_ret {
+        io.out("outer-start")
+        at_ret {
+            io.out("mid-start")
+            at_ret {
+                io.out("inner-3")
+            }
+            io.out("mid-end")
+        }
+        io.out("outer-end")
+    }
+    io.out("body")
+    ret 0
+}
+
+proc snapshot_order() : i32 {
+    var x: i32 = 1
+    at_ret {
+        x = 99
+    }
+    ret x
+}
+
+proc scoped_control_flow() : i32 {
+    var sum: i32 = 0
+    var i: i32 = 0
+    rep i < 4 {
+        i += 1
+        at_ret { sum += 10 }
+        if i == 2 {
+            continue
+        }
+        if i == 3 {
+            break
+        }
+        sum += 1
+    }
+    // i=1: +1, defer +10 => 11
+    // i=2: continue, defer +10 => 21
+    // i=3: break, defer +10 => 31
+    if false {
+        at_ret { sum += 1000 }
+    }
+    cmp i {
+        3 : {
+            at_ret { sum += 100 }
+            ret sum
+        }
+        _ : {
+            ret -1
+        }
+    }
+}
+
+proc main() : i32 {
+    val _u = nested_defers()
+    val snap = snapshot_order()
+    val cf = scoped_control_flow()
+    io.out("snap=", snap, " cf=", cf)
+    ret 0
+}

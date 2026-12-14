@@ -519,6 +519,7 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some(b'\'') {
                     self.pos += 1;
                 }
+                self.push_tok(TokenKind::CharLit, start, self.pos, 0);
                 return;
             }
             Some(c) => {
@@ -550,6 +551,7 @@ impl<'a> Lexer<'a> {
                 "unterminated character literal"
             };
             diags.push(Diagnostic::error("E0007", self.span(start, self.pos), msg));
+            self.push_tok(TokenKind::CharLit, start, self.pos, 0);
         }
     }
 

@@ -1,0 +1,7 @@
+// expect-error: E0216
+proc id_mut(s: mut byte[]) : mut byte[] { ret s }
+proc leak() : mut byte[] {
+    var buf: byte[4] = [1, 2, 3, 4]
+    ret id_mut(buf)
+}
+proc main() : i32 { ret 0 }

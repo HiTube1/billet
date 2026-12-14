@@ -1,0 +1,52 @@
+inc sys.io
+
+data Item { count: i32, tag: byte }
+
+proc local_slice_len() : u64 {
+    var buf: byte[5] = [10, 20, 30, 40, 50]
+    val s: byte[] = buf
+    ret s.len
+}
+
+proc local_array_len() : u64 {
+    var buf: byte[3] = [1, 2, 3]
+    ret buf.len
+}
+
+proc local_slice_elem() : byte {
+    var buf: byte[4] = [77, 88, 99, 11]
+    val s: byte[] = buf
+    ret s[0]
+}
+
+proc local_array_elem() : byte {
+    var buf: byte[4] = [42, 43, 44, 45]
+    ret buf[0]
+}
+
+proc local_slice_field() : i32 {
+    var items: Item[2] = [Item { count: 123, tag: byte(1) }, Item { count: 456, tag: byte(2) }]
+    val s: Item[] = items
+    ret s[0].count
+}
+
+proc local_pod_copy() : Item {
+    var items: Item[2] = [Item { count: 7, tag: byte(9) }, Item { count: 8, tag: byte(10) }]
+    ret items[0]
+}
+
+proc id_slice(s: byte[]) : byte[] {
+    ret s
+}
+
+proc main() : i32 {
+    val a = local_slice_len()
+    val b = local_array_len()
+    val c = local_slice_elem()
+    val d = local_array_elem()
+    val e = local_slice_field()
+    val f = local_pod_copy()
+    val g = id_slice("ok")
+    io.out(a, " ", b, " ", c, " ", d, " ", e, " ", f.count, " ", f.tag, " ", g.len)
+    ret 0
+}

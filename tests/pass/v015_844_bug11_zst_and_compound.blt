@@ -1,0 +1,49 @@
+inc sys.io
+
+data Empty {}
+data Holder { a: Empty, v: i32, b: Empty }
+
+proc take_empty(e: Empty) : Empty {
+    ret e
+}
+
+proc bump_idx(counter: mut i32[]) : u64 {
+    counter[0] += 1
+    ret u64(1)
+}
+
+proc main() : i32 {
+    // 1. ZST pointer arithmetic consistency: p + 1 == p, p - 1 == p, &p[1] == p
+    var e: Empty = zero
+    val e2: Empty = take_empty(e)
+    var h: Holder = Holder { a: e2, v: 42, b: zero }
+    var zst_ok: bool = false
+    raw {
+        val p: Empty* = &e
+        val p_plus: Empty* = p + 1
+        val p_minus: Empty* = p - 1
+        val p_idx: Empty* = &p[1]
+        zst_ok = (p_plus == p) && (p_minus == p) && (p_idx == p)
+    }
+
+    // 2. Compound assignment single evaluation of LHS index side effect
+    var calls: i32[1] = [0]
+    var arr: i32[3] = [10, 20, 30]
+    arr[bump_idx(calls)] += 5
+
+    // 3. Float NaN, +Inf, -Inf, -0.0 checks
+    val zero_p: f64 = 0.0
+    val zero_n: f64 = -0.0
+    val inf_p: f64 = 1.0 / zero_p
+    val inf_n: f64 = -1.0 / zero_p
+    val nan: f64 = zero_p / zero_p
+    val nan_eq: bool = (nan == nan)
+    val nan_ne: bool = (nan != nan)
+    val nan_lt: bool = (nan < 1.0)
+    val z_eq: bool = (zero_p == zero_n)
+    val inf_gt: bool = (inf_p > inf_n)
+    val fi: i32 = i32(3.75)
+
+    io.out(zst_ok, " ", h.v, " ", calls[0], " ", arr[1], " ", nan_eq, " ", nan_ne, " ", nan_lt, " ", z_eq, " ", inf_gt, " ", fi)
+    ret 0
+}

@@ -43,7 +43,9 @@ Every type has an explicit bit width and deterministic layout:
   - `billet runtime trap at <file>:<line>: signed integer division overflow` (all signed widths `i8`/`i16`/`i32`/`i64`)
   - `billet runtime trap at <file>:<line>: slice index out of bounds`
   - `billet runtime trap at <file>:<line>: shift count out of range (>= bit width)`
-- Pointer dereferencing (`*p`), pointer arithmetic, raw address casts (both to and from `T*`), and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`. Taking `&` of an rvalue is rejected (`E0218`).
+- Pointer dereferencing (`*p`), pointer arithmetic (`p + n`, `p - n`, `p[n]`), raw address casts (both to and from `T*`), and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`. Taking `&` of an rvalue is rejected (`E0218`). For zero-sized pointee types (`size_of(T) == 0`, e.g. `data Empty {}`), pointer stride is exact `0` bytes consistently across `p + n`, `p - n`, and `p[n]`.
+- Synthetic properties such as `.len` on slices and arrays are strictly read-only (`E0212`).
+- `cmp` scrutinees must be matchable scalars (`int`, `bool`, `byte`, or `flag`; rejected otherwise with `E0207`), and no arms may appear after a wildcard `_` arm (`E0208`).
 - Explicit casts (`u16(x)`, `u32(x)`, `i64(x)`, `f32(x)`, `f64(x)`, `byte(x)`) are required; implicit narrowing is forbidden. Bitwise, shift, and `%` operators on floats, unary `-` on unsigned ints, and aggregate `==`/`<` comparisons are rejected (`E0207`).
 - Floating-point arguments and returns follow platform x86-64 XMM conventions (`XMM0..XMM3` positional slots on Win64; `XMM0..XMM7` on System V Linux; return in `XMM0`).
 

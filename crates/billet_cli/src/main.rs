@@ -5,8 +5,8 @@ use billet_codegen_x64::Target;
 use billet_ir::OptLevel;
 use driver::EmitFlags;
 use safe_path::{
-    is_symlink_or_reparse, read_source_capped, write_file_atomic, write_unique_temp_exe,
-    SafeRelPath,
+    is_symlink_or_reparse, is_windows_reserved_device_name, read_source_capped, write_file_atomic,
+    write_unique_temp_exe, SafeRelPath,
 };
 use std::env;
 use std::fs;
@@ -23,11 +23,49 @@ fn host_target() -> Target {
     }
 }
 
+fn resolve_path_for_comparison(p: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(p) {
+        return canon;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    if let (Some(parent), Some(fname)) = (abs.parent(), abs.file_name()) {
+        if let Ok(cparent) = fs::canonicalize(parent) {
+            return cparent.join(fname);
+        }
+    }
+    abs
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    let ra = resolve_path_for_comparison(a);
+    let rb = resolve_path_for_comparison(b);
+    if cfg!(windows) {
+        ra.to_string_lossy().to_ascii_lowercase() == rb.to_string_lossy().to_ascii_lowercase()
+    } else {
+        ra == rb
+    }
+}
+
 fn default_out_path(input: &Path, target: Target) -> PathBuf {
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("a");
-    match target {
+    let candidate = match target {
         Target::Win64 => input.with_file_name(format!("{stem}.exe")),
         Target::LinuxX64 => input.with_file_name(stem),
+    };
+    if paths_refer_to_same_file(input, &candidate) {
+        let suffix = match target {
+            Target::Win64 => "exe",
+            Target::LinuxX64 => "out",
+        };
+        input.with_file_name(format!("{stem}.{suffix}"))
+    } else {
+        candidate
     }
 }
 
@@ -76,8 +114,16 @@ fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
                         }
                     }
                 }
-                std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
-                    return Err(format!("illegal `:` (NTFS ADS) in path component `{raw}`"));
+                std::path::Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if s.contains(':') {
+                        return Err(format!("illegal `:` (NTFS ADS) in path component `{raw}`"));
+                    }
+                    if is_windows_reserved_device_name(&s) {
+                        return Err(format!(
+                            "Windows reserved device name forbidden in path `{raw}`"
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -306,6 +352,12 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let tgt = target.unwrap_or_else(host_target);
     let opt_level = opt.unwrap_or(OptLevel::O2);
     let out_path = output.unwrap_or_else(|| default_out_path(&in_path, tgt));
+    if paths_refer_to_same_file(&in_path, &out_path) {
+        return Err(format!(
+            "refusing to overwrite source file `{}` with compiled output",
+            in_path.display()
+        ));
+    }
 
     let src = read_source_capped(&in_path)?;
     let bytes = driver::compile_bytes_with_emit(

@@ -1,0 +1,8 @@
+// expect-error: E0208
+proc main() : i32 {
+    val x: i32 = 1
+    ret cmp x {
+        _ : 0
+        1 : 1
+    }
+}

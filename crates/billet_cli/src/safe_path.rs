@@ -26,6 +26,38 @@ pub enum PathError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SafeRelPath(PathBuf);
 
+#[must_use]
+pub fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 impl SafeRelPath {
     pub fn parse(raw: &str) -> Result<Self, PathError> {
         if raw.is_empty() {
@@ -41,7 +73,12 @@ impl SafeRelPath {
         let mut clean = PathBuf::new();
         for comp in Path::new(raw).components() {
             match comp {
-                Component::Normal(seg) => clean.push(seg),
+                Component::Normal(seg) => {
+                    if is_windows_reserved_device_name(&seg.to_string_lossy()) {
+                        return Err(PathError::IllegalChars);
+                    }
+                    clean.push(seg);
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(PathError::TraversalOrAbsolute);
@@ -84,6 +121,12 @@ pub fn read_source_capped(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular file `{}`",
+            path.display()
+        ));
+    }
     if meta.len() > u64::try_from(MAX_SOURCE_BYTES).unwrap_or(u64::MAX) {
         return Err(format!(
             "source file `{}` exceeds 16 MiB limit",
@@ -92,6 +135,15 @@ pub fn read_source_capped(path: &Path) -> Result<Vec<u8>, String> {
     }
     let file =
         fs::File::open(path).map_err(|e| format!("failed to open `{}`: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect opened file `{}`: {e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular file `{}`",
+            path.display()
+        ));
+    }
     let mut buf = Vec::new();
     let limit = u64::try_from(MAX_SOURCE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     file.take(limit)
@@ -111,6 +163,18 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         if is_symlink_or_reparse(&meta) {
             return Err(format!(
                 "refusing to overwrite symlink or reparse point `{}`",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            return Err(format!(
+                "output path is a directory; refusing to overwrite `{}`",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular file `{}`",
                 path.display()
             ));
         }
@@ -187,6 +251,20 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
                     "refusing to overwrite symlink or reparse point `{}`",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "output path is a directory; refusing to overwrite `{}`",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "refusing to overwrite non-regular file `{}`",
                     path.display()
                 ));
             }

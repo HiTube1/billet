@@ -1,0 +1,9 @@
+// expect-error: E0216
+data Wrap { s: byte[] }
+proc id(s: byte[]) : byte[] { ret s }
+proc wrap(s: byte[]) : Wrap { ret Wrap { s: s } }
+proc leak() : Wrap {
+    var buf: byte[4] = [1, 2, 3, 4]
+    ret wrap(id(buf))
+}
+proc main() : i32 { ret 0 }

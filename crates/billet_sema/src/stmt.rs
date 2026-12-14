@@ -331,8 +331,33 @@ impl<'a> Sema<'a> {
                     self.check_lvalue_mutable(base, span);
                 }
             },
-            Expr::Field { base, .. } => {
-                self.check_lvalue_mutable(base, span);
+            Expr::Field { base, field } => {
+                let bty = self
+                    .expr_types
+                    .get(base.index())
+                    .copied()
+                    .unwrap_or(self.types.ty_error);
+                match self.types.get(bty) {
+                    Ty::Data(did) => {
+                        let has_field = self
+                            .types
+                            .data(did)
+                            .is_some_and(|d| d.fields.iter().any(|f| f.name == field));
+                        if !has_field {
+                            self.error("E0212", span, "cannot assign to non-field property");
+                            return;
+                        }
+                        self.check_lvalue_mutable(base, span);
+                    }
+                    Ty::Error => {}
+                    _ => {
+                        self.error(
+                            "E0212",
+                            span,
+                            "cannot assign to synthetic or read-only property (such as `.len`)",
+                        );
+                    }
+                }
             }
             Expr::Unary {
                 op: UnaryOp::Deref, ..
@@ -653,6 +678,16 @@ impl<'a> Sema<'a> {
         span: Span,
     ) -> TyId {
         let sty = self.check_expr(scrutinee, None);
+        if !matches!(
+            self.types.get(sty),
+            Ty::Int(_) | Ty::Bool | Ty::Flag(_) | Ty::Error
+        ) {
+            self.error(
+                "E0207",
+                span,
+                "`cmp` scrutinee must be an integer, `bool`, `byte`, or `flag`",
+            );
+        }
         let mut has_wildcard = false;
         let mut covered_variants: HashSet<u16> = HashSet::new();
         let mut covered_bools: [bool; 2] = [false, false];
@@ -660,6 +695,13 @@ impl<'a> Sema<'a> {
         let mut arm_ty: Option<TyId> = expected;
 
         for arm in arms {
+            if has_wildcard && !matches!(arm.pattern, Pattern::Wildcard(_)) {
+                self.error(
+                    "E0208",
+                    arm.span,
+                    "unreachable `cmp` arm after wildcard `_`",
+                );
+            }
             match &arm.pattern {
                 Pattern::Wildcard(pspan) => {
                     if has_wildcard {

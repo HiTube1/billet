@@ -80,7 +80,7 @@ struct FnLowerer<'a> {
     call_args: Vec<VReg>,
     next_vreg: u32,
     defer_stack: Vec<AtRetBody>,
-    lowering_defer: bool,
+    defer_depth: usize,
     loop_stack: Vec<LoopTargets>,
 }
 
@@ -120,7 +120,7 @@ fn lower_proc(
         call_args: Vec::new(),
         next_vreg: 0,
         defer_stack: Vec::new(),
-        lowering_defer: false,
+        defer_depth: 0,
         loop_stack: Vec::new(),
     };
 
@@ -439,12 +439,18 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn emit_defers_down_to(&mut self, mark: usize) {
-        if self.lowering_defer {
+        const MAX_DEFER_DEPTH: usize = 32;
+        if self.defer_depth >= MAX_DEFER_DEPTH {
+            self.terminate(Terminator::TrapAbort);
             return;
         }
-        self.lowering_defer = true;
         let to_run: Vec<AtRetBody> = self.defer_stack.iter().skip(mark).rev().cloned().collect();
+        if to_run.is_empty() {
+            return;
+        }
+        self.defer_depth += 1;
         for body in to_run {
+            let inner_mark = self.defer_stack.len();
             match body {
                 AtRetBody::Block(b) => {
                     let _ = self.lower_block(b, None);
@@ -453,7 +459,14 @@ impl<'a> FnLowerer<'a> {
                     let _ = self.lower_expr(e);
                 }
             }
+            if !self.terminated {
+                self.emit_defers_down_to(inner_mark);
+            }
+            self.defer_stack.truncate(inner_mark);
+            if self.terminated {
+                break;
+            }
         }
-        self.lowering_defer = false;
+        self.defer_depth -= 1;
     }
 }

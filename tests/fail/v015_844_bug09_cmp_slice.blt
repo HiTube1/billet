@@ -1,0 +1,7 @@
+// expect-error: E0207
+proc main() : i32 {
+    val s: byte[] = "abc"
+    cmp s {
+        _ : { ret 0 }
+    }
+}

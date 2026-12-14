@@ -1,0 +1,8 @@
+// expect-error: E0216
+proc id(s: byte[]) : byte[] { ret s }
+proc leak() : byte[] {
+    var buf: byte[4] = [1, 2, 3, 4]
+    val p: byte[] = id(buf)
+    ret p
+}
+proc main() : i32 { ret 0 }

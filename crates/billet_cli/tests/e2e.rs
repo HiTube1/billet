@@ -562,3 +562,206 @@ proc main() : i32 {
         assert_eq!(o.status.code(), Some(300));
     }
 }
+
+#[test]
+fn v015_844_pass_matrix_and_cli_adversarial_tests() {
+    // 1. BUG-05 / Stage 2 Must-Accept: scalar returns from local slices/arrays & POD copies.
+    let s_o0 = build_and_run(
+        "tests/pass/v015_844_bug05_scalar_returns.blt",
+        "-O0",
+        "v015_844_bug05",
+    );
+    let s_o2 = build_and_run(
+        "tests/pass/v015_844_bug05_scalar_returns.blt",
+        "-O2",
+        "v015_844_bug05",
+    );
+    assert_eq!(s_o0, "5 3 77 42 123 7 9 2\n");
+    assert_eq!(s_o0, s_o2);
+
+    // 2. BUG-06 / Stage 3: nested at_ret (3 levels), return snapshot, if/cmp/rep early exits.
+    let d_o0 = build_and_run(
+        "tests/pass/v015_844_bug06_nested_at_ret.blt",
+        "-O0",
+        "v015_844_bug06",
+    );
+    let d_o2 = build_and_run(
+        "tests/pass/v015_844_bug06_nested_at_ret.blt",
+        "-O2",
+        "v015_844_bug06",
+    );
+    let expected_defer = "\
+body
+outer-start
+outer-end
+mid-start
+mid-end
+inner-3
+snap=1 cf=31
+";
+    assert_eq!(d_o0, expected_defer);
+    assert_eq!(d_o0, d_o2);
+
+    // 3. BUG-11 / Stage 1.3 / Stage 4: ZST ptr arithmetic consistency, compound assign single-eval, float NaN/Inf/-0.0.
+    let z_o0 = build_and_run(
+        "tests/pass/v015_844_bug11_zst_and_compound.blt",
+        "-O0",
+        "v015_844_bug11",
+    );
+    let z_o2 = build_and_run(
+        "tests/pass/v015_844_bug11_zst_and_compound.blt",
+        "-O2",
+        "v015_844_bug11",
+    );
+    assert_eq!(z_o0, "true 42 1 25 false true false true true 3\n");
+    assert_eq!(z_o0, z_o2);
+
+    let pid = std::process::id();
+    let scratch = env::temp_dir().join(format!("billet_v015_844_cli_{pid}"));
+    let _ = fs::remove_dir_all(&scratch);
+    let _ = fs::create_dir_all(&scratch);
+
+    // 4. BUG-04: `-o <existing_dir>` must fail closed without renaming or creating `.bak.*`.
+    let src_ok = scratch.join("ok.blt");
+    let target_dir = scratch.join("existing_dir");
+    let _ = fs::create_dir_all(&target_dir);
+    let _ = fs::write(&src_ok, "proc main() : i32 { ret 0 }\n");
+    let out_dir = Command::new(billet_bin())
+        .arg("build")
+        .arg(&src_ok)
+        .arg("-o")
+        .arg(&target_dir)
+        .output();
+    let Ok(out_dir) = out_dir else {
+        panic!("failed to spawn billet build -o dir");
+    };
+    assert!(
+        !out_dir.status.success(),
+        "billet build -o <dir> must fail closed"
+    );
+    assert!(
+        target_dir.is_dir(),
+        "existing directory must remain untouched"
+    );
+    if let Ok(entries) = fs::read_dir(&scratch) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".bak."),
+                "unexpected backup artifact created: {name}"
+            );
+        }
+    }
+
+    // 5. BUG-07: `billet build foo.blt -o foo.blt` and extensionless input must not overwrite source.
+    let orig_src = "proc main() : i32 { ret 0 }\n";
+    let same_src = scratch.join("same.blt");
+    let _ = fs::write(&same_src, orig_src);
+    let out_same = Command::new(billet_bin())
+        .arg("build")
+        .arg(&same_src)
+        .arg("-o")
+        .arg(&same_src)
+        .output();
+    let Ok(out_same) = out_same else {
+        panic!("failed to spawn billet build same-path");
+    };
+    assert!(
+        !out_same.status.success(),
+        "billet build foo.blt -o foo.blt must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&same_src).unwrap_or_default(),
+        orig_src,
+        "source file must not be overwritten"
+    );
+
+    let extless = scratch.join("myprog");
+    let _ = fs::write(&extless, orig_src);
+    let out_extless = Command::new(billet_bin())
+        .arg("build")
+        .arg(&extless)
+        .output();
+    let Ok(out_extless) = out_extless else {
+        panic!("failed to spawn billet build extensionless");
+    };
+    assert!(
+        out_extless.status.success(),
+        "extensionless build should succeed to separate output file: {}",
+        String::from_utf8_lossy(&out_extless.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&extless).unwrap_or_default(),
+        orig_src,
+        "extensionless source file must not be overwritten"
+    );
+
+    // 6. BUG-08: Windows reserved device names rejected on relative & absolute paths.
+    for bad in [
+        "CON",
+        "NUL.blt",
+        r"C:\tmp\COM1.exe",
+        r"D:\billet\aux\out.exe",
+    ] {
+        let res = Command::new(billet_bin()).arg("check").arg(bad).output();
+        let Ok(res) = res else {
+            panic!("failed to spawn billet check {bad}");
+        };
+        assert!(
+            !res.status.success(),
+            "reserved device path `{bad}` must fail"
+        );
+    }
+    for good in ["console.blt", "nullify.blt"] {
+        let gp = scratch.join(good);
+        let _ = fs::write(&gp, orig_src);
+        let res = Command::new(billet_bin()).arg("check").arg(&gp).output();
+        let Ok(res) = res else {
+            panic!("failed to spawn billet check {good}");
+        };
+        assert!(
+            res.status.success(),
+            "valid filename `{good}` should pass: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 7. BUG-10: non-regular input (directory) must fail cleanly.
+    let res_dir = Command::new(billet_bin())
+        .arg("check")
+        .arg(&target_dir)
+        .output();
+    let Ok(res_dir) = res_dir else {
+        panic!("failed to spawn billet check dir");
+    };
+    assert!(
+        !res_dir.status.success(),
+        "directory input must be rejected"
+    );
+
+    // 8. BUG-12: multi-byte UTF-8 char literal `'я'` emits E0007 and ZERO cascading E0111.
+    let utf8_src = scratch.join("utf8_char.blt");
+    let _ = fs::write(
+        &utf8_src,
+        "proc main() : i32 { val c: byte = 'я'\n ret i32(c) }\n",
+    );
+    let res_utf8 = Command::new(billet_bin())
+        .arg("check")
+        .arg(&utf8_src)
+        .output();
+    let Ok(res_utf8) = res_utf8 else {
+        panic!("failed to spawn billet check utf8");
+    };
+    assert!(!res_utf8.status.success());
+    let stderr_utf8 = String::from_utf8_lossy(&res_utf8.stderr);
+    assert!(
+        stderr_utf8.contains("E0007"),
+        "expected E0007, got:\n{stderr_utf8}"
+    );
+    assert!(
+        !stderr_utf8.contains("E0111"),
+        "BUG-12 regression: cascading E0111 emitted:\n{stderr_utf8}"
+    );
+
+    let _ = fs::remove_dir_all(&scratch);
+}

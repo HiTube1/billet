@@ -1,0 +1,8 @@
+// expect-error: E0217
+proc main() : i32 {
+    val arr: byte[][1] = ["ro"]
+    rep s in arr {
+        s[0] = byte(65)
+    }
+    ret i32(0)
+}

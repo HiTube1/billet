@@ -39,18 +39,41 @@ fn write_stdout_safe(text: &str) {
 }
 
 fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("empty path is forbidden".into());
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(format!("illegal control character in path `{raw}`"));
+    }
+    // Reject UNC (`\\server\share`, `//server/share`) and Windows Device Namespace (`\\.\`, `\\?\`)
+    if raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.starts_with("\\?")
+        || raw.starts_with("\\.")
+    {
+        return Err(format!(
+            "UNC or Windows device namespace path is forbidden: `{raw}`"
+        ));
+    }
     let p = Path::new(raw);
     if p.is_absolute() {
-        // Reject control characters, `..` traversal, and NTFS ADS (`:`) in any non-prefix component
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(format!("illegal control character in path `{raw}`"));
-        }
         for comp in p.components() {
             match comp {
                 std::path::Component::ParentDir => {
                     return Err(format!(
                         "parent directory traversal `..` forbidden in path `{raw}`"
                     ));
+                }
+                std::path::Component::Prefix(prefix) => {
+                    use std::path::Prefix;
+                    match prefix.kind() {
+                        Prefix::Disk(_) => {}
+                        _ => {
+                            return Err(format!(
+                                "UNC or non-disk path prefix is forbidden: `{raw}`"
+                            ));
+                        }
+                    }
                 }
                 std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
                     return Err(format!("illegal `:` (NTFS ADS) in path component `{raw}`"));
@@ -63,6 +86,14 @@ fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
         SafeRelPath::parse(raw)
             .map(|sp| sp.as_path().to_path_buf())
             .map_err(|e| format!("unsafe relative path `{raw}`: {e:?}"))
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -322,16 +353,20 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
 
     let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
-    let tmp_exe = write_unique_temp_exe("billet_run", ext, &bytes)?;
+    let tmp_guard = TempFileGuard(write_unique_temp_exe("billet_run", ext, &bytes)?);
 
-    let status = Command::new(&tmp_exe)
+    let status = Command::new(&tmp_guard.0)
         .status()
         .map_err(|e| format!("failed to execute compiled binary: {e}"))?;
-    let _ = fs::remove_file(&tmp_exe);
+    drop(tmp_guard);
 
     let code = status.code().unwrap_or(1);
-    let exit_u8 = u8::try_from(code).unwrap_or(1);
-    Ok(ExitCode::from(exit_u8))
+    if let Ok(exit_u8) = u8::try_from(code) {
+        Ok(ExitCode::from(exit_u8))
+    } else {
+        // Preserve full 32-bit Windows exit codes > 255 or negative NTSTATUS codes.
+        std::process::exit(code);
+    }
 }
 
 fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
@@ -423,5 +458,38 @@ mod tests {
         assert!(validate_cli_path("C:\\tmp\\..\\evil.exe").is_err());
         assert!(validate_cli_path("C:\\tmp\\out.exe:stream").is_err());
         assert!(validate_cli_path("/tmp/../evil").is_err());
+    }
+
+    #[test]
+    fn cli_security_rejects_unc_devicens_ads_control_chars_and_cleans_temp_guard() {
+        for bad in [
+            "\\\\127.0.0.1\\c$\\evil.blt",
+            "//server/share/evil.blt",
+            "\\\\?\\UNC\\server\\share\\evil.blt",
+            "\\\\.\\NUL",
+            "\\\\?\\C:\\evil.blt",
+            "foo.blt:stream",
+            "../escape.blt",
+            "bad\x07ctrl.blt",
+            "bad\0nul.blt",
+            "",
+        ] {
+            assert!(
+                validate_cli_path(bad).is_err(),
+                "expected validate_cli_path to reject `{bad}`"
+            );
+        }
+
+        // Verify RAII TempFileGuard removes temp file on drop (e.g. spawn failure).
+        let p = std::env::temp_dir().join(format!("billet_guard_test_{}.tmp", std::process::id()));
+        assert!(fs::write(&p, b"guard").is_ok());
+        assert!(p.exists());
+        {
+            let _guard = TempFileGuard(p.clone());
+        }
+        assert!(
+            !p.exists(),
+            "TempFileGuard failed to remove temp file on drop"
+        );
     }
 }

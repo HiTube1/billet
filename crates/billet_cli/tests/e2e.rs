@@ -228,7 +228,7 @@ fn cross_target_deterministic_win64_pe_and_linux_elf64() {
     assert_eq!(wb1.get(0..2), Some(&b"MZ"[..]));
     assert_eq!(wb1.get(0x80..0x84), Some(&b"PE\0\0"[..]));
     assert_eq!(lb1.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
-    assert_eq!(lb1.get(16..18), Some(&2u16.to_le_bytes()[..])); // ET_EXEC
+    assert_eq!(lb1.get(16..18), Some(&3u16.to_le_bytes()[..])); // ET_DYN (static-PIE)
     assert_eq!(lb1.get(18..20), Some(&62u16.to_le_bytes()[..])); // EM_X86_64
 }
 
@@ -485,5 +485,80 @@ fn negative_sema_v0_1_1_rejects_optional_float_bitwise_and_ptr_cast() {
             stderr.contains(expected_code),
             "{tag} expected {expected_code}, got:\n{stderr}"
         );
+    }
+}
+
+#[test]
+fn v013_hardening_void_main_ptr_eq_neg_cmp_sci_float_zst_and_exit_code() {
+    // 1. proc main() -> void must exit with 0 (no garbage RAX).
+    let void_main = "inc sys.io\nproc main() {\n    io.out(\"void_ok\")\n}\n";
+    for opt in ["-O0", "-O2"] {
+        let (code, stdout, stderr) = compile_and_run_inline(void_main, opt, "v013_void_main");
+        assert_eq!(code, Some(0), "void main {opt} stderr: {stderr}");
+        assert_eq!(stdout, "void_ok\n");
+    }
+
+    // 2. Pointer == / !=, negative cmp patterns, scientific notation, ZST arrays, arr.len side effects.
+    let prog = r#"
+inc sys.io
+data Empty {}
+proc make_arr() : i32[3] {
+    io.out("arr")
+    ret [10, 20, 30]
+}
+proc classify(x: i32) : i32 {
+    ret cmp x {
+        -1 : 100
+        0  : 200
+        1  : 300
+        _  : 400
+    }
+}
+proc main() : i32 {
+    var a: i32 = 1
+    var b: i32 = 2
+    var same: bool = false
+    var diff: bool = false
+    raw {
+        val pa: i32* = &a
+        val pb: i32* = &b
+        same = (pa == pa)
+        diff = (pa != pb)
+    }
+    val c1 = classify(-1)
+    val c2 = classify(0)
+    val sci: f64 = 1.5e2 + 2.5e-1
+    val l = make_arr().len
+    var zs: Empty[4] = zero
+    var zcount: i32 = 0
+    rep _e in zs {
+        zcount = zcount + 1
+    }
+    io.out(same, " ", diff, " ", c1, " ", c2, " ", sci, " ", l, " ", zcount)
+    ret 0
+}
+"#;
+    let (c0, out0, err0) = compile_and_run_inline(prog, "-O0", "v013_features");
+    let (c2, out2, err2) = compile_and_run_inline(prog, "-O2", "v013_features");
+    assert_eq!(c0, Some(0), "O0 err: {err0}");
+    assert_eq!(c2, Some(0), "O2 err: {err2}");
+    assert_eq!(out0, out2);
+    assert_eq!(out0, "arr\ntrue true 100 200 150.25 3 4\n");
+
+    // 3. Windows exit code > 255 preservation via `billet run`.
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let src_p = env::temp_dir().join(format!("billet_exit300_{pid}.blt"));
+        let _ = fs::write(
+            &src_p,
+            "inc sys.os\nproc main() : i32 { os.exit(300)\n ret 0 }\n",
+        );
+        let out = Command::new(billet_bin()).arg("run").arg(&src_p).output();
+        let _ = fs::remove_file(&src_p);
+        let Ok(o) = out else {
+            panic!("failed to run billet run for exit300");
+        };
+        assert_eq!(o.status.code(), Some(300));
     }
 }

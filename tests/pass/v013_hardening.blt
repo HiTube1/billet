@@ -1,0 +1,63 @@
+inc sys.io
+
+data Empty {}
+
+proc make_arr() : i64[3] {
+    io.out("side ")
+    ret [10, 20, 30]
+}
+
+proc check_neg_cmp(x: i32) : i64 {
+    ret cmp x {
+        -1 : { 100 }
+        -5 : { 500 }
+        0 : { 0 }
+        _ : { 1 }
+    }
+}
+
+proc main() : i32 {
+    // 1. Negative cmp patterns & expression
+    val c1: i64 = check_neg_cmp(i32(-1))
+    val c2: i64 = check_neg_cmp(i32(-5))
+
+    // 2. Scientific notation & NaN/Inf CVTT*2SI parity
+    val sci: f64 = 1.5e2 + 2.5e-1
+    val z: f64 = 0.0
+    val nan_i: i64 = i64(z / z)
+    val inf_i: i64 = i64(1.0 / z)
+
+    // 3. Zero-sized struct & array + for-in
+    val zarr: Empty[4] = zero
+    var zcount: i64 = 0
+    rep _e in zarr {
+        zcount = zcount + 1
+    }
+
+    // 4. arr.len evaluates receiver side effect
+    val alen: u64 = make_arr().len
+
+    // 5. Raw pointer == / != and scalar ld.vol / st.vol
+    var slot: i64 = 7
+    var peq: bool = false
+    var pne: bool = false
+    var vload: i64 = 0
+    raw {
+        val p1: i64* = &slot
+        val p2: i64* = &slot
+        peq = (p1 == p2)
+        pne = (p1 != p2)
+        st.vol(p1, 99)
+        vload = ld.vol(p1)
+    }
+
+    if c1 != 100 || c2 != 500 { ret i32(1) }
+    if i64(sci) != 150 { ret i32(2) }
+    if nan_i != inf_i { ret i32(3) }
+    if zcount != 4 { ret i32(4) }
+    if alen != 3 { ret i32(5) }
+    if !peq || pne || vload != 99 { ret i32(6) }
+
+    io.out("v013_ok ", c1 + c2, " ", zcount, " ", vload)
+    ret i32(0)
+}

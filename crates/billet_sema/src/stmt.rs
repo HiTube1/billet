@@ -1,5 +1,5 @@
 use crate::scope::LocalBinding;
-use crate::ty::{Ty, TyId};
+use crate::ty::{LocalId, Ty, TyId};
 use crate::{Resolution, Sema, SysIntrinsic};
 use billet_ast::{
     AssignOp, AtRetBody, BlockId, CmpArm, CmpArmBody, ElseBranch, Expr, ExprId, Pattern, RepKind,
@@ -47,6 +47,9 @@ impl<'a> Sema<'a> {
                     }
                     None => init_ty,
                 };
+                if final_ty == self.types.ty_void {
+                    self.error("E0207", span, "cannot bind a `val` variable of type `void`");
+                }
                 if let Some(lid) = self.alloc_local(name, final_ty, false, false) {
                     if self.expr_is_stack_derived(init) {
                         self.cur_local_stack_derived.insert(lid);
@@ -76,6 +79,9 @@ impl<'a> Sema<'a> {
                     }
                     None => init_ty,
                 };
+                if final_ty == self.types.ty_void {
+                    self.error("E0207", span, "cannot bind a `var` variable of type `void`");
+                }
                 if let Some(lid) = self.alloc_local(name, final_ty, true, false) {
                     if self.expr_is_stack_derived(init) {
                         self.cur_local_stack_derived.insert(lid);
@@ -104,7 +110,12 @@ impl<'a> Sema<'a> {
                 if cty != self.types.ty_bool && cty != self.types.ty_error {
                     self.error("E0207", span, "`if` condition must have type `bool`");
                 }
+                let pre_ro = self.cur_local_ro_slice.clone();
+                let pre_stack = self.cur_local_stack_derived.clone();
                 let _ = self.check_block(then_blk, None);
+                let then_ro = std::mem::replace(&mut self.cur_local_ro_slice, pre_ro.clone());
+                let then_stack =
+                    std::mem::replace(&mut self.cur_local_stack_derived, pre_stack.clone());
                 if let Some(eb) = else_branch {
                     match eb {
                         ElseBranch::If(nested) => {
@@ -114,11 +125,19 @@ impl<'a> Sema<'a> {
                             let _ = self.check_block(eblk, None);
                         }
                     }
+                    self.cur_local_ro_slice.extend(then_ro);
+                    self.cur_local_stack_derived.extend(then_stack);
+                } else {
+                    // Without an `else` branch, flow may skip `then_blk`; join pre and then.
+                    self.cur_local_ro_slice.extend(then_ro);
+                    self.cur_local_stack_derived.extend(then_stack);
                 }
                 self.types.ty_void
             }
             Stmt::Rep { kind, body } => {
                 self.scopes.push_scope();
+                let pre_ro = self.cur_local_ro_slice.clone();
+                let pre_stack = self.cur_local_stack_derived.clone();
                 match kind {
                     RepKind::Forever => {}
                     RepKind::Cond(cond) => {
@@ -142,6 +161,12 @@ impl<'a> Sema<'a> {
                             }
                         };
                         if let Some(lid) = self.alloc_local(binding, elem_ty, false, false) {
+                            if self.expr_is_stack_derived(iter) {
+                                self.cur_local_stack_derived.insert(lid);
+                            }
+                            if self.expr_is_ro_slice(iter) {
+                                self.cur_local_ro_slice.insert(lid);
+                            }
                             self.cur_stmt_locals.insert(stmt_id, lid);
                             self.scopes.define(
                                 binding,
@@ -157,6 +182,8 @@ impl<'a> Sema<'a> {
                 self.in_loop_depth += 1;
                 let _ = self.check_block(body, None);
                 self.in_loop_depth -= 1;
+                self.cur_local_ro_slice.extend(pre_ro);
+                self.cur_local_stack_derived.extend(pre_stack);
                 self.scopes.pop_scope();
                 self.types.ty_void
             }
@@ -215,6 +242,13 @@ impl<'a> Sema<'a> {
                     Ty::ErrorUnion { err, .. } => {
                         let ety = self.check_expr(expr, Some(err));
                         self.check_assignable(err, ety, expr, span);
+                        if self.expr_is_stack_derived(expr) {
+                            self.error(
+                                "E0216",
+                                span,
+                                "cannot trap slice or pointer referencing local stack memory (use-after-return)",
+                            );
+                        }
                     }
                     Ty::Error => {}
                     _ => {
@@ -269,6 +303,13 @@ impl<'a> Sema<'a> {
                                 self.cur_local_ro_slice.insert(lid);
                             } else {
                                 self.cur_local_ro_slice.remove(&lid);
+                            }
+                        } else if let Some(root_lid) = self.expr_root_local(target) {
+                            if self.expr_is_stack_derived(value) {
+                                self.cur_local_stack_derived.insert(root_lid);
+                            }
+                            if self.expr_is_ro_slice(value) {
+                                self.cur_local_ro_slice.insert(root_lid);
                             }
                         }
                     }
@@ -385,8 +426,9 @@ impl<'a> Sema<'a> {
                 };
                 then_r && else_r
             }
-            Stmt::Cmp { arms, .. } => {
-                !arms.is_empty()
+            Stmt::Cmp { scrutinee, arms } => {
+                self.cmp_is_exhaustive(*scrutinee, arms)
+                    && !arms.is_empty()
                     && arms.iter().all(|arm| match arm.body {
                         CmpArmBody::Block(b) => self.block_always_returns(b),
                         CmpArmBody::Expr(e) => self.expr_always_diverges(e),
@@ -401,6 +443,111 @@ impl<'a> Sema<'a> {
         }
     }
 
+    pub(super) fn block_always_diverges(&self, blk_id: BlockId) -> bool {
+        let Some(blk) = self.ast.block(blk_id) else {
+            return false;
+        };
+        blk.stmts.iter().any(|&s| self.stmt_always_diverges(s))
+    }
+
+    fn stmt_always_diverges(&self, stmt_id: StmtId) -> bool {
+        let Some(stmt) = self.ast.stmt(stmt_id) else {
+            return false;
+        };
+        match stmt {
+            Stmt::Ret(_) | Stmt::Trap(_) | Stmt::Break | Stmt::Continue => true,
+            Stmt::Expr(e) => self.expr_always_diverges(*e),
+            Stmt::If {
+                then_blk,
+                else_branch: Some(eb),
+                ..
+            } => {
+                let then_d = self.block_always_diverges(*then_blk);
+                let else_d = match eb {
+                    ElseBranch::Block(b) => self.block_always_diverges(*b),
+                    ElseBranch::If(nested) => self.stmt_always_diverges(*nested),
+                };
+                then_d && else_d
+            }
+            Stmt::Cmp { scrutinee, arms } => {
+                self.cmp_is_exhaustive(*scrutinee, arms)
+                    && !arms.is_empty()
+                    && arms.iter().all(|arm| match arm.body {
+                        CmpArmBody::Block(b) => self.block_always_diverges(b),
+                        CmpArmBody::Expr(e) => self.expr_always_diverges(e),
+                    })
+            }
+            Stmt::Zone { body, .. } | Stmt::Raw(body) => self.block_always_diverges(*body),
+            Stmt::Rep {
+                kind: RepKind::Forever,
+                body,
+            } => !self.block_contains_break(*body),
+            _ => false,
+        }
+    }
+
+    fn cmp_is_exhaustive(&self, scrutinee: ExprId, arms: &[CmpArm]) -> bool {
+        let mut has_wildcard = false;
+        let mut covered_variants: HashSet<u16> = HashSet::new();
+        let mut covered_bools = [false, false];
+        let sty = self
+            .expr_types
+            .get(scrutinee.index())
+            .copied()
+            .unwrap_or(self.types.ty_error);
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Wildcard(_) => has_wildcard = true,
+                Pattern::BoolLit(b, _) => {
+                    if *b {
+                        covered_bools[1] = true;
+                    } else {
+                        covered_bools[0] = true;
+                    }
+                }
+                Pattern::FlagVariant {
+                    flag_name, variant, ..
+                } => {
+                    if let Ty::Flag(fid) = self.types.get(sty) {
+                        if let Some(finfo) = self.types.flag(fid) {
+                            if finfo.name == *flag_name {
+                                if let Some(&(_, tag, _)) =
+                                    finfo.variants.iter().find(|(vn, _, _)| vn == variant)
+                                {
+                                    covered_variants.insert(tag);
+                                }
+                            }
+                        }
+                    }
+                }
+                Pattern::IntLit(_, _) | Pattern::CharLit(_, _) => {}
+            }
+        }
+        if has_wildcard {
+            return true;
+        }
+        match self.types.get(sty) {
+            Ty::Flag(fid) => self
+                .types
+                .flag(fid)
+                .is_some_and(|finfo| covered_variants.len() >= finfo.variants.len()),
+            Ty::Bool => covered_bools[0] && covered_bools[1],
+            _ => false,
+        }
+    }
+
+    fn expr_root_local(&self, expr_id: ExprId) -> Option<LocalId> {
+        let expr = self.ast.expr(expr_id)?;
+        match expr {
+            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
+                Some(Resolution::Local(lid)) => Some(*lid),
+                _ => None,
+            },
+            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_root_local(*base),
+            _ => None,
+        }
+    }
+
     fn expr_always_diverges(&self, expr_id: ExprId) -> bool {
         let Some(expr) = self.ast.expr(expr_id) else {
             return false;
@@ -409,10 +556,11 @@ impl<'a> Sema<'a> {
             Expr::Call { callee, .. } => {
                 self.resolutions.get(callee) == Some(&Resolution::Intrinsic(SysIntrinsic::OsExit))
             }
-            Expr::CmpExpr { arms, .. } => {
-                !arms.is_empty()
+            Expr::CmpExpr { scrutinee, arms } => {
+                self.cmp_is_exhaustive(*scrutinee, arms)
+                    && !arms.is_empty()
                     && arms.iter().all(|arm| match arm.body {
-                        CmpArmBody::Block(b) => self.block_always_returns(b),
+                        CmpArmBody::Block(b) => self.block_always_diverges(b),
                         CmpArmBody::Expr(e) => self.expr_always_diverges(e),
                     })
             }
@@ -427,12 +575,29 @@ impl<'a> Sema<'a> {
         blk.stmts.iter().any(|&s| self.stmt_contains_break(s))
     }
 
+    fn expr_contains_break(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
+                CmpArmBody::Block(b) => self.block_contains_break(b),
+                CmpArmBody::Expr(e) => self.expr_contains_break(e),
+            }),
+            Expr::Catch { expr, handler, .. } => {
+                self.expr_contains_break(*expr) || self.block_contains_break(*handler)
+            }
+            _ => false,
+        }
+    }
+
     fn stmt_contains_break(&self, stmt_id: StmtId) -> bool {
         let Some(stmt) = self.ast.stmt(stmt_id) else {
             return false;
         };
         match stmt {
             Stmt::Break => true,
+            Stmt::Expr(e) => self.expr_contains_break(*e),
             Stmt::If {
                 then_blk,
                 else_branch,
@@ -447,7 +612,7 @@ impl<'a> Sema<'a> {
             }
             Stmt::Cmp { arms, .. } => arms.iter().any(|arm| match arm.body {
                 CmpArmBody::Block(b) => self.block_contains_break(b),
-                CmpArmBody::Expr(_) => false,
+                CmpArmBody::Expr(e) => self.expr_contains_break(e),
             }),
             Stmt::Zone { body, .. } | Stmt::Raw(body) => self.block_contains_break(*body),
             // Breaks inside nested loops target the inner loop, not the outer one.
@@ -466,11 +631,20 @@ impl<'a> Sema<'a> {
         let mut has_wildcard = false;
         let mut covered_variants: HashSet<u16> = HashSet::new();
         let mut covered_bools: [bool; 2] = [false, false];
+        let mut seen_ints: HashSet<i128> = HashSet::new();
         let mut arm_ty: Option<TyId> = expected;
+
+        let pre_ro = self.cur_local_ro_slice.clone();
+        let pre_stack = self.cur_local_stack_derived.clone();
+        let mut joined_ro: HashSet<LocalId> = HashSet::new();
+        let mut joined_stack: HashSet<LocalId> = HashSet::new();
 
         for arm in arms {
             match &arm.pattern {
-                Pattern::Wildcard(_) => {
+                Pattern::Wildcard(pspan) => {
+                    if has_wildcard {
+                        self.error("E0208", *pspan, "duplicate wildcard `_` arm in `cmp`");
+                    }
                     has_wildcard = true;
                 }
                 Pattern::BoolLit(b, pspan) => {
@@ -480,19 +654,43 @@ impl<'a> Sema<'a> {
                             *pspan,
                             "bool pattern does not match scrutinee type",
                         );
-                    } else if *b {
-                        covered_bools[1] = true;
                     } else {
-                        covered_bools[0] = true;
+                        let idx = usize::from(*b);
+                        if let Some(slot) = covered_bools.get_mut(idx) {
+                            if *slot {
+                                self.error("E0208", *pspan, "duplicate bool pattern in `cmp`");
+                            }
+                            *slot = true;
+                        }
                     }
                 }
-                Pattern::IntLit(_, pspan) | Pattern::CharLit(_, pspan) => {
+                Pattern::IntLit(v, pspan) => {
                     if !self.types.is_int(sty) && sty != self.types.ty_error {
                         self.error(
                             "E0207",
                             *pspan,
                             "integer/char pattern does not match scrutinee type",
                         );
+                    } else {
+                        self.check_int_range(*v, sty, *pspan);
+                        if !seen_ints.insert(*v) {
+                            self.error("E0208", *pspan, "duplicate integer pattern in `cmp`");
+                        }
+                    }
+                }
+                Pattern::CharLit(ch, pspan) => {
+                    if !self.types.is_int(sty) && sty != self.types.ty_error {
+                        self.error(
+                            "E0207",
+                            *pspan,
+                            "integer/char pattern does not match scrutinee type",
+                        );
+                    } else {
+                        let v = i128::from(*ch);
+                        self.check_int_range(v, sty, *pspan);
+                        if !seen_ints.insert(v) {
+                            self.error("E0208", *pspan, "duplicate char pattern in `cmp`");
+                        }
                     }
                 }
                 Pattern::FlagVariant {
@@ -507,7 +705,16 @@ impl<'a> Sema<'a> {
                             } else if let Some(&(_, tag, _)) =
                                 finfo.variants.iter().find(|(vn, _, _)| vn == variant)
                             {
-                                covered_variants.insert(tag);
+                                if !covered_variants.insert(tag) {
+                                    self.error(
+                                        "E0208",
+                                        *pspan,
+                                        format!(
+                                            "duplicate flag variant `{}` in `cmp`",
+                                            self.interner.resolve(*variant)
+                                        ),
+                                    );
+                                }
                             } else {
                                 self.error(
                                     "E0206",
@@ -526,16 +733,62 @@ impl<'a> Sema<'a> {
                 }
             }
 
+            self.cur_local_ro_slice = pre_ro.clone();
+            self.cur_local_stack_derived = pre_stack.clone();
             let bty = match arm.body {
                 CmpArmBody::Block(b) => self.check_block(b, arm_ty),
                 CmpArmBody::Expr(e) => self.check_expr(e, arm_ty),
             };
-            if arm_ty.is_none() && bty != self.types.ty_error {
-                arm_ty = Some(bty);
+            joined_ro.extend(self.cur_local_ro_slice.iter().copied());
+            joined_stack.extend(self.cur_local_stack_derived.iter().copied());
+
+            let arm_diverges = match arm.body {
+                CmpArmBody::Block(b) => self.block_always_diverges(b),
+                CmpArmBody::Expr(e) => self.expr_always_diverges(e),
+            };
+            if !arm_diverges && bty != self.types.ty_error {
+                if let Some(expected_ty) = arm_ty {
+                    match arm.body {
+                        CmpArmBody::Expr(e) => {
+                            self.check_assignable(expected_ty, bty, e, arm.span);
+                        }
+                        CmpArmBody::Block(b) => {
+                            if let Some(tail) = self.block_tail_expr(b) {
+                                self.check_assignable(expected_ty, bty, tail, arm.span);
+                            } else if expected_ty != self.types.ty_void
+                                && expected_ty != self.types.ty_error
+                                && bty != expected_ty
+                            {
+                                self.error(
+                                    "E0207",
+                                    arm.span,
+                                    "`cmp` arm type does not match expected type",
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    arm_ty = Some(bty);
+                }
             }
         }
 
         // Exhaustiveness check
+        let is_exhaustive = has_wildcard
+            || match self.types.get(sty) {
+                Ty::Flag(fid) => self
+                    .types
+                    .flag(fid)
+                    .is_some_and(|finfo| covered_variants.len() >= finfo.variants.len()),
+                Ty::Bool => covered_bools[0] && covered_bools[1],
+                _ => false,
+            };
+        if !is_exhaustive || arms.is_empty() {
+            joined_ro.extend(pre_ro);
+            joined_stack.extend(pre_stack);
+        }
+        self.cur_local_ro_slice = joined_ro;
+        self.cur_local_stack_derived = joined_stack;
         if !has_wildcard && sty != self.types.ty_error {
             match self.types.get(sty) {
                 Ty::Flag(fid) => {

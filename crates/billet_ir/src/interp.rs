@@ -6,7 +6,7 @@ use crate::{
     BlockId, FloatCastKind, IrBinOp, IrFunc, IrModule, IrOp, IrUnaryOp, RodataId, SysCallKind,
     Terminator, VReg, VerifiedIr,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,11 +25,14 @@ pub enum InterpError {
     RodataWrite(u64),
     UseAfterReturn(u64),
     OutOfBounds { addr: u64, size: usize },
+    UninitRead { addr: u64, size: usize },
+    PointerLeak(u64),
     Internal(String),
 }
 
 struct Alloc {
     bytes: Vec<u8>,
+    init: Vec<bool>,
     readonly: bool,
     freed: bool,
 }
@@ -68,12 +71,14 @@ pub fn interpret_with_limit(
     let mut allocs = Vec::with_capacity(1 + module.rodata.len() + 64);
     allocs.push(Alloc {
         bytes: Vec::new(),
+        init: Vec::new(),
         readonly: true,
         freed: true,
     });
     for blob in &module.rodata {
         allocs.push(Alloc {
             bytes: blob.clone(),
+            init: vec![true; blob.len()],
             readonly: true,
             freed: false,
         });
@@ -213,7 +218,8 @@ impl<'a> Machine<'a> {
             .map_err(|_| InterpError::Internal("slot overflow".into()))?;
         let id = self.allocs.len();
         self.allocs.push(Alloc {
-            bytes: vec![0u8; sz],
+            bytes: vec![0xAAu8; sz],
+            init: vec![false; sz],
             readonly: false,
             freed: false,
         });
@@ -238,6 +244,16 @@ impl<'a> Machine<'a> {
             addr: ptr,
             size: len,
         })?;
+        let init_slice = alloc.init.get(off..end).ok_or(InterpError::OutOfBounds {
+            addr: ptr,
+            size: len,
+        })?;
+        if init_slice.iter().any(|&b| !b) {
+            return Err(InterpError::UninitRead {
+                addr: ptr,
+                size: len,
+            });
+        }
         let slice = alloc.bytes.get(off..end).ok_or(InterpError::OutOfBounds {
             addr: ptr,
             size: len,
@@ -276,6 +292,82 @@ impl<'a> Machine<'a> {
                 size: data.len(),
             })?;
         dst.copy_from_slice(data);
+        if let Some(init_dst) = alloc.init.get_mut(off..end) {
+            init_dst.fill(true);
+        }
+        Ok(())
+    }
+
+    /// Copies bytes and per-byte `init` poison flags (preserving uninit padding without false
+    /// positives while keeping uninitialized fields poisoned until loaded).
+    fn copy_bytes_preserve_init(
+        &mut self,
+        src_ptr: u64,
+        dst_ptr: u64,
+        len: usize,
+    ) -> Result<(), InterpError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (sid, soff) = split_ptr(src_ptr);
+        let Some(salloc) = self.allocs.get(sid) else {
+            return Err(InterpError::InvalidPointer(src_ptr));
+        };
+        if sid == 0 {
+            return Err(InterpError::InvalidPointer(src_ptr));
+        }
+        if salloc.freed {
+            return Err(InterpError::UseAfterReturn(src_ptr));
+        }
+        let send = soff.checked_add(len).ok_or(InterpError::OutOfBounds {
+            addr: src_ptr,
+            size: len,
+        })?;
+        let data = salloc
+            .bytes
+            .get(soff..send)
+            .ok_or(InterpError::OutOfBounds {
+                addr: src_ptr,
+                size: len,
+            })?
+            .to_vec();
+        let init_flags = salloc
+            .init
+            .get(soff..send)
+            .ok_or(InterpError::OutOfBounds {
+                addr: src_ptr,
+                size: len,
+            })?
+            .to_vec();
+
+        let (did, doff) = split_ptr(dst_ptr);
+        let Some(dalloc) = self.allocs.get_mut(did) else {
+            return Err(InterpError::InvalidPointer(dst_ptr));
+        };
+        if did == 0 {
+            return Err(InterpError::InvalidPointer(dst_ptr));
+        }
+        if dalloc.freed {
+            return Err(InterpError::UseAfterReturn(dst_ptr));
+        }
+        if dalloc.readonly {
+            return Err(InterpError::RodataWrite(dst_ptr));
+        }
+        let dend = doff.checked_add(len).ok_or(InterpError::OutOfBounds {
+            addr: dst_ptr,
+            size: len,
+        })?;
+        let dst_bytes = dalloc
+            .bytes
+            .get_mut(doff..dend)
+            .ok_or(InterpError::OutOfBounds {
+                addr: dst_ptr,
+                size: len,
+            })?;
+        dst_bytes.copy_from_slice(&data);
+        if let Some(dst_init) = dalloc.init.get_mut(doff..dend) {
+            dst_init.copy_from_slice(&init_flags);
+        }
         Ok(())
     }
 
@@ -308,6 +400,7 @@ impl<'a> Machine<'a> {
         }
 
         let mut regs: HashMap<VReg, i64> = HashMap::new();
+        let mut ptr_vregs: HashSet<VReg> = HashSet::new();
         for (p, &val) in func.params.iter().zip(args.iter()) {
             regs.insert(p.vreg, val);
         }
@@ -385,14 +478,15 @@ impl<'a> Machine<'a> {
                     IrOp::Memcpy { dst, src, size } => {
                         let dptr = u64::from_ne_bytes(get(&regs, dst)?.to_ne_bytes());
                         let sptr = u64::from_ne_bytes(get(&regs, src)?.to_ne_bytes());
-                        let len = usize::try_from(size).unwrap_or(0);
-                        let data = self.read_bytes(sptr, len)?;
-                        self.write_bytes(dptr, &data)?;
+                        let len = usize::try_from(size)
+                            .map_err(|_| InterpError::Internal("memcpy size overflow".into()))?;
+                        self.copy_bytes_preserve_init(sptr, dptr, len)?;
                         None
                     }
                     IrOp::Memzero { dst, size } => {
                         let dptr = u64::from_ne_bytes(get(&regs, dst)?.to_ne_bytes());
-                        let len = usize::try_from(size).unwrap_or(0);
+                        let len = usize::try_from(size)
+                            .map_err(|_| InterpError::Internal("memzero size overflow".into()))?;
                         let zeros = vec![0u8; len];
                         self.write_bytes(dptr, &zeros)?;
                         None
@@ -479,7 +573,15 @@ impl<'a> Machine<'a> {
                         let arg_vregs = func.args_slice(args_start, args_len);
                         let mut call_vals = Vec::with_capacity(arg_vregs.len());
                         for &av in arg_vregs {
-                            call_vals.push(get(&regs, av)?);
+                            let val = get(&regs, av)?;
+                            if matches!(kind, SysCallKind::IoWriteInt { .. })
+                                && ptr_vregs.contains(&av)
+                            {
+                                return Err(InterpError::PointerLeak(u64::from_ne_bytes(
+                                    val.to_ne_bytes(),
+                                )));
+                            }
+                            call_vals.push(val);
                         }
                         match self.exec_syscall(kind, &call_vals)? {
                             Ok(rv) => rv,
@@ -493,6 +595,22 @@ impl<'a> Machine<'a> {
 
                 if let (Some(d), Some(v)) = (inst.dst, val_opt) {
                     regs.insert(d, v);
+                    let is_ptr = match inst.op {
+                        IrOp::StackAddr(_) | IrOp::ConstRodata(_) => true,
+                        IrOp::Copy(s) => ptr_vregs.contains(&s),
+                        IrOp::BinOp {
+                            op: IrBinOp::Add | IrBinOp::Sub,
+                            lhs,
+                            rhs,
+                            ..
+                        } => ptr_vregs.contains(&lhs) || ptr_vregs.contains(&rhs),
+                        _ => false,
+                    };
+                    if is_ptr {
+                        ptr_vregs.insert(d);
+                    } else {
+                        ptr_vregs.remove(&d);
+                    }
                 }
             }
 
@@ -598,41 +716,54 @@ impl<'a> Machine<'a> {
         let fa64 = f64::from_bits(ua);
         let fb64 = f64::from_bits(ub);
 
+        let a_s = normalize_int(a, width, true);
+        let b_s = normalize_int(b, width, true);
+        let a_u = normalize_int(a, width, false);
+        let b_u = normalize_int(b, width, false);
+        let ua_w = u64::from_ne_bytes(a_u.to_ne_bytes());
+        let ub_w = u64::from_ne_bytes(b_u.to_ne_bytes());
+
         let res = match op {
             IrBinOp::Add => a.wrapping_add(b),
             IrBinOp::Sub => a.wrapping_sub(b),
             IrBinOp::Mul => a.wrapping_mul(b),
             IrBinOp::SDiv => {
-                if b == 0 {
+                if b_s == 0 {
                     return Err(self.emit_trap(trap_loc, "integer division or modulo by zero"));
                 }
-                if a == smin && b == -1 {
-                    return Err(self
-                        .emit_trap(trap_loc, "signed integer division overflow (i64::MIN / -1)"));
+                if (a_s == smin && b_s == -1) || (a_s == i64::MIN && b_s == -1) {
+                    return Err(self.emit_trap(trap_loc, "signed integer division overflow"));
                 }
-                a / b
+                normalize_int(a_s / b_s, width, true)
             }
             IrBinOp::SMod => {
-                if b == 0 {
+                if b_s == 0 {
                     return Err(self.emit_trap(trap_loc, "integer division or modulo by zero"));
                 }
-                if a == smin && b == -1 {
-                    return Err(self
-                        .emit_trap(trap_loc, "signed integer division overflow (i64::MIN / -1)"));
+                if (a_s == smin && b_s == -1) || (a_s == i64::MIN && b_s == -1) {
+                    return Err(self.emit_trap(trap_loc, "signed integer division overflow"));
                 }
-                a % b
+                normalize_int(a_s % b_s, width, true)
             }
             IrBinOp::UDiv => {
-                if ub == 0 {
+                if ub_w == 0 {
                     return Err(self.emit_trap(trap_loc, "integer division or modulo by zero"));
                 }
-                i64::from_ne_bytes((ua / ub).to_ne_bytes())
+                normalize_int(
+                    i64::from_ne_bytes((ua_w / ub_w).to_ne_bytes()),
+                    width,
+                    false,
+                )
             }
             IrBinOp::UMod => {
-                if ub == 0 {
+                if ub_w == 0 {
                     return Err(self.emit_trap(trap_loc, "integer division or modulo by zero"));
                 }
-                i64::from_ne_bytes((ua % ub).to_ne_bytes())
+                normalize_int(
+                    i64::from_ne_bytes((ua_w % ub_w).to_ne_bytes()),
+                    width,
+                    false,
+                )
             }
             IrBinOp::BitAnd => a & b,
             IrBinOp::BitOr => a | b,
@@ -649,14 +780,14 @@ impl<'a> Machine<'a> {
                     return Err(self.emit_trap(trap_loc, "shift count out of range (>= bit width)"));
                 }
                 let sh = u32::try_from(ub).unwrap_or(0);
-                i64::from_ne_bytes((ua >> sh).to_ne_bytes())
+                i64::from_ne_bytes((ua_w >> sh).to_ne_bytes())
             }
             IrBinOp::AShr => {
                 if ub >= bit_width {
                     return Err(self.emit_trap(trap_loc, "shift count out of range (>= bit width)"));
                 }
                 let sh = u32::try_from(ub).unwrap_or(0);
-                a >> sh
+                a_s >> sh
             }
             IrBinOp::Eq => i64::from(a == b),
             IrBinOp::Ne => i64::from(a != b),
@@ -812,14 +943,31 @@ fn eval_float_cast(a: i64, kind: FloatCastKind) -> i64 {
         FloatCastKind::UIntToF64 => i64::from_ne_bytes((ua as f64).to_bits().to_ne_bytes()),
         FloatCastKind::F32ToSInt => {
             let f = f32::from_bits(u32::try_from(ua & 0xFFFF_FFFF).unwrap_or(0));
-            f as i64
+            // Match x86-64 CVTTSS2SI: NaN, Inf, or out-of-range yields 0x8000_0000_0000_0000 (i64::MIN).
+            if !f.is_finite()
+                || !(-9_223_372_036_854_775_808.0_f32..9_223_372_036_854_775_808.0_f32).contains(&f)
+            {
+                i64::MIN
+            } else {
+                f as i64
+            }
         }
         FloatCastKind::F32ToUInt => {
             let f = f32::from_bits(u32::try_from(ua & 0xFFFF_FFFF).unwrap_or(0));
             let u: u64 = if f.is_nan() || f <= 0.0 { 0 } else { f as u64 };
             i64::from_ne_bytes(u.to_ne_bytes())
         }
-        FloatCastKind::F64ToSInt => f64::from_bits(ua) as i64,
+        FloatCastKind::F64ToSInt => {
+            let f = f64::from_bits(ua);
+            // Match x86-64 CVTTSD2SI: NaN, Inf, or out-of-range yields 0x8000_0000_0000_0000 (i64::MIN).
+            if !f.is_finite()
+                || !(-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&f)
+            {
+                i64::MIN
+            } else {
+                f as i64
+            }
+        }
         FloatCastKind::F64ToUInt => {
             let f = f64::from_bits(ua);
             let u: u64 = if f.is_nan() || f <= 0.0 { 0 } else { f as u64 };

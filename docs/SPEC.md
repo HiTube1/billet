@@ -6,7 +6,7 @@
 - Line comments start with `//` and run to the end of the line. Block comments `/* ... */` nest arbitrarily and must be closed.
 - Dot `.` is used for module paths (`sys.io`), field access (`v.x`), and `flag` variants (`ParseErr.Overflow`).
 - Keywords: `inc`, `data`, `flag`, `proc`, `val`, `var`, `if`, `else`, `rep`, `in`, `break`, `continue`, `cmp`, `ret`, `at_ret`, `trap`, `catch`, `zone`, `raw`, `zero`, `true`, `false`, `ld.vol`, `st.vol`.
-- Integer literals support decimal (`42`, `1_000`), hex (`0xFF_00`), and binary (`0b1010_0101`), checked against `u64::MAX`. Empty prefixes (`0x`, `0x_`) are rejected.
+- Integer literals support decimal (`42`, `1_000`), hex (`0xFF_00`), and binary (`0b1010_0101`), checked against `u64::MAX` and target scalar bounds. Empty prefixes (`0x`, `0x_`) are rejected. Float literals support decimal and scientific notation (`1e12`, `1.5e-4`, `2E+3`).
 - String and char escapes permit only `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, and `\u{...}`.
 - Optional semicolons: newlines terminate statements unless the preceding token is a binary/assignment operator, `,`, `(`, `[`, `{`, `.`, `:`, or the next token is `else` or `catch`.
 
@@ -37,7 +37,7 @@ Every type has an explicit bit width and deterministic layout:
 - Conservative stack escape analysis (`E0216`) prevents returning slices derived from local stack arrays.
 - `mem.copy(dst, src)` provides `memmove` semantics (safe for overlapping slices).
 - Narrow integer operations (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`) wrap and sign-extend to their exact declared width at both `-O0` and `-O2`; `bool(x)` normalizes via `x != 0`.
-- Float-to-unsigned casts (`u64(f)`, etc.) use saturating semantics (negative and `NaN` values clamp to `0`; values in `[2^63, 2^64)` convert accurately).
+- Float-to-unsigned casts (`u64(f)`, etc.) use saturating semantics (negative and `NaN` values clamp to `0`; values in `[2^63, 2^64)` convert accurately). Float-to-signed casts (`i64(f)`, etc.) follow x86-64 `CVTT*2SI` semantics (`NaN`, `Inf`, and out-of-range values yield `i64::MIN` before target width narrowing).
 - Runtime traps include source location (`file:line`), write a descriptive message to `stderr`, and exit with code `101`:
   - `billet runtime trap at <file>:<line>: integer division or modulo by zero`
   - `billet runtime trap at <file>:<line>: signed integer division overflow` (all signed widths `i8`/`i16`/`i32`/`i64`)
@@ -62,5 +62,5 @@ Param       := Ident ":" Type
 ## 4. Dual-Target x86-64 ABI
 
 - **Windows x64 (`--target win64`)**: PE32+ `.exe` importing only `kernel32.dll` (`ExitProcess`, `GetStdHandle`, `WriteFile`, `ReadFile`). Arguments in `RCX, RDX, R8, R9` with 32-byte shadow space, 16-byte stack alignment before `call`, `_chkstk` 4096-byte page-probe loop for frames `>= 4096` bytes, and sorted `.pdata`/`.xdata` unwind metadata.
-- **Linux x64 (`--target linux-x64`)**: Static `ET_EXEC` ELF64 with zero shared libraries. Arguments in `RDI, RSI, RDX, RCX, R8, R9`, 16-byte stack alignment before `call`, and direct `syscall` (`0=read`, `1=write`, `60=exit`).
+- **Linux x64 (`--target linux-x64`)**: Static-PIE `ET_DYN` (`e_type = 3`, `BASE_VADDR = 0`) ELF64 with zero shared libraries, `PT_GNU_STACK` (`PF_R | PF_W`), and `W^X` segments. Arguments in `RDI, RSI, RDX, RCX, R8, R9`, 16-byte stack alignment before `call`, and direct `syscall` (`0=read`, `1=write`, `60=exit`).
 - **Aggregates**: `{1, 2, 4, 8}`-byte scalars pass/return in registers; `3, 5, 6, 7`-byte and `> 8`-byte aggregates pass by pointer and return via hidden `sret` pointer (`RCX` on Win64, `RDI` on Linux) returned in `RAX`. Copies always use exact byte counts.

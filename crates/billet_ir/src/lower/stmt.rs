@@ -243,7 +243,11 @@ impl<'a> FnLowerer<'a> {
                         (ptr, len, e)
                     }
                     Ty::Array { elem, len } => {
-                        let len_v = self.emit_const(i64::try_from(len).unwrap_or(0));
+                        let Ok(len_i64) = i64::try_from(len) else {
+                            self.terminate(Terminator::TrapAbort);
+                            return;
+                        };
+                        let len_v = self.emit_const(len_i64);
                         (iter_addr, len_v, elem)
                     }
                     _ => return,
@@ -342,14 +346,20 @@ impl<'a> FnLowerer<'a> {
                     },
                 );
                 let elem_abi = self.typed.types.abi_of(elem_ty);
-                let elem_size = elem_abi.size().max(1);
-                let offset = if elem_size == 1 {
-                    i_val
+                let elem_size = elem_abi.size();
+                let elem_ptr = if elem_size == 0 {
+                    base_ptr
+                } else if elem_size == 1 {
+                    self.emit_binop(IrBinOp::Add, base_ptr, i_val)
                 } else {
-                    let es = self.emit_const(i64::try_from(elem_size).unwrap_or(1));
-                    self.emit_binop(IrBinOp::Mul, i_val, es)
+                    let Ok(es_i64) = i64::try_from(elem_size) else {
+                        self.terminate(Terminator::TrapAbort);
+                        return;
+                    };
+                    let es = self.emit_const(es_i64);
+                    let offset = self.emit_binop(IrBinOp::Mul, i_val, es);
+                    self.emit_binop(IrBinOp::Add, base_ptr, offset)
                 };
-                let elem_ptr = self.emit_binop(IrBinOp::Add, base_ptr, offset);
                 if let Some(&lid) = self.tproc.stmt_locals.get(&stmt_id) {
                     if let Some(&(bind_slot, _)) = self.local_slots.get(&lid) {
                         let bind_addr = self.emit_stack_addr(bind_slot);
@@ -385,6 +395,8 @@ impl<'a> FnLowerer<'a> {
                                             size: sz,
                                         },
                                     );
+                                } else {
+                                    self.terminate(Terminator::TrapAbort);
                                 }
                             }
                         }
@@ -451,6 +463,11 @@ impl<'a> FnLowerer<'a> {
                         self.emit_stack_addr(s)
                     }
                 };
+                if let Ok(sz) = u32::try_from(self.ret_abi.size()) {
+                    if sz > 0 {
+                        self.emit(None, IrOp::Memzero { dst, size: sz });
+                    }
+                }
                 let tag0 = self.emit_const(0);
                 self.emit(
                     None,
@@ -484,16 +501,20 @@ impl<'a> FnLowerer<'a> {
             _ => match (expr_opt, self.ret_mode) {
                 (Some(e), PassMode::IndirectPtr { size, .. }) => {
                     let src = self.lower_expr_coerced(e);
-                    if let (Some(sret), Ok(sz)) = (self.sret_vreg, u32::try_from(size)) {
-                        if sz > 0 {
-                            self.emit(
-                                None,
-                                IrOp::Memcpy {
-                                    dst: sret,
-                                    src,
-                                    size: sz,
-                                },
-                            );
+                    if let Some(sret) = self.sret_vreg {
+                        if let Ok(sz) = u32::try_from(size) {
+                            if sz > 0 {
+                                self.emit(
+                                    None,
+                                    IrOp::Memcpy {
+                                        dst: sret,
+                                        src,
+                                        size: sz,
+                                    },
+                                );
+                            }
+                        } else {
+                            self.terminate(Terminator::TrapAbort);
                         }
                     }
                     self.sret_vreg
@@ -537,6 +558,11 @@ impl<'a> FnLowerer<'a> {
                 self.emit_stack_addr(s)
             }
         };
+        if let Ok(sz) = u32::try_from(self.ret_abi.size()) {
+            if sz > 0 {
+                self.emit(None, IrOp::Memzero { dst, size: sz });
+            }
+        }
         let tag1 = self.emit_const(1);
         self.emit(
             None,

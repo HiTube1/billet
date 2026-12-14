@@ -26,7 +26,7 @@ struct LiveInterval {
 }
 
 /// Poletto & Sarkar Linear Scan register allocator over `ALLOC_REGS`.
-pub fn allocate_regs(func: &IrFunc, spill_base_pos_offset: i32) -> RegAllocResult {
+pub fn allocate_regs(func: &IrFunc, spill_base_pos_offset: i32) -> Result<RegAllocResult, String> {
     let mut intervals: BTreeMap<VReg, (usize, usize)> = BTreeMap::new();
     let mut touch = |v: VReg, pos: usize| {
         intervals
@@ -189,8 +189,15 @@ pub fn allocate_regs(func: &IrFunc, spill_base_pos_offset: i32) -> RegAllocResul
             let spill_here = active
                 .last()
                 .is_none_or(|&(last_iv, _)| last_iv.end <= iv.end);
-            let disp = spill_base_pos_offset.saturating_add(spill_count.saturating_mul(8));
-            spill_count = spill_count.saturating_add(1);
+            let spill_off = spill_count
+                .checked_mul(8)
+                .ok_or_else(|| "stack frame spill offset overflow".to_owned())?;
+            let disp = spill_base_pos_offset
+                .checked_add(spill_off)
+                .ok_or_else(|| "stack frame spill offset overflow".to_owned())?;
+            spill_count = spill_count
+                .checked_add(1)
+                .ok_or_else(|| "stack frame spill count overflow".to_owned())?;
             if spill_here {
                 locations.insert(iv.vreg, Location::Spill(disp));
             } else if let Some((victim_iv, reg)) = active.pop() {
@@ -207,11 +214,15 @@ pub fn allocate_regs(func: &IrFunc, spill_base_pos_offset: i32) -> RegAllocResul
         .filter(|r| used_set.get(usize::from(r.id())).copied().unwrap_or(false))
         .collect();
 
-    RegAllocResult {
+    let spill_bytes = u64::from(spill_count.unsigned_abs())
+        .checked_mul(8)
+        .ok_or_else(|| "stack frame spill bytes overflow".to_owned())?;
+
+    Ok(RegAllocResult {
         locations,
         used_callee_regs,
-        spill_bytes: u64::from(spill_count.unsigned_abs()).saturating_mul(8),
-    }
+        spill_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -324,7 +335,10 @@ mod tests {
             next_vreg: 7,
         };
 
-        let res = allocate_regs(&func, 64);
+        let res = match allocate_regs(&func, 64) {
+            Ok(r) => r,
+            Err(e) => panic!("regalloc should succeed: {e}"),
+        };
         let inv_loc = res.locations.get(&v_inv).copied();
         assert!(inv_loc.is_some());
         // v_inv must NOT share a register with any VReg live later in the loop body!

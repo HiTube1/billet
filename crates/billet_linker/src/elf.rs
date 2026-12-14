@@ -1,7 +1,7 @@
 use crate::{align_up_u64, patch_rel32, LinkError};
 use billet_codegen_x64::{ObjModule, RelocKind, Target};
 
-const BASE_VADDR: u64 = 0x0040_0000;
+const BASE_VADDR: u64 = 0;
 const PAGE_SIZE: u64 = 0x1000;
 const TEXT_OFFSET: u64 = 0x1000;
 const TEXT_VADDR: u64 = BASE_VADDR + TEXT_OFFSET;
@@ -80,7 +80,7 @@ pub fn link_elf(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     if let Some(ident) = image.get_mut(0..8) {
         ident.copy_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     }
-    write_u16(&mut image, 16, 2); // e_type = ET_EXEC
+    write_u16(&mut image, 16, 3); // e_type = ET_DYN (static-PIE with full ASLR)
     write_u16(&mut image, 18, 62); // e_machine = EM_X86_64
     write_u32(&mut image, 20, 1); // e_version = 1
     write_u64(&mut image, 24, entry_vaddr);

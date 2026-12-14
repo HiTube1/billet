@@ -86,7 +86,7 @@ pub(crate) fn compile_func(
         align_up(cur_off, 8).ok_or_else(|| "spill base align overflow".to_owned())?;
     let spill_base =
         i32::try_from(spill_base_u64).map_err(|_| "spill base offset overflow".to_owned())?;
-    let alloc = allocate_regs(func, spill_base);
+    let alloc = allocate_regs(func, spill_base)?;
     let frame_body_end = spill_base_u64
         .checked_add(alloc.spill_bytes)
         .ok_or_else(|| "frame spill bytes overflow".to_owned())?;
@@ -227,6 +227,8 @@ pub(crate) fn compile_func(
             Terminator::Ret(vopt) => {
                 if let Some(v) = *vopt {
                     emit_ret_value(enc, &alloc, v, func.ret_mode, target);
+                } else if func.name == "main" {
+                    enc.mov_r32_imm32(Reg::Rax, 0);
                 }
                 let p = enc.jmp_rel32();
                 epilogue_jumps.push(p);

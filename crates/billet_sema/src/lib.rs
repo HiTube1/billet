@@ -104,6 +104,7 @@ pub fn check(ast: &AstModule, interner: &StringInterner, diags: &mut DiagBag) ->
         in_loop_depth: 0,
         in_at_ret: false,
         type_depth: 0,
+        pending_layout_checks: Vec::new(),
     };
     checker.expr_types = vec![checker.types.ty_error; ast.exprs.len()];
     checker.run()
@@ -135,6 +136,7 @@ struct Sema<'a> {
     in_loop_depth: u32,
     in_at_ret: bool,
     type_depth: usize,
+    pending_layout_checks: Vec<(TyId, Span)>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -156,6 +158,7 @@ impl<'a> Sema<'a> {
         self.register_flags();
         self.register_datas();
         self.resolve_data_fields_and_check_cycles();
+        self.validate_pending_layouts();
         self.register_procs();
 
         let mut typed_procs = Vec::with_capacity(self.ast.procs.len());

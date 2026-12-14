@@ -50,10 +50,7 @@ pub fn emit_runtime_rodata(rodata: &mut Vec<u8>) -> Result<RuntimeRodata, String
     let trap_prefix_no_loc = push_rodata(rodata, b"billet runtime trap: ")?;
     let trap_colon_space = push_rodata(rodata, b": ")?;
     let trap_div_zero = push_rodata(rodata, b"integer division or modulo by zero\n")?;
-    let trap_div_overflow = push_rodata(
-        rodata,
-        b"signed integer division overflow (i64::MIN / -1)\n",
-    )?;
+    let trap_div_overflow = push_rodata(rodata, b"signed integer division overflow\n")?;
     let trap_bounds = push_rodata(rodata, b"slice index out of bounds\n")?;
     let trap_shift_oob = push_rodata(rodata, b"shift count out of range (>= bit width)\n")?;
     let trap_abort = push_rodata(rodata, b"explicit trap\n")?;
@@ -88,20 +85,20 @@ pub fn emit_runtime_helpers(
     rt_ro: &RuntimeRodata,
     entry_fn_name: &str,
 ) -> Result<(), String> {
-    emit_start(target, enc, symbols, relocs, entry_fn_name)?;
-    emit_os_exit(target, enc, symbols, relocs)?;
+    emit_start(target, enc, symbols, relocs, pdata, entry_fn_name)?;
+    emit_os_exit(target, enc, symbols, relocs, pdata)?;
     if target == Target::Win64 {
         emit_chkstk(enc, symbols)?;
     }
-    traps::emit_all_traps(target, enc, symbols, relocs, rt_ro)?;
+    traps::emit_all_traps(target, enc, symbols, relocs, pdata, rt_ro)?;
     io::emit_write_bytes(target, enc, symbols, relocs, pdata)?;
     io::emit_read_bytes(target, enc, symbols, relocs, pdata)?;
     io::emit_write_int(target, enc, symbols, relocs, pdata)?;
     float::emit_write_float(target, enc, symbols, relocs, pdata, rt_ro)?;
     io::emit_write_bool(target, enc, symbols, relocs, rt_ro)?;
     io::emit_write_newline(target, enc, symbols, relocs, rt_ro)?;
-    mem::emit_mem_zero(target, enc, symbols)?;
-    mem::emit_mem_copy(target, enc, symbols)?;
+    mem::emit_mem_zero(target, enc, symbols, pdata)?;
+    mem::emit_mem_copy(target, enc, symbols, pdata)?;
     mem::emit_mem_eq(target, enc, symbols)?;
     Ok(())
 }
@@ -135,13 +132,17 @@ fn emit_start(
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
+    pdata: &mut Vec<UnwindRecord>,
     entry_fn_name: &str,
 ) -> Result<(), String> {
-    symbols.insert("_start".into(), sym_pos(enc)?);
-    enc.cld();
+    let start = sym_pos(enc)?;
+    symbols.insert("_start".into(), start);
     match target {
         Target::Win64 => {
             enc.sub_r64_imm32(Reg::Rsp, 40);
+            let prolog_end = sym_pos(enc)?;
+            let prolog_size = checked_prolog_off(prolog_end, start)?;
+            enc.cld();
             let call_patch = enc.call_rel32();
             push_reloc(
                 relocs,
@@ -161,8 +162,21 @@ fn emit_start(
                 },
             )?;
             enc.ud2();
+            let end_off = sym_pos(enc)?;
+            pdata.push(UnwindRecord {
+                start,
+                end: end_off,
+                prolog_size,
+                stack_alloc: 40,
+                saved_regs: Vec::new(),
+                ops: vec![crate::UnwindOp::Alloc {
+                    prolog_off: prolog_size,
+                    size: 40,
+                }],
+            });
         }
         Target::LinuxX64 => {
+            enc.cld();
             enc.and_r64_imm32(Reg::Rsp, -16);
             let call_patch = enc.call_rel32();
             push_reloc(
@@ -186,11 +200,15 @@ fn emit_os_exit(
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
+    pdata: &mut Vec<UnwindRecord>,
 ) -> Result<(), String> {
-    symbols.insert("__billet_os_exit".into(), sym_pos(enc)?);
+    let start = sym_pos(enc)?;
+    symbols.insert("__billet_os_exit".into(), start);
     match target {
         Target::Win64 => {
             enc.sub_r64_imm32(Reg::Rsp, 40);
+            let prolog_end = sym_pos(enc)?;
+            let prolog_size = checked_prolog_off(prolog_end, start)?;
             let patch = enc.call_rip_rel32();
             push_reloc(
                 relocs,
@@ -201,6 +219,18 @@ fn emit_os_exit(
                 },
             )?;
             enc.ud2();
+            let end_off = sym_pos(enc)?;
+            pdata.push(UnwindRecord {
+                start,
+                end: end_off,
+                prolog_size,
+                stack_alloc: 40,
+                saved_regs: Vec::new(),
+                ops: vec![crate::UnwindOp::Alloc {
+                    prolog_off: prolog_size,
+                    size: 40,
+                }],
+            });
         }
         Target::LinuxX64 => {
             enc.mov_r32_imm32(Reg::Rax, 60);

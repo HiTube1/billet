@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(b1, b2);
         assert_eq!(b1.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
         assert_eq!(b1.get(4), Some(&2)); // ELFCLASS64
-        assert_eq!(b1.get(16..18), Some(&2u16.to_le_bytes()[..])); // ET_EXEC
+        assert_eq!(b1.get(16..18), Some(&3u16.to_le_bytes()[..])); // ET_DYN (static-PIE)
         assert_eq!(b1.get(18..20), Some(&62u16.to_le_bytes()[..])); // EM_X86_64
                                                                     // Verify strict W^X on every PT_LOAD program header + PT_GNU_STACK non-executable
         let phnum = read_u16(&b1, 56);

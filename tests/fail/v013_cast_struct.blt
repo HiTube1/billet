@@ -1,0 +1,7 @@
+// expect-error: E0207
+data S { a: i64 }
+proc main() : i32 {
+    val s: S = S { a: 1 }
+    val x: u64 = u64(s)
+    ret i32(0)
+}

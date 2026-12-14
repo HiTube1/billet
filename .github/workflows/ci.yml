@@ -28,21 +28,32 @@ jobs:
         run: cargo xtask audit
       - name: Verify PE32+ and ELF64 binaries
         run: cargo xtask verify-bin
-      - name: Run deterministic mutation & differential fuzzer
-        run: cargo xtask fuzz --seed 42 --iters 2000
+      - name: Run deterministic mutation, metamorphic & differential fuzzer
+        run: cargo xtask fuzz --seed 42 --seeds 200
       - name: Build release compiler
         run: cargo build --release --bin billet -j 2
-      - name: Smoke test Win64 PE32+ and Linux ELF64 cross-compilation
+      - name: Smoke test & deterministic SHA-256 check (Win64 PE32+ and Linux ELF64)
         shell: bash
         run: |
+          set -euo pipefail
           BIN=./target/release/billet
           if [ -f ./target/release/billet.exe ]; then BIN=./target/release/billet.exe; fi
           "$BIN" --version
-          "$BIN" build --target win64 -O2 -o target/port_win64.exe examples/port_parser.blt
-          "$BIN" build --target linux-x64 -O2 -o target/port_linux examples/port_parser.blt
+          "$BIN" build --target win64 -O2 -o target/port_win64_a.exe examples/port_parser.blt
+          "$BIN" build --target win64 -O2 -o target/port_win64_b.exe examples/port_parser.blt
+          "$BIN" build --target linux-x64 -O2 -o target/port_linux_a examples/port_parser.blt
+          "$BIN" build --target linux-x64 -O2 -o target/port_linux_b examples/port_parser.blt
+          HASH_W_A=$(sha256sum target/port_win64_a.exe | awk '{print $1}')
+          HASH_W_B=$(sha256sum target/port_win64_b.exe | awk '{print $1}')
+          HASH_L_A=$(sha256sum target/port_linux_a | awk '{print $1}')
+          HASH_L_B=$(sha256sum target/port_linux_b | awk '{print $1}')
+          echo "win64   SHA-256: $HASH_W_A"
+          echo "linux64 SHA-256: $HASH_L_A"
+          test "$HASH_W_A" = "$HASH_W_B"
+          test "$HASH_L_A" = "$HASH_L_B"
           if [ "$(uname -s)" = "Linux" ]; then
-            chmod +x target/port_linux
-            ./target/port_linux
+            chmod +x target/port_linux_a
+            ./target/port_linux_a
           else
-            ./target/port_win64.exe
+            ./target/port_win64_a.exe
           fi

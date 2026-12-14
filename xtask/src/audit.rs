@@ -131,7 +131,13 @@ pub fn run_audit() -> ExitCode {
         let path_str = path.to_string_lossy().replace('\\', "/");
         let strict_fail_closed = path_str.contains("crates/billet_codegen_x64/")
             || path_str.contains("crates/billet_linker/")
-            || path_str.contains("crates/billet_lexer/");
+            || path_str.contains("crates/billet_lexer/")
+            || path_str.contains("crates/billet_ir/src/lower/")
+            || path_str.contains("crates/billet_ir/src/opt.rs")
+            || path_str.contains("crates/billet_sema/src/ty.rs");
+        let strict_no_sat_add = path_str.contains("crates/billet_codegen_x64/")
+            || path_str.contains("crates/billet_linker/");
+        let strict_no_unreachable = path_str.contains("crates/billet_ir/src/lower/");
 
         // Brace-tracked #[cfg(test)] state
         let mut pending_cfg_test = false;
@@ -195,7 +201,19 @@ pub fn run_audit() -> ExitCode {
                     || (code.contains("align_up(") && code.contains(".unwrap_or(")))
             {
                 violations.push(format!(
-                    "{}:{line_no}: forbidden fail-open `.unwrap_or(...)` in critical backend/lexer",
+                    "{}:{line_no}: forbidden fail-open `.unwrap_or(...)` in critical compiler pass",
+                    path.display()
+                ));
+            }
+            if strict_no_sat_add && code.contains("saturating_add(") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `saturating_add` in codegen/linker (use checked_add)",
+                    path.display()
+                ));
+            }
+            if strict_no_unreachable && code.contains("unreachable!(") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `unreachable!()` in IR lowering (fail closed instead)",
                     path.display()
                 ));
             }

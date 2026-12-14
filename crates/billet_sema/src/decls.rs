@@ -50,7 +50,7 @@ impl<'a> Sema<'a> {
                     ),
                 );
             }
-            for (i, v) in f.variants.iter().enumerate() {
+            for v in &f.variants {
                 if !seen.insert(v.name) {
                     self.error(
                         "E0202",
@@ -59,7 +59,7 @@ impl<'a> Sema<'a> {
                     );
                     continue;
                 }
-                let Ok(tag) = u16::try_from(i) else {
+                let Ok(tag) = u16::try_from(variants.len()) else {
                     break;
                 };
                 variants.push((v.name, tag, v.span));
@@ -189,7 +189,16 @@ impl<'a> Sema<'a> {
                 self.types.intern(Ty::Ptr(t))
             }
             TypeNode::Array { elem, len } => {
+                const MAX_ARRAY_ELEMS: u64 = 1u64 << 24;
                 let t = self.resolve_type(elem);
+                if len > MAX_ARRAY_ELEMS {
+                    self.error(
+                        "E0203",
+                        span,
+                        "array length exceeds maximum limit (16,777,216 elements)",
+                    );
+                    return self.types.ty_error;
+                }
                 let elem_size = self.types.abi_of(t).size();
                 if elem_size
                     .checked_mul(len)
@@ -198,7 +207,9 @@ impl<'a> Sema<'a> {
                     self.error("E0203", span, "array size overflow (exceeds 1 GiB limit)");
                     return self.types.ty_error;
                 }
-                self.types.intern(Ty::Array { elem: t, len })
+                let arr_ty = self.types.intern(Ty::Array { elem: t, len });
+                self.pending_layout_checks.push((arr_ty, span));
+                arr_ty
             }
             TypeNode::Slice(elem) => {
                 let t = self.resolve_type(elem);
@@ -216,10 +227,29 @@ impl<'a> Sema<'a> {
             TypeNode::ErrorUnion { ok, err } => {
                 let ok_t = self.resolve_type(ok);
                 let err_t = self.resolve_type(err);
-                self.types.intern(Ty::ErrorUnion {
+                let eu_ty = self.types.intern(Ty::ErrorUnion {
                     ok: ok_t,
                     err: err_t,
-                })
+                });
+                if self.types.checked_abi_of(eu_ty).is_none() {
+                    self.error("E0203", span, "error union layout size overflow");
+                    return self.types.ty_error;
+                }
+                self.pending_layout_checks.push((eu_ty, span));
+                eu_ty
+            }
+        }
+    }
+
+    pub(super) fn validate_pending_layouts(&mut self) {
+        let checks = std::mem::take(&mut self.pending_layout_checks);
+        for (ty, span) in checks {
+            if self.types.checked_abi_of(ty).is_none() {
+                self.error(
+                    "E0203",
+                    span,
+                    "type layout size overflow (exceeds 1 GiB limit)",
+                );
             }
         }
     }

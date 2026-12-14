@@ -1,0 +1,12 @@
+// expect-error: E0216
+data Box { s: byte[] }
+proc bad() : Box {
+    var buf: byte[4] = zero
+    var b: Box = Box { s: "ok" }
+    b.s = buf
+    ret b
+}
+proc main() : i32 {
+    val _b = bad()
+    ret i32(0)
+}

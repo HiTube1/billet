@@ -1,0 +1,8 @@
+// expect-error: E0207
+proc main() : i32 {
+    val x: i32 = cmp i32(1) {
+        1 : { i32(2) }
+        _ : { true }
+    }
+    ret x
+}

@@ -1,0 +1,10 @@
+// expect-error: E0207
+data S { a: i64, b: i64 }
+proc main() : i32 {
+    var s: S = zero
+    raw {
+        val p: S* = &s
+        val v: S = ld.vol(p)
+    }
+    ret i32(0)
+}

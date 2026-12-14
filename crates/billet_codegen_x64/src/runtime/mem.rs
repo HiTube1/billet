@@ -1,29 +1,44 @@
 use crate::encode::{CondCode, Encoder, Reg};
-use crate::runtime::sym_pos;
-use crate::Target;
+use crate::runtime::{checked_prolog_off, sym_pos};
+use crate::{Target, UnwindOp, UnwindRecord};
 use std::collections::BTreeMap;
 
 pub(super) fn emit_mem_zero(
     target: Target,
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
+    pdata: &mut Vec<UnwindRecord>,
 ) -> Result<(), String> {
-    symbols.insert("__billet_mem_zero".into(), sym_pos(enc)?);
+    let start = sym_pos(enc)?;
+    symbols.insert("__billet_mem_zero".into(), start);
     match target {
         Target::Win64 => {
-            // rcx = ptr, rdx = len
+            // rcx = ptr, rdx = len; canonical Win64 prolog pushing RDI first
+            enc.push_r64(Reg::Rdi);
+            let prolog_size = checked_prolog_off(sym_pos(enc)?, start)?;
             enc.test_r64_r64(Reg::Rdx, Reg::Rdx);
             let jz = enc.jcc_rel32(CondCode::E);
-            enc.push_r64(Reg::Rdi);
             enc.mov_r64_r64(Reg::Rdi, Reg::Rcx);
             enc.mov_r64_r64(Reg::Rcx, Reg::Rdx);
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
             enc.cld();
             enc.rep_stosb();
-            enc.pop_r64(Reg::Rdi);
             let done = enc.pos();
             enc.patch_rel32_local(jz, done)?;
+            enc.pop_r64(Reg::Rdi);
             enc.ret();
+            let end_off = sym_pos(enc)?;
+            pdata.push(UnwindRecord {
+                start,
+                end: end_off,
+                prolog_size,
+                stack_alloc: 0,
+                saved_regs: vec![Reg::Rdi],
+                ops: vec![UnwindOp::PushNonvol {
+                    prolog_off: prolog_size,
+                    reg: Reg::Rdi,
+                }],
+            });
         }
         Target::LinuxX64 => {
             // rdi = ptr, rsi = len
@@ -46,11 +61,25 @@ pub(super) fn emit_mem_copy(
     target: Target,
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
+    pdata: &mut Vec<UnwindRecord>,
 ) -> Result<(), String> {
-    symbols.insert("__billet_mem_copy".into(), sym_pos(enc)?);
+    let start = sym_pos(enc)?;
+    symbols.insert("__billet_mem_copy".into(), start);
     match target {
         Target::Win64 => {
-            // rcx=dst, rdx=dst_len, r8=src, r9=src_len
+            // rcx=dst, rdx=dst_len, r8=src, r9=src_len; canonical Win64 prolog pushing RDI, RSI
+            let mut ops = Vec::new();
+            enc.push_r64(Reg::Rdi);
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: checked_prolog_off(sym_pos(enc)?, start)?,
+                reg: Reg::Rdi,
+            });
+            enc.push_r64(Reg::Rsi);
+            let prolog_size = checked_prolog_off(sym_pos(enc)?, start)?;
+            ops.push(UnwindOp::PushNonvol {
+                prolog_off: prolog_size,
+                reg: Reg::Rsi,
+            });
             enc.mov_r64_r64(Reg::Rax, Reg::Rdx);
             enc.cmp_r64_r64(Reg::R9, Reg::Rax);
             let jae = enc.jcc_rel32(CondCode::Ae);
@@ -59,17 +88,24 @@ pub(super) fn emit_mem_copy(
             enc.patch_rel32_local(jae, got_n)?;
             enc.test_r64_r64(Reg::Rax, Reg::Rax);
             let jz = enc.jcc_rel32(CondCode::E);
-            enc.push_r64(Reg::Rdi);
-            enc.push_r64(Reg::Rsi);
             enc.mov_r64_r64(Reg::Rdi, Reg::Rcx);
             enc.mov_r64_r64(Reg::Rsi, Reg::R8);
             enc.mov_r64_r64(Reg::Rcx, Reg::Rax);
             emit_memmove_body(enc)?;
-            enc.pop_r64(Reg::Rsi);
-            enc.pop_r64(Reg::Rdi);
             let done = enc.pos();
             enc.patch_rel32_local(jz, done)?;
+            enc.pop_r64(Reg::Rsi);
+            enc.pop_r64(Reg::Rdi);
             enc.ret();
+            let end_off = sym_pos(enc)?;
+            pdata.push(UnwindRecord {
+                start,
+                end: end_off,
+                prolog_size,
+                stack_alloc: 0,
+                saved_regs: vec![Reg::Rdi, Reg::Rsi],
+                ops,
+            });
         }
         Target::LinuxX64 => {
             // rdi=dst, rsi=dst_len, rdx=src, rcx=src_len
@@ -92,13 +128,14 @@ pub(super) fn emit_mem_copy(
     Ok(())
 }
 
-/// Copies `rcx` bytes from `rsi` to `rdi`, copying backward when `dst > src && dst < src + rcx`.
+/// Copies `rcx` bytes from `rsi` to `rdi`, copying backward when `dst > src && (dst - src) < rcx`.
+/// Using `(dst - src) < rcx` avoids any 64-bit pointer wraparound on `src + rcx`.
 fn emit_memmove_body(enc: &mut Encoder) -> Result<(), String> {
     enc.cmp_r64_r64(Reg::Rdi, Reg::Rsi);
     let jbe_fwd = enc.jcc_rel32(CondCode::Be);
-    enc.mov_r64_r64(Reg::R10, Reg::Rsi);
-    enc.add_r64_r64(Reg::R10, Reg::Rcx);
-    enc.cmp_r64_r64(Reg::Rdi, Reg::R10);
+    enc.mov_r64_r64(Reg::R10, Reg::Rdi);
+    enc.sub_r64_r64(Reg::R10, Reg::Rsi);
+    enc.cmp_r64_r64(Reg::R10, Reg::Rcx);
     let jae_fwd = enc.jcc_rel32(CondCode::Ae);
 
     // Backward copy for overlapping dst > src

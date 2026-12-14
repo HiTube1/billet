@@ -220,6 +220,7 @@ fn generate_mini_csmith(rng: &mut Rng) -> String {
     let _ = writeln!(s, "inc sys.io");
     let _ = writeln!(s, "inc sys.mem");
     let _ = writeln!(s, "flag Mode {{ Add, Sub, Mul, Xor }}");
+    let _ = writeln!(s, "data Empty {{}}");
     let _ = writeln!(s, "data S1 {{ a: u8 }}");
     let _ = writeln!(s, "data S3 {{ a: u8, b: u8, c: u8 }}");
     let _ = writeln!(s, "data S7 {{ a: u8, b: u16, c: u32 }}");
@@ -353,13 +354,36 @@ fn generate_mini_csmith(rng: &mut Rng) -> String {
     let _ = writeln!(s, "        i += 1;");
     let _ = writeln!(s, "    }}");
 
-    // Float + saturating cast to u64
+    // Float + saturating/CVTT*2SI cast + scientific notation
     let _ = writeln!(
         s,
-        "    val fv: f64 = mix_float({f_a}.5, f32({f_b}.25), i32({b}));"
+        "    val fv: f64 = mix_float({f_a}.5, f32({f_b}.25), i32({b})) + 1.5e2 - 2.5e-1;"
     );
     let _ = writeln!(s, "    val fu: u64 = u64(fv);");
     let _ = writeln!(s, "    val fcmp: bool = fv > 0.0;");
+    let _ = writeln!(s, "    val zf: f64 = 0.0;");
+    let _ = writeln!(s, "    val nan_i: i64 = i64(zf / zf);");
+    let _ = writeln!(s, "    val inf_i: i64 = i64(1.0 / zf);");
+
+    // ArrayLit + rep x in + negative cmp expression + ZST + raw ld.vol/st.vol + ptr eq
+    let _ = writeln!(s, "    val nums: i64[3] = [{a}, {b}, -1];");
+    let _ = writeln!(s, "    var nsum: i64 = 0;");
+    let _ = writeln!(s, "    rep x in nums {{ nsum = nsum + x; }}");
+    let _ = writeln!(
+        s,
+        "    val neg_c: i64 = cmp i32(-1) {{ -1 : {{ 11 }} 0 : {{ 22 }} _ : {{ 33 }} }};"
+    );
+    let _ = writeln!(s, "    val zs: Empty[4] = zero;");
+    let _ = writeln!(s, "    val zlen: u64 = zs.len;");
+    let _ = writeln!(s, "    var vslot: i64 = {b};");
+    let _ = writeln!(s, "    var vout: i64 = 0;");
+    let _ = writeln!(s, "    var peq: bool = false;");
+    let _ = writeln!(s, "    raw {{");
+    let _ = writeln!(s, "        val vp: i64* = &vslot;");
+    let _ = writeln!(s, "        st.vol(vp, i64({a}));");
+    let _ = writeln!(s, "        vout = ld.vol(vp);");
+    let _ = writeln!(s, "        peq = (vp == vp);");
+    let _ = writeln!(s, "    }}");
 
     // Error union catch
     let _ = writeln!(
@@ -369,7 +393,7 @@ fn generate_mini_csmith(rng: &mut Rng) -> String {
 
     let _ = writeln!(
         s,
-        "    io.out(total, \" \", fu, \" \", cv, \" \", bnorm, \" \", fcmp, \" \", arr[1])"
+        "    io.out(total, \" \", fu, \" \", cv, \" \", bnorm, \" \", fcmp, \" \", arr[1], \" \", nsum, \" \", neg_c, \" \", zlen, \" \", vout, \" \", peq, \" \", nan_i, \" \", inf_i)"
     );
     let _ = writeln!(s, "    ret i32(0);");
     let _ = writeln!(s, "}}");
@@ -377,6 +401,11 @@ fn generate_mini_csmith(rng: &mut Rng) -> String {
 }
 
 pub fn run_differential_source(name: &str, src: &[u8]) -> Result<(), String> {
+    let _ = run_differential_source_outcome(name, src)?;
+    Ok(())
+}
+
+fn run_differential_source_outcome(name: &str, src: &[u8]) -> Result<InterpOutcome, String> {
     let mut sources = SourceMap::new();
     let fid = sources
         .add_file(name.to_owned(), src.to_vec())
@@ -467,7 +496,138 @@ pub fn run_differential_source(name: &str, src: &[u8]) -> Result<(), String> {
             "{name}: Interp != Native -O2\n  Interp: {interp_o0:?}\n  -O2:    {nat_o2:?}"
         ));
     }
-    Ok(())
+    Ok(interp_o0)
+}
+
+fn run_metamorphic_checks() -> Result<usize, String> {
+    let mut checked = 0usize;
+
+    // 1. Verify `proc main() : void` yields exit code 0 across Interp, Native -O0, Native -O2.
+    let void_main = b"inc sys.io\nproc main() : void { io.out(\"void_ok\"); }\n";
+    let void_out = run_differential_source_outcome("meta_void_main.blt", void_main)?;
+    if void_out.exit_code != 0 || void_out.stdout != "void_ok\n" {
+        return Err(format!("meta_void_main unexpected outcome: {void_out:?}"));
+    }
+    checked += 1;
+
+    // 2. Metamorphic equivalence: base vs (at_ret + dead if false + cmp wrapper).
+    for k in [-5i64, 0, 7, 42] {
+        let base = format!(
+            "inc sys.io\nproc calc(x: i64) : i64 {{ ret (x * 3) + 1; }}\nproc main() : i32 {{\n    val r: i64 = calc({k});\n    io.out(r);\n    ret i32(0);\n}}\n"
+        );
+        let transformed = format!(
+            "inc sys.io\nproc calc(x: i64) : i64 {{\n    at_ret {{ val _noop: i64 = x + 1; }}\n    if false {{ io.out(\"DEAD\"); ret 999; }}\n    ret cmp i32(0) {{ -1 : {{ 888 }} 0 : {{ (x * 3) + 1 }} _ : {{ 777 }} }};\n}}\nproc main() : i32 {{\n    val r: i64 = calc({k});\n    if false {{ ret i32(99); }}\n    io.out(r);\n    ret i32(0);\n}}\n"
+        );
+        let o_base =
+            run_differential_source_outcome(&format!("meta_base_{k}.blt"), base.as_bytes())?;
+        let o_trans = run_differential_source_outcome(
+            &format!("meta_trans_{k}.blt"),
+            transformed.as_bytes(),
+        )?;
+        if o_base != o_trans {
+            return Err(format!(
+                "metamorphic mismatch for k={k}:\n  base:  {o_base:?}\n  trans: {o_trans:?}"
+            ));
+        }
+        checked += 1;
+    }
+    Ok(checked)
+}
+
+fn run_negative_security_fuzz() -> Result<usize, String> {
+    let adversarial_cases: [(&str, &str); 14] = [
+        (
+            "neg_catch_void_tail",
+            "proc f() : i64!i32 { trap i32(1); }\nproc main() : i32 { val x: i64 = f() catch e { val y: i32 = e; }; ret i32(0); }",
+        ),
+        (
+            "neg_cast_struct",
+            "data S { a: i64 }\nproc main() : i32 { val s: S = S { a: 1 }; val x: u64 = u64(s); ret i32(0); }",
+        ),
+        (
+            "neg_ld_vol_struct",
+            "data S { a: i64, b: i64 }\nproc main() : i32 { var s: S = zero; raw { val p: S* = &s; val v: S = ld.vol(p); } ret i32(0); }",
+        ),
+        (
+            "neg_cmp_arm_mismatch",
+            "proc main() : i32 { val x: i32 = cmp i32(1) { 1 : { i32(2) } _ : { true } }; ret x; }",
+        ),
+        (
+            "neg_cmp_non_exhaustive_ret",
+            "proc f(x: i32) : i32 { cmp x { 1 : { ret i32(1); } } }\nproc main() : i32 { ret f(1); }",
+        ),
+        (
+            "neg_forin_ro_slice",
+            "proc main() : i32 { val arr: byte[][1] = [\"ro\"]; rep s in arr { s[0] = byte(65); } ret i32(0); }",
+        ),
+        (
+            "neg_branch_ro_slice",
+            "proc main() : i32 { var buf: byte[2] = zero; var s: byte[] = buf; if true { s = \"ro\"; } s[0] = byte(65); ret i32(0); }",
+        ),
+        (
+            "neg_field_escape",
+            "data Box { s: byte[] }\nproc bad() : Box { var buf: byte[4] = zero; var b: Box = Box { s: \"ok\" }; b.s = buf; ret b; }\nproc main() : i32 { ret i32(0); }",
+        ),
+        (
+            "neg_trap_escape",
+            "proc bad() : i32!byte[] { var buf: byte[4] = zero; trap buf; }\nproc main() : i32 { ret i32(0); }",
+        ),
+        (
+            "neg_arraylit_ro_slice",
+            "proc main() : i32 { val a: byte[][1] = [\"ro\"]; val s: byte[] = a[0]; s[0] = byte(65); ret i32(0); }",
+        ),
+        (
+            "neg_intlit_overflow",
+            "proc main() : i32 { val x: i8 = 128; ret i32(x); }",
+        ),
+        (
+            "neg_huge_zst_array",
+            "data Empty {}\nproc main() : i32 { val a: Empty[18446744073709551615] = zero; ret i32(0); }",
+        ),
+        (
+            "neg_void_local",
+            "proc noop() : void {}\nproc main() : i32 { val v: void = noop(); ret i32(0); }",
+        ),
+        (
+            "neg_dup_cmp_arm",
+            "proc main() : i32 { cmp i32(1) { 1 : { ret i32(1); } 1 : { ret i32(2); } _ : { ret i32(0); } } }",
+        ),
+    ];
+
+    for (name, src) in adversarial_cases {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut sources = SourceMap::new();
+            let Some(fid) = sources.add_file(name.to_owned(), src.as_bytes().to_vec()) else {
+                return false;
+            };
+            let mut interner = StringInterner::new();
+            let mut diags = DiagBag::new();
+            let tokens = lex(fid, src.as_bytes(), &mut interner, &mut diags);
+            if diags.has_errors() {
+                return true;
+            }
+            let ast = parse(&tokens, &interner, &mut diags);
+            if diags.has_errors() {
+                return true;
+            }
+            let _sema = check(&ast, &interner, &mut diags);
+            diags.has_errors()
+        }));
+        match res {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "negative security fuzz case `{name}` was ACCEPTED instead of rejected!"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "negative security fuzz case `{name}` PANICKED in compiler pipeline!"
+                ));
+            }
+        }
+    }
+    Ok(adversarial_cases.len())
 }
 
 pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
@@ -498,7 +658,23 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
         }
     }
 
-    // 2. Run mutation fuzzing + Mini-Csmith differential oracle.
+    // 2. Run metamorphic equivalence checks & negative security fuzzer.
+    let meta_count = match run_metamorphic_checks() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fuzz metamorphic FAIL: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let neg_sec_count = match run_negative_security_fuzz() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fuzz negative-security FAIL: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 3. Run mutation fuzzing + Mini-Csmith differential oracle.
     let csmith_every = (iters / 60).max(20);
     let mut mutation_count = 0usize;
     let mut csmith_count = 0usize;
@@ -530,7 +706,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     }
 
     println!(
-        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith native differential={csmith_count}, 0 failures)"
+        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
     );
     ExitCode::SUCCESS
 }

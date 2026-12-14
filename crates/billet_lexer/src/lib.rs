@@ -343,11 +343,20 @@ impl<'a> Lexer<'a> {
                         Some(vec![(hi << 4) | lo])
                     }
                     _ => {
-                        let end = (self.pos + 2).min(self.src.len());
-                        self.pos = end;
+                        // Do not advance past closing quote or newline on invalid \x escape.
+                        let mut consumed = 0;
+                        while consumed < 2 {
+                            match self.peek() {
+                                Some(b'"' | b'\'' | b'\n' | b'\r') | None => break,
+                                Some(_) => {
+                                    self.pos += 1;
+                                    consumed += 1;
+                                }
+                            }
+                        }
                         diags.push(Diagnostic::error(
                             "E0004",
-                            self.span(esc_start, end),
+                            self.span(esc_start, self.pos),
                             "invalid hexadecimal escape sequence (expected \\xHH)",
                         ));
                         None
@@ -549,7 +558,14 @@ impl<'a> Lexer<'a> {
             let raw = self.src.get(digits_start..self.pos).unwrap_or(&[]);
             match parse_radix_u64(raw, base) {
                 Ok(v) => {
-                    let idx = u32::try_from(self.int_lits.len()).unwrap_or(u32::MAX);
+                    let Ok(idx) = u32::try_from(self.int_lits.len()) else {
+                        diags.push(Diagnostic::error(
+                            "E0010",
+                            self.span(start, self.pos),
+                            "integer literal table overflow",
+                        ));
+                        return;
+                    };
                     self.int_lits.push(v);
                     self.push_tok(TokenKind::IntLit, start, self.pos, idx);
                 }
@@ -585,8 +601,10 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        // Check float literal: '.' followed by digit
-        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+        // Check float literal: '.' followed by digit, or scientific notation 'e'/'E'
+        let has_frac =
+            self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit());
+        if has_frac {
             self.pos += 1;
             while let Some(c) = self.peek() {
                 if c.is_ascii_digit() || c == b'_' {
@@ -595,6 +613,34 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
+        }
+        let has_exp = matches!(self.peek(), Some(b'e' | b'E'));
+        if has_exp {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let mut exp_digits = 0usize;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    exp_digits += 1;
+                    self.pos += 1;
+                } else if c == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                diags.push(Diagnostic::error(
+                    "E0009",
+                    self.span(start, self.pos),
+                    "float exponent has no digits",
+                ));
+                return;
+            }
+        }
+        if has_frac || has_exp {
             let raw = self.src.get(start..self.pos).unwrap_or(&[]);
             let cleaned: String = raw
                 .iter()

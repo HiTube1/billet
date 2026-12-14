@@ -1,6 +1,6 @@
 use crate::encode::{CondCode, Encoder, Reg};
-use crate::runtime::{push_reloc, sym_pos, RuntimeRodata};
-use crate::{Reloc, RelocKind, Target};
+use crate::runtime::{checked_prolog_off, push_reloc, sym_pos, RuntimeRodata};
+use crate::{Reloc, RelocKind, Target, UnwindOp, UnwindRecord};
 use std::collections::BTreeMap;
 
 pub(super) fn emit_all_traps(
@@ -8,6 +8,7 @@ pub(super) fn emit_all_traps(
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
+    pdata: &mut Vec<UnwindRecord>,
     rt_ro: &RuntimeRodata,
 ) -> Result<(), String> {
     emit_trap_helper(
@@ -15,6 +16,7 @@ pub(super) fn emit_all_traps(
         enc,
         symbols,
         relocs,
+        pdata,
         "__billet_trap_abort",
         rt_ro,
         rt_ro.trap_abort,
@@ -24,6 +26,7 @@ pub(super) fn emit_all_traps(
         enc,
         symbols,
         relocs,
+        pdata,
         "__billet_trap_div_zero",
         rt_ro,
         rt_ro.trap_div_zero,
@@ -33,6 +36,7 @@ pub(super) fn emit_all_traps(
         enc,
         symbols,
         relocs,
+        pdata,
         "__billet_trap_div_overflow",
         rt_ro,
         rt_ro.trap_div_overflow,
@@ -42,6 +46,7 @@ pub(super) fn emit_all_traps(
         enc,
         symbols,
         relocs,
+        pdata,
         "__billet_trap_bounds",
         rt_ro,
         rt_ro.trap_bounds,
@@ -51,6 +56,7 @@ pub(super) fn emit_all_traps(
         enc,
         symbols,
         relocs,
+        pdata,
         "__billet_trap_shift_oob",
         rt_ro,
         rt_ro.trap_shift_oob,
@@ -64,19 +70,24 @@ pub(super) fn emit_all_traps(
 /// - `billet runtime trap: <reason>\n` when `loc_len == 0`
 ///
 /// Then exits immediately with code 101.
+#[allow(clippy::too_many_arguments)]
 fn emit_trap_helper(
     target: Target,
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
+    pdata: &mut Vec<UnwindRecord>,
     sym_name: &str,
     rt_ro: &RuntimeRodata,
     reason: (u32, u32),
 ) -> Result<(), String> {
-    symbols.insert(sym_name.to_owned(), sym_pos(enc)?);
+    let start = sym_pos(enc)?;
+    symbols.insert(sym_name.to_owned(), start);
+    let mut win64_prolog_size = 0u8;
     let (a0, a1, a2) = match target {
         Target::Win64 => {
             enc.sub_r64_imm32(Reg::Rsp, 40);
+            win64_prolog_size = checked_prolog_off(sym_pos(enc)?, start)?;
             (Reg::Rcx, Reg::Rdx, Reg::R8)
         }
         Target::LinuxX64 => {
@@ -130,6 +141,18 @@ fn emit_trap_helper(
                 },
             )?;
             enc.ud2();
+            let end_off = sym_pos(enc)?;
+            pdata.push(UnwindRecord {
+                start,
+                end: end_off,
+                prolog_size: win64_prolog_size,
+                stack_alloc: 40,
+                saved_regs: Vec::new(),
+                ops: vec![UnwindOp::Alloc {
+                    prolog_off: win64_prolog_size,
+                    size: 40,
+                }],
+            });
         }
         Target::LinuxX64 => {
             enc.mov_r32_imm32(Reg::Rdi, 101);

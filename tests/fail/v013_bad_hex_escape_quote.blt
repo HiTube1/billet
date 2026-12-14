@@ -1,0 +1,5 @@
+// expect-error: E0004
+proc main() : i32 {
+    val s: byte[] = "\x"
+    ret i32(0)
+}

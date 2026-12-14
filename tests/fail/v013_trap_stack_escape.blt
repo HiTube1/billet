@@ -1,0 +1,9 @@
+// expect-error: E0216
+proc bad() : i32!byte[] {
+    var buf: byte[4] = zero
+    trap buf
+}
+proc main() : i32 {
+    val _r = bad() catch _e { i32(0) }
+    ret i32(0)
+}

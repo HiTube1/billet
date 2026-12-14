@@ -80,6 +80,7 @@ struct FnLowerer<'a> {
     call_args: Vec<VReg>,
     next_vreg: u32,
     defer_stack: Vec<AtRetBody>,
+    lowering_defer: bool,
     loop_stack: Vec<LoopTargets>,
 }
 
@@ -119,6 +120,7 @@ fn lower_proc(
         call_args: Vec::new(),
         next_vreg: 0,
         defer_stack: Vec::new(),
+        lowering_defer: false,
         loop_stack: Vec::new(),
     };
 
@@ -191,6 +193,8 @@ fn lower_proc(
                                 },
                             );
                         }
+                    } else {
+                        l.terminate(Terminator::TrapAbort);
                     }
                 }
             }
@@ -228,13 +232,25 @@ fn lower_proc(
 
 impl<'a> FnLowerer<'a> {
     fn new_vreg(&mut self) -> VReg {
-        let idx = usize::try_from(self.next_vreg).unwrap_or(0);
-        self.next_vreg = self.next_vreg.saturating_add(1);
-        VReg::from_index(idx).unwrap_or_else(|| unreachable!())
+        let idx = usize::try_from(self.next_vreg).unwrap_or(usize::MAX);
+        if let Some(next) = self.next_vreg.checked_add(1) {
+            self.next_vreg = next;
+        } else {
+            self.terminate(Terminator::TrapAbort);
+        }
+        if let Some(v) = VReg::from_index(idx) {
+            v
+        } else {
+            self.terminate(Terminator::TrapAbort);
+            VReg(std::num::NonZeroU32::MIN)
+        }
     }
 
     fn alloc_slot(&mut self, size: u64, align: u64) -> SlotId {
-        let id = SlotId::from_index(self.slots.len()).unwrap_or_else(|| unreachable!());
+        let Some(id) = SlotId::from_index(self.slots.len()) else {
+            self.terminate(Terminator::TrapAbort);
+            return SlotId(std::num::NonZeroU32::MIN);
+        };
         self.slots.push(StackSlot {
             id,
             size: size.max(1),
@@ -244,7 +260,10 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn new_block(&mut self) -> BlockId {
-        let id = BlockId::from_index(self.blocks.len()).unwrap_or_else(|| unreachable!());
+        let Some(id) = BlockId::from_index(self.blocks.len()) else {
+            self.terminate(Terminator::TrapAbort);
+            return BlockId(std::num::NonZeroU32::MIN);
+        };
         self.blocks.push(IrBlock {
             id,
             params: Vec::new(),
@@ -360,14 +379,22 @@ impl<'a> FnLowerer<'a> {
         if offset == 0 {
             return base;
         }
-        let off_i64 = i64::try_from(offset).unwrap_or(0);
+        let Ok(off_i64) = i64::try_from(offset) else {
+            self.terminate(Terminator::TrapAbort);
+            return base;
+        };
         let c = self.emit_const(off_i64);
         self.emit_binop(IrBinOp::Add, base, c)
     }
 
     fn push_call_args(&mut self, args: &[VReg]) -> (u32, u16) {
-        let start = u32::try_from(self.call_args.len()).unwrap_or(0);
-        let len = u16::try_from(args.len()).unwrap_or(0);
+        let (Ok(start), Ok(len)) = (
+            u32::try_from(self.call_args.len()),
+            u16::try_from(args.len()),
+        ) else {
+            self.terminate(Terminator::TrapAbort);
+            return (0, 0);
+        };
         self.call_args.extend_from_slice(args);
         (start, len)
     }
@@ -404,12 +431,18 @@ impl<'a> FnLowerer<'a> {
                             size: sz,
                         },
                     );
+                } else {
+                    self.terminate(Terminator::TrapAbort);
                 }
             }
         }
     }
 
     fn emit_defers_down_to(&mut self, mark: usize) {
+        if self.lowering_defer {
+            return;
+        }
+        self.lowering_defer = true;
         let to_run: Vec<AtRetBody> = self.defer_stack.iter().skip(mark).rev().cloned().collect();
         for body in to_run {
             match body {
@@ -421,5 +454,6 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
+        self.lowering_defer = false;
     }
 }

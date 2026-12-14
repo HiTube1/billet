@@ -6,9 +6,19 @@ use billet_sema::Resolution;
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn lower_lvalue(&mut self, expr_id: ExprId) -> VReg {
-        if let Some(sp) = self.ast.expr_span(expr_id) {
-            self.cur_trap_loc = self.resolve_trap_loc(sp);
-        }
+        let prev_loc = self.cur_trap_loc;
+        let my_loc = self
+            .ast
+            .expr_span(expr_id)
+            .and_then(|sp| self.resolve_trap_loc(sp))
+            .or(prev_loc);
+        self.cur_trap_loc = my_loc;
+        let res = self.lower_lvalue_inner(expr_id, my_loc);
+        self.cur_trap_loc = prev_loc;
+        res
+    }
+
+    fn lower_lvalue_inner(&mut self, expr_id: ExprId, my_loc: Option<RodataId>) -> VReg {
         let Some(expr) = self.ast.expr(expr_id).cloned() else {
             return self.emit_const(0);
         };
@@ -58,19 +68,31 @@ impl<'a> FnLowerer<'a> {
                                 signed: false,
                             },
                         );
+                        self.cur_trap_loc = my_loc;
                         self.emit(None, IrOp::BoundsCheck { idx: idx_val, len });
-                        let esz = self.typed.types.abi_of(elem).size().max(1);
-                        let off = if esz == 1 {
-                            idx_val
+                        let esz = self.typed.types.abi_of(elem).size();
+                        if esz == 0 {
+                            ptr
+                        } else if esz == 1 {
+                            self.emit_binop(IrBinOp::Add, ptr, idx_val)
                         } else {
-                            let c = self.emit_const(i64::try_from(esz).unwrap_or(1));
-                            self.emit_binop(IrBinOp::Mul, idx_val, c)
-                        };
-                        self.emit_binop(IrBinOp::Add, ptr, off)
+                            let Ok(esz_i64) = i64::try_from(esz) else {
+                                self.terminate(Terminator::TrapAbort);
+                                return ptr;
+                            };
+                            let c = self.emit_const(esz_i64);
+                            let off = self.emit_binop(IrBinOp::Mul, idx_val, c);
+                            self.emit_binop(IrBinOp::Add, ptr, off)
+                        }
                     }
                     Ty::Array { elem, len } => {
                         let base_addr = self.lower_lvalue(base);
-                        let len_v = self.emit_const(i64::try_from(len).unwrap_or(0));
+                        let Ok(len_i64) = i64::try_from(len) else {
+                            self.terminate(Terminator::TrapAbort);
+                            return base_addr;
+                        };
+                        let len_v = self.emit_const(len_i64);
+                        self.cur_trap_loc = my_loc;
                         self.emit(
                             None,
                             IrOp::BoundsCheck {
@@ -78,25 +100,37 @@ impl<'a> FnLowerer<'a> {
                                 len: len_v,
                             },
                         );
-                        let esz = self.typed.types.abi_of(elem).size().max(1);
-                        let off = if esz == 1 {
-                            idx_val
+                        let esz = self.typed.types.abi_of(elem).size();
+                        if esz == 0 {
+                            base_addr
+                        } else if esz == 1 {
+                            self.emit_binop(IrBinOp::Add, base_addr, idx_val)
                         } else {
-                            let c = self.emit_const(i64::try_from(esz).unwrap_or(1));
-                            self.emit_binop(IrBinOp::Mul, idx_val, c)
-                        };
-                        self.emit_binop(IrBinOp::Add, base_addr, off)
+                            let Ok(esz_i64) = i64::try_from(esz) else {
+                                self.terminate(Terminator::TrapAbort);
+                                return base_addr;
+                            };
+                            let c = self.emit_const(esz_i64);
+                            let off = self.emit_binop(IrBinOp::Mul, idx_val, c);
+                            self.emit_binop(IrBinOp::Add, base_addr, off)
+                        }
                     }
                     Ty::Ptr(elem) => {
                         let ptr = self.lower_expr(base);
-                        let esz = self.typed.types.abi_of(elem).size().max(1);
-                        let off = if esz == 1 {
-                            idx_val
+                        let esz = self.typed.types.abi_of(elem).size();
+                        if esz == 0 {
+                            ptr
+                        } else if esz == 1 {
+                            self.emit_binop(IrBinOp::Add, ptr, idx_val)
                         } else {
-                            let c = self.emit_const(i64::try_from(esz).unwrap_or(1));
-                            self.emit_binop(IrBinOp::Mul, idx_val, c)
-                        };
-                        self.emit_binop(IrBinOp::Add, ptr, off)
+                            let Ok(esz_i64) = i64::try_from(esz) else {
+                                self.terminate(Terminator::TrapAbort);
+                                return ptr;
+                            };
+                            let c = self.emit_const(esz_i64);
+                            let off = self.emit_binop(IrBinOp::Mul, idx_val, c);
+                            self.emit_binop(IrBinOp::Add, ptr, off)
+                        }
                     }
                     _ => self.emit_const(0),
                 }
@@ -124,7 +158,11 @@ impl<'a> FnLowerer<'a> {
                     },
                 );
                 let len_addr = self.emit_add_const(saddr, 8);
-                let len_v = self.emit_const(i64::try_from(len).unwrap_or(0));
+                let Ok(len_i64) = i64::try_from(len) else {
+                    self.terminate(Terminator::TrapAbort);
+                    return saddr;
+                };
+                let len_v = self.emit_const(len_i64);
                 self.emit(
                     None,
                     IrOp::Store {
@@ -140,9 +178,19 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr_id: ExprId) -> VReg {
-        if let Some(sp) = self.ast.expr_span(expr_id) {
-            self.cur_trap_loc = self.resolve_trap_loc(sp);
-        }
+        let prev_loc = self.cur_trap_loc;
+        let my_loc = self
+            .ast
+            .expr_span(expr_id)
+            .and_then(|sp| self.resolve_trap_loc(sp))
+            .or(prev_loc);
+        self.cur_trap_loc = my_loc;
+        let res = self.lower_expr_inner(expr_id);
+        self.cur_trap_loc = prev_loc;
+        res
+    }
+
+    fn lower_expr_inner(&mut self, expr_id: ExprId) -> VReg {
         let Some(expr) = self.ast.expr(expr_id).cloned() else {
             return self.emit_const(0);
         };
@@ -164,8 +212,14 @@ impl<'a> FnLowerer<'a> {
             Expr::BoolLit(b) => self.emit_const(i64::from(b)),
             Expr::CharLit(c) => self.emit_const(i64::from(c)),
             Expr::StrLit(bytes) => {
-                let len = i64::try_from(bytes.len()).unwrap_or(0);
-                let rid = RodataId::from_index(self.rodata.len()).unwrap_or_else(|| unreachable!());
+                let Ok(len) = i64::try_from(bytes.len()) else {
+                    self.terminate(Terminator::TrapAbort);
+                    return self.emit_const(0);
+                };
+                let Some(rid) = RodataId::from_index(self.rodata.len()) else {
+                    self.terminate(Terminator::TrapAbort);
+                    return self.emit_const(0);
+                };
                 self.rodata.push(bytes);
                 let ptr = self.new_vreg();
                 self.emit(Some(ptr), IrOp::ConstRodata(rid));
@@ -375,7 +429,13 @@ impl<'a> FnLowerer<'a> {
                         return d;
                     }
                     Ty::Array { len, .. } => {
-                        return self.emit_const(i64::try_from(len).unwrap_or(0));
+                        // Always evaluate `base` to preserve side effects before returning length.
+                        let _ = self.lower_expr(base);
+                        let Ok(len_i64) = i64::try_from(len) else {
+                            self.terminate(Terminator::TrapAbort);
+                            return self.emit_const(0);
+                        };
+                        return self.emit_const(len_i64);
                     }
                     _ => {}
                 }
@@ -439,12 +499,18 @@ impl<'a> FnLowerer<'a> {
                     Ty::Array { elem, .. } => elem,
                     _ => self.typed.types.ty_u8,
                 };
-                let esz = self.typed.types.abi_of(elem_ty).size().max(1);
+                let esz = self.typed.types.abi_of(elem_ty).size();
                 for (i, &e) in elems.iter().enumerate() {
                     let v = self.lower_expr_coerced(e);
-                    let off = u64::try_from(i).unwrap_or(0).saturating_mul(esz);
-                    let eaddr = self.emit_add_const(saddr, off);
-                    self.emit_store_val(eaddr, v, elem_ty);
+                    if esz > 0 {
+                        let Some(off) = u64::try_from(i).ok().and_then(|idx| idx.checked_mul(esz))
+                        else {
+                            self.terminate(Terminator::TrapAbort);
+                            return saddr;
+                        };
+                        let eaddr = self.emit_add_const(saddr, off);
+                        self.emit_store_val(eaddr, v, elem_ty);
+                    }
                 }
                 saddr
             }
@@ -670,8 +736,15 @@ impl<'a> FnLowerer<'a> {
                 self.emit_const(0)
             }
             Expr::SizeOf(_) | Expr::AlignOf(_) => {
-                let val = self.typed.const_eval.get(&expr_id).copied().unwrap_or(0);
-                self.emit_const(i64::try_from(val).unwrap_or(0))
+                let Some(val) = self.typed.const_eval.get(&expr_id).copied() else {
+                    self.terminate(Terminator::TrapAbort);
+                    return self.emit_const(0);
+                };
+                let Ok(val_i64) = i64::try_from(val) else {
+                    self.terminate(Terminator::TrapAbort);
+                    return self.emit_const(0);
+                };
+                self.emit_const(val_i64)
             }
         }
     }
@@ -737,11 +810,19 @@ impl<'a> FnLowerer<'a> {
             return out;
         }
 
+        let my_loc = self.cur_trap_loc;
         let lty = self.expr_ty(lhs);
         let lv = self.lower_expr(lhs);
         let rv = self.lower_expr(rhs);
+        self.cur_trap_loc = my_loc;
 
         if let Ty::Ptr(elem) = self.typed.types.get(lty) {
+            if op == BinaryOp::Eq {
+                return self.emit_binop(IrBinOp::Eq, lv, rv);
+            }
+            if op == BinaryOp::Ne {
+                return self.emit_binop(IrBinOp::Ne, lv, rv);
+            }
             let esz = self.typed.types.abi_of(elem).size().max(1);
             let scaled = if esz == 1 {
                 rv
@@ -854,7 +935,10 @@ impl<'a> FnLowerer<'a> {
                     IrBinOp::UGe
                 }
             }
-            BinaryOp::And | BinaryOp::Or => unreachable!(),
+            BinaryOp::And | BinaryOp::Or => {
+                self.terminate(Terminator::TrapAbort);
+                return self.emit_const(0);
+            }
         };
         let raw = self.emit_binop_w(bop, lv, rv, width);
         if is_cmp {
@@ -947,10 +1031,14 @@ impl<'a> FnLowerer<'a> {
             self.switch_block(next_bb);
         }
         if !self.terminated {
-            self.terminate(Terminator::Jump {
-                target: merge_bb,
-                args: vec![],
-            });
+            if res_slot.is_some() {
+                self.terminate(Terminator::TrapAbort);
+            } else {
+                self.terminate(Terminator::Jump {
+                    target: merge_bb,
+                    args: vec![],
+                });
+            }
         }
 
         self.switch_block(merge_bb);
@@ -977,7 +1065,13 @@ impl<'a> FnLowerer<'a> {
     fn pattern_const(&self, pat: &Pattern, sty: TyId) -> i64 {
         match pat {
             Pattern::Wildcard(_) => 0,
-            Pattern::IntLit(v, _) => i64::from_ne_bytes(v.to_ne_bytes()),
+            Pattern::IntLit(v, _) => {
+                if *v >= 0 {
+                    u64::try_from(*v).map_or(0, |u| i64::from_ne_bytes(u.to_ne_bytes()))
+                } else {
+                    i64::try_from(*v).unwrap_or(i64::MIN)
+                }
+            }
             Pattern::BoolLit(b, _) => i64::from(*b),
             Pattern::CharLit(c, _) => i64::from(*c),
             Pattern::FlagVariant { variant, .. } => {

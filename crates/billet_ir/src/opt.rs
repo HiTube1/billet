@@ -172,82 +172,98 @@ fn signed_min_for_width(width: u8) -> i64 {
 fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
     let bit_width = u32::from(width).saturating_mul(8);
     let smin = signed_min_for_width(width);
+    let a_s = normalize_int_width(a, width, true);
+    let b_s = normalize_int_width(b, width, true);
+    let a_u = normalize_int_width(a, width, false);
+    let b_u = normalize_int_width(b, width, false);
     match op {
-        IrBinOp::Add => Some(a.wrapping_add(b)),
-        IrBinOp::Sub => Some(a.wrapping_sub(b)),
-        IrBinOp::Mul => Some(a.wrapping_mul(b)),
+        IrBinOp::Add => Some(normalize_int_width(a.wrapping_add(b), width, false)),
+        IrBinOp::Sub => Some(normalize_int_width(a.wrapping_sub(b), width, false)),
+        IrBinOp::Mul => Some(normalize_int_width(a.wrapping_mul(b), width, false)),
         IrBinOp::SDiv => {
-            if b == 0 || (a == smin && b == -1) {
+            if b_s == 0 || (a_s == smin && b_s == -1) || (a_s == i64::MIN && b_s == -1) {
                 None
             } else {
-                Some(a / b)
+                Some(normalize_int_width(a_s / b_s, width, true))
             }
         }
         IrBinOp::SMod => {
-            if b == 0 || (a == smin && b == -1) {
+            if b_s == 0 || (a_s == smin && b_s == -1) || (a_s == i64::MIN && b_s == -1) {
                 None
             } else {
-                Some(a % b)
+                Some(normalize_int_width(a_s % b_s, width, true))
             }
         }
         IrBinOp::UDiv => {
-            if b == 0 {
+            if b_u == 0 {
                 None
             } else {
-                let ua = u64::from_ne_bytes(a.to_ne_bytes());
-                let ub = u64::from_ne_bytes(b.to_ne_bytes());
-                Some(i64::from_ne_bytes((ua / ub).to_ne_bytes()))
+                let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+                let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
+                Some(normalize_int_width(
+                    i64::from_ne_bytes((ua / ub).to_ne_bytes()),
+                    width,
+                    false,
+                ))
             }
         }
         IrBinOp::UMod => {
-            if b == 0 {
+            if b_u == 0 {
                 None
             } else {
-                let ua = u64::from_ne_bytes(a.to_ne_bytes());
-                let ub = u64::from_ne_bytes(b.to_ne_bytes());
-                Some(i64::from_ne_bytes((ua % ub).to_ne_bytes()))
+                let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+                let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
+                Some(normalize_int_width(
+                    i64::from_ne_bytes((ua % ub).to_ne_bytes()),
+                    width,
+                    false,
+                ))
             }
         }
-        IrBinOp::BitAnd => Some(a & b),
-        IrBinOp::BitOr => Some(a | b),
-        IrBinOp::BitXor => Some(a ^ b),
+        IrBinOp::BitAnd => Some(normalize_int_width(a & b, width, false)),
+        IrBinOp::BitOr => Some(normalize_int_width(a | b, width, false)),
+        IrBinOp::BitXor => Some(normalize_int_width(a ^ b, width, false)),
         IrBinOp::Shl => {
             let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
-            Some(a.wrapping_shl(sh))
+            Some(normalize_int_width(a.wrapping_shl(sh), width, false))
         }
         IrBinOp::LShr => {
             let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
-            let ua = u64::from_ne_bytes(a.to_ne_bytes());
-            Some(i64::from_ne_bytes((ua >> sh).to_ne_bytes()))
+            let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+            Some(normalize_int_width(
+                i64::from_ne_bytes((ua >> sh).to_ne_bytes()),
+                width,
+                false,
+            ))
         }
         IrBinOp::AShr => {
             let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
-            Some(a >> sh)
+            Some(normalize_int_width(a_s >> sh, width, true))
         }
-        IrBinOp::Eq => Some(i64::from(a == b)),
-        IrBinOp::Ne => Some(i64::from(a != b)),
-        IrBinOp::SLt => Some(i64::from(a < b)),
-        IrBinOp::SLe => Some(i64::from(a <= b)),
-        IrBinOp::SGt => Some(i64::from(a > b)),
-        IrBinOp::SGe => Some(i64::from(a >= b)),
+        IrBinOp::Eq => Some(i64::from(a_u == b_u)),
+        IrBinOp::Ne => Some(i64::from(a_u != b_u)),
+        IrBinOp::SLt => Some(i64::from(a_s < b_s)),
+        IrBinOp::SLe => Some(i64::from(a_s <= b_s)),
+        IrBinOp::SGt => Some(i64::from(a_s > b_s)),
+        IrBinOp::SGe => Some(i64::from(a_s >= b_s)),
         IrBinOp::ULt => {
-            let ua = u64::from_ne_bytes(a.to_ne_bytes());
-            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
             Some(i64::from(ua < ub))
         }
         IrBinOp::ULe => {
-            let ua = u64::from_ne_bytes(a.to_ne_bytes());
-            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
             Some(i64::from(ua <= ub))
         }
         IrBinOp::UGt => {
-            let ua = u64::from_ne_bytes(a.to_ne_bytes());
-            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
             Some(i64::from(ua > ub))
         }
         IrBinOp::UGe => {
-            let ua = u64::from_ne_bytes(a.to_ne_bytes());
-            let ub = u64::from_ne_bytes(b.to_ne_bytes());
+            let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
+            let ub = u64::from_ne_bytes(b_u.to_ne_bytes());
             Some(i64::from(ua >= ub))
         }
         IrBinOp::F32Add
@@ -274,13 +290,12 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
 }
 
 fn resolve_copy(mut v: VReg, copies: &HashMap<VReg, VReg>) -> VReg {
-    let mut limit = 16;
+    let mut visited = HashSet::new();
     while let Some(&next) = copies.get(&v) {
-        if next == v || limit == 0 {
+        if next == v || !visited.insert(v) {
             break;
         }
         v = next;
-        limit -= 1;
     }
     v
 }
@@ -324,11 +339,12 @@ fn rewrite_inst_uses(inst: &mut IrInst, copies: &HashMap<VReg, VReg>, call_args:
             args_len,
             ..
         } => {
-            let s = usize::try_from(*args_start).unwrap_or(0);
-            let l = usize::from(*args_len);
-            if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get_mut(s..e)) {
-                for a in slice {
-                    *a = resolve_copy(*a, copies);
+            if let Ok(s) = usize::try_from(*args_start) {
+                let l = usize::from(*args_len);
+                if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get_mut(s..e)) {
+                    for a in slice {
+                        *a = resolve_copy(*a, copies);
+                    }
                 }
             }
         }
@@ -404,11 +420,12 @@ fn collect_inst_uses(inst: &IrInst, call_args: &[VReg], out: &mut HashSet<VReg>)
             args_len,
             ..
         } => {
-            let s = usize::try_from(args_start).unwrap_or(0);
-            let l = usize::from(args_len);
-            if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get(s..e)) {
-                for &a in slice {
-                    out.insert(a);
+            if let Ok(s) = usize::try_from(args_start) {
+                let l = usize::from(args_len);
+                if let Some(slice) = s.checked_add(l).and_then(|e| call_args.get(s..e)) {
+                    for &a in slice {
+                        out.insert(a);
+                    }
                 }
             }
         }

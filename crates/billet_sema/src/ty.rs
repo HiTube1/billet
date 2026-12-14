@@ -150,6 +150,31 @@ impl IntWidth {
     pub const fn is_signed(self) -> bool {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64)
     }
+
+    #[must_use]
+    pub const fn min_val(self) -> i128 {
+        match self {
+            Self::I8 => i8::MIN as i128,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 => 0,
+            Self::I16 => i16::MIN as i128,
+            Self::I32 => i32::MIN as i128,
+            Self::I64 => i64::MIN as i128,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_val(self) -> i128 {
+        match self {
+            Self::I8 => i8::MAX as i128,
+            Self::U8 => u8::MAX as i128,
+            Self::I16 => i16::MAX as i128,
+            Self::U16 => u16::MAX as i128,
+            Self::I32 => i32::MAX as i128,
+            Self::U32 => u32::MAX as i128,
+            Self::I64 => i64::MAX as i128,
+            Self::U64 => u64::MAX as i128,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -385,30 +410,8 @@ impl TypeArena {
                 }
             }
             Ty::Slice(_) => AbiClass::Aggregate { size: 16, align: 8 },
-            Ty::Array { elem, len } => {
-                let e = self.abi_of(elem);
-                let size = e.size().saturating_mul(len);
-                AbiClass::Aggregate {
-                    size,
-                    align: e.align(),
-                }
-            }
-            Ty::Optional(inner) => {
-                let i = self.abi_of(inner);
-                let align = i.align().max(1);
-                let val_off = align_up(1, align).unwrap_or(align);
-                let size = align_up(val_off.saturating_add(i.size()), align).unwrap_or(val_off);
-                AbiClass::Aggregate { size, align }
-            }
-            Ty::ErrorUnion { ok, err } => {
-                let o = self.abi_of(ok);
-                let e = self.abi_of(err);
-                let align = o.align().max(e.align()).max(1);
-                let payload_off = align_up(1, align).unwrap_or(align);
-                let payload_size = o.size().max(e.size());
-                let size = align_up(payload_off.saturating_add(payload_size), align)
-                    .unwrap_or(payload_off);
-                AbiClass::Aggregate { size, align }
+            Ty::Array { .. } | Ty::Optional(_) | Ty::ErrorUnion { .. } => {
+                self.checked_abi_of(id).unwrap_or(AbiClass::Void)
             }
             Ty::Data(did) => {
                 if let Some(d) = self.data(did) {
@@ -423,10 +426,54 @@ impl TypeArena {
         }
     }
 
+    /// Checked layout calculation returning `None` on any size/offset/alignment overflow
+    /// or if the total byte size exceeds the 1 GiB static layout limit.
+    #[must_use]
+    pub fn checked_abi_of(&self, id: TyId) -> Option<AbiClass> {
+        const MAX_LAYOUT_BYTES: u64 = 1u64 << 30;
+        match self.get(id) {
+            Ty::Array { elem, len } => {
+                let e = self.checked_abi_of(elem)?;
+                let size = e.size().checked_mul(len)?;
+                if size > MAX_LAYOUT_BYTES {
+                    return None;
+                }
+                Some(AbiClass::Aggregate {
+                    size,
+                    align: e.align(),
+                })
+            }
+            Ty::Optional(inner) => {
+                let i = self.checked_abi_of(inner)?;
+                let align = i.align().max(1);
+                let val_off = align_up(1, align)?;
+                let raw_end = val_off.checked_add(i.size())?;
+                let size = align_up(raw_end, align)?;
+                if size > MAX_LAYOUT_BYTES {
+                    return None;
+                }
+                Some(AbiClass::Aggregate { size, align })
+            }
+            Ty::ErrorUnion { ok, err } => {
+                let o = self.checked_abi_of(ok)?;
+                let e = self.checked_abi_of(err)?;
+                let align = o.align().max(e.align()).max(1);
+                let payload_off = align_up(1, align)?;
+                let payload_size = o.size().max(e.size());
+                let raw_end = payload_off.checked_add(payload_size)?;
+                let size = align_up(raw_end, align)?;
+                if size > MAX_LAYOUT_BYTES {
+                    return None;
+                }
+                Some(AbiClass::Aggregate { size, align })
+            }
+            _ => Some(self.abi_of(id)),
+        }
+    }
+
     #[must_use]
     pub fn error_union_payload_offset(&self, ok: TyId, err: TyId) -> u64 {
-        let align = self.abi_of(ok).align().max(self.abi_of(err).align()).max(1);
-        align_up(1, align).unwrap_or(align)
+        self.abi_of(ok).align().max(self.abi_of(err).align()).max(1)
     }
 }
 

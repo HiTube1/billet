@@ -1,5 +1,5 @@
 use crate::scope::LocalBinding;
-use crate::ty::{Ty, TyId};
+use crate::ty::{AbiClass, Ty, TyId};
 use crate::{Resolution, Sema, SysIntrinsic};
 use billet_ast::{BinaryOp, CmpArmBody, Expr, ExprId, Stmt, UnaryOp};
 use billet_span::{Span, SymId};
@@ -18,8 +18,8 @@ impl<'a> Sema<'a> {
             )
         });
         let ty = match expr {
-            Expr::IntLit(_) => {
-                if let Some(exp) = expected {
+            Expr::IntLit(v) => {
+                let ty = if let Some(exp) = expected {
                     if self.types.is_int(exp) {
                         exp
                     } else {
@@ -27,7 +27,9 @@ impl<'a> Sema<'a> {
                     }
                 } else {
                     self.types.ty_i64
-                }
+                };
+                self.check_int_range(i128::from(v), ty, span);
+                ty
             }
             Expr::FloatLit(_) => {
                 if expected == Some(self.types.ty_f32) {
@@ -104,7 +106,28 @@ impl<'a> Sema<'a> {
                         }
                         let hty = self.check_block(handler, Some(ok));
                         self.scopes.pop_scope();
-                        if hty != self.types.ty_void && hty != ok && hty != self.types.ty_error {
+                        if ok != self.types.ty_void && ok != self.types.ty_error {
+                            let diverges = self.block_always_diverges(handler);
+                            if hty == self.types.ty_void && !diverges {
+                                self.error(
+                                    "E0207",
+                                    span,
+                                    "`catch` handler must return a value matching ok type or diverge",
+                                );
+                            } else if hty != self.types.ty_void
+                                && hty != ok
+                                && hty != self.types.ty_error
+                            {
+                                self.error(
+                                    "E0207",
+                                    span,
+                                    "`catch` handler result type does not match ok type",
+                                );
+                            }
+                        } else if hty != self.types.ty_void
+                            && hty != ok
+                            && hty != self.types.ty_error
+                        {
                             self.error(
                                 "E0207",
                                 span,
@@ -131,7 +154,26 @@ impl<'a> Sema<'a> {
                 }
                 let pty = self.check_expr(ptr, None);
                 match self.types.get(pty) {
-                    Ty::Ptr(elem) => elem,
+                    Ty::Ptr(elem) => {
+                        if elem != self.types.ty_error
+                            && !matches!(
+                                self.types.abi_of(elem),
+                                AbiClass::Scalar {
+                                    width: 1 | 2 | 4 | 8,
+                                    ..
+                                }
+                            )
+                        {
+                            self.error(
+                                "E0207",
+                                span,
+                                "`ld.vol` requires a pointer to a 1-, 2-, 4-, or 8-byte scalar type",
+                            );
+                            self.types.ty_error
+                        } else {
+                            elem
+                        }
+                    }
                     Ty::Error => self.types.ty_error,
                     _ => {
                         self.error("E0207", span, "`ld.vol` requires a pointer `T*`");
@@ -150,6 +192,21 @@ impl<'a> Sema<'a> {
                 let pty = self.check_expr(ptr, None);
                 match self.types.get(pty) {
                     Ty::Ptr(elem) => {
+                        if elem != self.types.ty_error
+                            && !matches!(
+                                self.types.abi_of(elem),
+                                AbiClass::Scalar {
+                                    width: 1 | 2 | 4 | 8,
+                                    ..
+                                }
+                            )
+                        {
+                            self.error(
+                                "E0207",
+                                span,
+                                "`st.vol` requires a pointer to a 1-, 2-, 4-, or 8-byte scalar type",
+                            );
+                        }
                         let vty = self.check_expr(val, Some(elem));
                         self.check_assignable(elem, vty, val, span);
                     }
@@ -221,6 +278,15 @@ impl<'a> Sema<'a> {
     ) -> TyId {
         match op {
             UnaryOp::Neg => {
+                if let Some(&Expr::IntLit(v)) = self.ast.expr(operand) {
+                    let ty = match expected {
+                        Some(exp) if self.types.is_signed_int(exp) => exp,
+                        _ => self.types.ty_i64,
+                    };
+                    self.check_int_range(-i128::from(v), ty, span);
+                    self.set_expr_ty(operand, ty);
+                    return ty;
+                }
                 let t = self.check_expr(operand, expected);
                 if !self.types.is_signed_int(t)
                     && !self.types.is_float(t)
@@ -492,14 +558,34 @@ impl<'a> Sema<'a> {
                 }
                 if let Some(&arg) = args.first() {
                     let src_ty = self.check_expr(arg, None);
-                    if (self.types.is_ptr(src_ty) || self.types.is_ptr(target_ty))
-                        && self.in_raw_depth == 0
-                    {
-                        self.error(
-                            "E0205",
-                            span,
-                            "casting to or from a raw pointer requires `raw` block or `raw proc`",
-                        );
+                    if src_ty != self.types.ty_error && target_ty != self.types.ty_error {
+                        let src_is_ptr = self.types.is_ptr(src_ty);
+                        let dst_is_ptr = self.types.is_ptr(target_ty);
+                        if src_is_ptr || dst_is_ptr {
+                            if self.in_raw_depth == 0 {
+                                self.error(
+                                    "E0205",
+                                    span,
+                                    "casting to or from a raw pointer requires `raw` block or `raw proc`",
+                                );
+                            }
+                            let other = if src_is_ptr { target_ty } else { src_ty };
+                            if !self.types.is_int(other) && !self.types.is_ptr(other) {
+                                self.error(
+                                    "E0207",
+                                    span,
+                                    "pointer casts are only allowed to or from integer or pointer types",
+                                );
+                            }
+                        } else if !self.is_castable_scalar(src_ty)
+                            || !self.is_castable_scalar(target_ty)
+                        {
+                            self.error(
+                                "E0207",
+                                span,
+                                "type casts are only allowed between scalar types (int, float, bool, flag)",
+                            );
+                        }
                     }
                     self.cast_targets.insert(expr_id, target_ty);
                 }
@@ -765,6 +851,29 @@ impl<'a> Sema<'a> {
         self.check_lvalue_mutable(arg, span);
     }
 
+    pub(super) fn check_int_range(&mut self, val: i128, ty: TyId, span: Span) {
+        if let Ty::Int(w) = self.types.get(ty) {
+            if val < w.min_val() || val > w.max_val() {
+                self.error(
+                    "E0207",
+                    span,
+                    format!(
+                        "integer literal `{val}` is out of range ({}..={})",
+                        w.min_val(),
+                        w.max_val()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn is_castable_scalar(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.get(ty),
+            Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Flag(_)
+        )
+    }
+
     pub(super) fn expr_is_ro_slice(&self, expr_id: ExprId) -> bool {
         let Some(expr) = self.ast.expr(expr_id) else {
             return false;
@@ -775,7 +884,11 @@ impl<'a> Sema<'a> {
                 Some(Resolution::Local(lid)) => self.cur_local_ro_slice.contains(lid),
                 _ => false,
             },
-            Expr::Field { base, .. } => self.expr_is_ro_slice(*base),
+            Expr::StructLit { fields, .. } => {
+                fields.iter().any(|&(_, fe, _)| self.expr_is_ro_slice(fe))
+            }
+            Expr::ArrayLit(elems) => elems.iter().any(|&e| self.expr_is_ro_slice(e)),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_is_ro_slice(*base),
             Expr::Catch { expr, handler, .. } => {
                 self.expr_is_ro_slice(*expr)
                     || self
@@ -811,7 +924,10 @@ impl<'a> Sema<'a> {
             Expr::StructLit { fields, .. } => fields
                 .iter()
                 .any(|&(_, fe, _)| self.expr_is_stack_derived(fe)),
-            Expr::Field { base, .. } => self.expr_is_stack_derived(*base),
+            Expr::ArrayLit(elems) => elems.iter().any(|&e| self.expr_is_stack_derived(e)),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.expr_is_stack_derived(*base)
+            }
             Expr::Catch { expr, handler, .. } => {
                 self.expr_is_stack_derived(*expr)
                     || self
@@ -839,7 +955,7 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn block_tail_expr(&self, blk_id: billet_ast::BlockId) -> Option<ExprId> {
+    pub(super) fn block_tail_expr(&self, blk_id: billet_ast::BlockId) -> Option<ExprId> {
         let blk = self.ast.block(blk_id)?;
         let last = *blk.stmts.last()?;
         match self.ast.stmt(last)? {

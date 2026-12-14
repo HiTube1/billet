@@ -1,0 +1,6 @@
+// expect-error: E0207
+proc noop() : void {}
+proc main() : i32 {
+    val v: void = noop()
+    ret i32(0)
+}

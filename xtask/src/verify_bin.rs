@@ -1,4 +1,4 @@
-use billet_codegen_x64::{compile, Target};
+use billet_codegen_x64::{compile, ObjModule, Target};
 use billet_diag::DiagBag;
 use billet_ir::{lower, opt, verify, OptLevel};
 use billet_lexer::lex;
@@ -8,7 +8,9 @@ use billet_sema::check;
 use billet_span::{SourceMap, StringInterner};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(windows)]
+use std::process::Command;
+use std::process::ExitCode;
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16, String> {
     let s = b
@@ -33,12 +35,12 @@ fn read_u64(b: &[u8], off: usize) -> Result<u64, String> {
     ]))
 }
 
-fn compile_source(
+fn compile_source_with_obj(
     name: &str,
     src: &[u8],
     target: Target,
     opt_level: OptLevel,
-) -> Result<Vec<u8>, String> {
+) -> Result<(ObjModule, Vec<u8>), String> {
     let mut sources = SourceMap::new();
     let fid = sources
         .add_file(name.to_owned(), src.to_vec())
@@ -62,7 +64,32 @@ fn compile_source(
     let verified_opt = opt::optimize(verified, opt_level)
         .map_err(|e| format!("opt/verify_ir(post-opt): {e:?}"))?;
     let obj = compile(&verified_opt, target).map_err(|e| format!("codegen: {e}"))?;
-    link(&obj).map_err(|e| format!("link: {e}"))
+    let bin = link(&obj).map_err(|e| format!("link: {e}"))?;
+    Ok((obj, bin))
+}
+
+fn verify_win64_pdata_coverage(obj: &ObjModule, label: &str) -> Result<(), String> {
+    const LEAF_RUNTIME_SYMS: [&str; 4] = [
+        "__billet_chkstk",
+        "__billet_write_bool",
+        "__billet_write_newline",
+        "__billet_mem_eq",
+    ];
+    for (sym, &off) in &obj.symbols {
+        if LEAF_RUNTIME_SYMS.contains(&sym.as_str()) {
+            continue;
+        }
+        let has_pdata = obj
+            .pdata
+            .iter()
+            .any(|rec| rec.start == off && rec.end > rec.start);
+        if !has_pdata {
+            return Err(format!(
+                "{label}: non-leaf symbol `{sym}` at .text+0x{off:x} is missing Win64 .pdata entry"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn verify_elf64(bytes: &[u8], label: &str) -> Result<(), String> {
@@ -77,9 +104,9 @@ pub fn verify_elf64(bytes: &[u8], label: &str) -> Result<(), String> {
     }
     let e_type = read_u16(bytes, 16)?;
     let e_machine = read_u16(bytes, 18)?;
-    if e_type != 2 || e_machine != 62 {
+    if e_type != 3 || e_machine != 62 {
         return Err(format!(
-            "{label}: expected ET_EXEC(2)/EM_X86_64(62), got {e_type}/{e_machine}"
+            "{label}: expected ET_DYN(3)/EM_X86_64(62) static-PIE, got {e_type}/{e_machine}"
         ));
     }
     let e_entry = read_u64(bytes, 24)?;
@@ -92,6 +119,7 @@ pub fn verify_elf64(bytes: &[u8], label: &str) -> Result<(), String> {
 
     let mut has_gnu_stack = false;
     let mut entry_in_exec = false;
+    let mut checked_first_load = false;
 
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
@@ -109,6 +137,14 @@ pub fn verify_elf64(bytes: &[u8], label: &str) -> Result<(), String> {
         const PF_R: u32 = 4;
 
         if p_type == PT_LOAD {
+            if !checked_first_load {
+                checked_first_load = true;
+                if p_vaddr != p_offset {
+                    return Err(format!(
+                        "{label}: static-PIE first PT_LOAD must have BASE_VADDR==0 (p_vaddr 0x{p_vaddr:x} != p_offset 0x{p_offset:x})"
+                    ));
+                }
+            }
             if (p_flags & PF_W != 0) && (p_flags & PF_X != 0) {
                 return Err(format!(
                     "{label}: PT_LOAD[{i}] violates W^X (flags={p_flags})"
@@ -198,29 +234,35 @@ fn verify_prolog_no_jumps(prolog: &[u8], label: &str, func_rva: u32) -> Result<(
             ));
         }
         if op == 0x0F {
-            if let Some(&op2) = prolog.get(pc) {
-                if (0x80..=0x8F).contains(&op2) {
-                    return Err(format!(
-                        "{label}: forbidden Jcc 0x0F 0x{op2:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
-                    ));
-                }
-                pc += 1;
+            let Some(&op2) = prolog.get(pc) else {
+                return Err(format!(
+                    "{label}: truncated 0x0F opcode at prolog+0x{start:x} in func 0x{func_rva:x}"
+                ));
+            };
+            if (0x80..=0x8F).contains(&op2) {
+                return Err(format!(
+                    "{label}: forbidden Jcc 0x0F 0x{op2:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
+                ));
             }
-            continue;
+            return Err(format!(
+                "{label}: unsupported two-byte prolog opcode 0x0F 0x{op2:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
+            ));
         }
 
-        // Advance cleanly over canonical Win64 prolog instructions so immediates aren't misread as opcodes.
+        // Advance cleanly over canonical Win64 prolog instructions; fail hard on any unknown opcode.
         match op {
-            0x50..=0x5F | 0x90 => {} // push/pop reg, nop
+            0x50..=0x5F | 0x90 | 0xFC => {} // push/pop reg, nop, cld
             0xB8..=0xBF => {
                 // mov r32/r64, imm32/imm64
                 pc += if (rex & 0x08) != 0 { 8 } else { 4 };
             }
             0xE8 => pc += 4, // call rel32 (e.g., __billet_chkstk)
-            0x81 | 0x83 | 0x89 | 0x8B | 0x8D | 0x29 => {
+            0x81 | 0x83 | 0x89 | 0x8B | 0x8D | 0x29 | 0x2B => {
                 // ModRM-based ALU/MOV/LEA/SUB
                 if pc >= prolog.len() {
-                    break;
+                    return Err(format!(
+                        "{label}: truncated ModRM for opcode 0x{op:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
+                    ));
                 }
                 let modrm = prolog[pc];
                 pc += 1;
@@ -241,7 +283,11 @@ fn verify_prolog_no_jumps(prolog: &[u8], label: &str, func_rva: u32) -> Result<(
                     pc += 4; // imm32
                 }
             }
-            _ => {}
+            _ => {
+                return Err(format!(
+                    "{label}: unknown/unsupported prolog opcode 0x{op:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
+                ));
+            }
         }
     }
     Ok(())
@@ -612,17 +658,21 @@ pub fn run_verify_bin() -> ExitCode {
                 OptLevel::O0 => "O0",
                 OptLevel::O2 => "O2",
             };
-            match compile_source(&name, &src, Target::Win64, opt_level) {
-                Ok(pe) => {
+            match compile_source_with_obj(&name, &src, Target::Win64, opt_level) {
+                Ok((obj, pe)) => {
                     checked += 1;
-                    if let Err(e) = verify_pe32_plus(&pe, &format!("{name}[win64/{opt_tag}]")) {
+                    let lbl = format!("{name}[win64/{opt_tag}]");
+                    if let Err(e) = verify_win64_pdata_coverage(&obj, &lbl) {
+                        failures.push(e);
+                    }
+                    if let Err(e) = verify_pe32_plus(&pe, &lbl) {
                         failures.push(e);
                     }
                 }
                 Err(e) => failures.push(format!("{name}[win64/{opt_tag}]: {e}")),
             }
-            match compile_source(&name, &src, Target::LinuxX64, opt_level) {
-                Ok(elf) => {
+            match compile_source_with_obj(&name, &src, Target::LinuxX64, opt_level) {
+                Ok((_, elf)) => {
                     checked += 1;
                     if let Err(e) = verify_elf64(&elf, &format!("{name}[linux-x64/{opt_tag}]")) {
                         failures.push(e);
@@ -635,14 +685,17 @@ pub fn run_verify_bin() -> ExitCode {
 
     // Dedicated >8192-byte stack frame test exercising __billet_chkstk + Win64 UNWIND_INFO.
     let big_stack_src = b"proc big() : i64 {\n    var buf: byte[16384] = zero;\n    buf[0] = byte(17);\n    buf[16383] = byte(25);\n    ret i64(buf[0]) + i64(buf[16383]);\n}\nproc main() : i32 {\n    val x: i64 = big();\n    if x == 42 { ret i32(0); }\n    ret i32(1);\n}\n";
-    match compile_source(
+    match compile_source_with_obj(
         "chkstk_verify.blt",
         big_stack_src,
         Target::Win64,
         OptLevel::O2,
     ) {
-        Ok(pe) => {
+        Ok((obj, pe)) => {
             checked += 1;
+            if let Err(e) = verify_win64_pdata_coverage(&obj, "chkstk_verify.blt[win64/O2]") {
+                failures.push(e);
+            }
             if let Err(e) = verify_pe32_plus(&pe, "chkstk_verify.blt[win64/O2]") {
                 failures.push(e);
             }

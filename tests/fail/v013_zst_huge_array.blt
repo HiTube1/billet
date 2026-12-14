@@ -1,0 +1,6 @@
+// expect-error: E0203
+data Empty {}
+proc main() : i32 {
+    val a: Empty[18446744073709551615] = zero
+    ret i32(0)
+}

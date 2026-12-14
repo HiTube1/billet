@@ -1,6 +1,7 @@
 #![allow(clippy::indexing_slicing)]
 
 mod audit;
+mod cov;
 mod fuzz;
 mod verify_bin;
 
@@ -50,6 +51,7 @@ fn main() -> ExitCode {
             fuzz::run_fuzz(42, 1000)
         }
         Some("audit") => audit::run_audit(),
+        Some("coverage") => cov::run_coverage(),
         Some("verify-bin") => verify_bin::run_verify_bin(),
         Some("fuzz") => {
             let mut seed: u64 = 42;
@@ -65,10 +67,10 @@ fn main() -> ExitCode {
                         };
                         seed = val;
                     }
-                    "--iters" => {
+                    "--iters" | "--seeds" => {
                         i += 1;
                         let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
-                            eprintln!("xtask fuzz: invalid --iters value");
+                            eprintln!("xtask fuzz: invalid --iters/--seeds value");
                             return ExitCode::FAILURE;
                         };
                         iters = val;
@@ -83,7 +85,7 @@ fn main() -> ExitCode {
             fuzz::run_fuzz(seed, iters)
         }
         _ => {
-            eprintln!("usage: cargo xtask <ci|audit|verify-bin|fuzz [--seed N] [--iters N]>");
+            eprintln!("usage: cargo xtask <ci|audit|coverage|verify-bin|fuzz [--seed N] [--iters|--seeds N]>");
             ExitCode::FAILURE
         }
     }

@@ -1,0 +1,9 @@
+// expect-error: E0219
+proc f(x: i32) : i32 {
+    cmp x {
+        1 : { ret i32(1) }
+    }
+}
+proc main() : i32 {
+    ret f(i32(1))
+}

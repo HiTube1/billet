@@ -57,10 +57,15 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
             .collect();
 
         let idt_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
-        let idt_size = u32::try_from(dll_list.len().saturating_add(1))
-            .map_err(|_| LinkError::ImageOverflow)?
-            .checked_mul(20)
-            .ok_or(LinkError::ImageOverflow)?;
+        let idt_size = u32::try_from(
+            dll_list
+                .len()
+                .checked_add(1)
+                .ok_or(LinkError::ImageOverflow)?,
+        )
+        .map_err(|_| LinkError::ImageOverflow)?
+        .checked_mul(20)
+        .ok_or(LinkError::ImageOverflow)?;
         import_dir_rva = rdata_rva
             .checked_add(idt_off)
             .ok_or(LinkError::ImageOverflow)?;
@@ -87,8 +92,16 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         for (_, funcs) in &dll_list {
             let off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
             dll_iat_offs.push(off);
-            let bytes = (funcs.len().saturating_add(1)).saturating_mul(8);
-            rdata.resize(rdata.len().saturating_add(bytes), 0);
+            let bytes = funcs
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .ok_or(LinkError::ImageOverflow)?;
+            let new_len = rdata
+                .len()
+                .checked_add(bytes)
+                .ok_or(LinkError::ImageOverflow)?;
+            rdata.resize(new_len, 0);
         }
         let iat_off_end = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
         iat_table_size = iat_off_end.saturating_sub(iat_off_start);
@@ -98,8 +111,16 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         for (_, funcs) in &dll_list {
             let off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
             dll_ilt_offs.push(off);
-            let bytes = (funcs.len().saturating_add(1)).saturating_mul(8);
-            rdata.resize(rdata.len().saturating_add(bytes), 0);
+            let bytes = funcs
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .ok_or(LinkError::ImageOverflow)?;
+            let new_len = rdata
+                .len()
+                .checked_add(bytes)
+                .ok_or(LinkError::ImageOverflow)?;
+            rdata.resize(new_len, 0);
         }
 
         // Hint/Name entries + DLL name strings, patching ILT/IAT and IDT
@@ -312,7 +333,9 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     write_u32_at(
         &mut image,
         opt + 8,
-        rdata_raw_size.saturating_add(pdata_raw_size),
+        rdata_raw_size
+            .checked_add(pdata_raw_size)
+            .ok_or(LinkError::ImageOverflow)?,
     );
     write_u32_at(&mut image, opt + 12, 0); // SizeOfUninitializedData
     write_u32_at(

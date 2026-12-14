@@ -31,15 +31,16 @@ impl<'a> Sema<'a> {
             raw_fields.push(list);
         }
 
-        // 3-color DFS cycle detection
+        // 3-color DFS cycle detection (marks ALL nodes in any detected cycle)
         let mut state = vec![VisitState::Unvisited; self.types.datas.len()];
         let mut cyclic = vec![false; self.types.datas.len()];
+        let mut stack = Vec::new();
         for i in 0..self.types.datas.len() {
             if state.get(i).copied() == Some(VisitState::Unvisited) {
-                if let Err(cycle_idx) = Self::dfs_cycle(i, &deps, &mut state) {
-                    if let Some(slot) = cyclic.get_mut(cycle_idx) {
-                        *slot = true;
-                    }
+                stack.clear();
+                if let Err(cycle_idx) =
+                    Self::dfs_cycle(i, &deps, &mut state, &mut stack, &mut cyclic)
+                {
                     let span = self.types.datas.get(cycle_idx).map_or(
                         Span::new(
                             billet_span::FileId::from_index(0).unwrap_or_else(|| unreachable!()),
@@ -152,20 +153,39 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn dfs_cycle(idx: usize, deps: &[Vec<DataId>], state: &mut [VisitState]) -> Result<(), usize> {
+    fn dfs_cycle(
+        idx: usize,
+        deps: &[Vec<DataId>],
+        state: &mut [VisitState],
+        stack: &mut Vec<usize>,
+        cyclic: &mut [bool],
+    ) -> Result<(), usize> {
         match state.get(idx).copied() {
             Some(VisitState::Visited) => return Ok(()),
-            Some(VisitState::Visiting) => return Err(idx),
+            Some(VisitState::Visiting) => {
+                if let Some(pos) = stack.iter().position(|&n| n == idx) {
+                    for &node in stack.get(pos..).unwrap_or(&[]) {
+                        if let Some(slot) = cyclic.get_mut(node) {
+                            *slot = true;
+                        }
+                    }
+                } else if let Some(slot) = cyclic.get_mut(idx) {
+                    *slot = true;
+                }
+                return Err(idx);
+            }
             _ => {}
         }
         if let Some(s) = state.get_mut(idx) {
             *s = VisitState::Visiting;
         }
+        stack.push(idx);
         if let Some(children) = deps.get(idx) {
             for &child in children {
-                Self::dfs_cycle(child.index(), deps, state)?;
+                Self::dfs_cycle(child.index(), deps, state, stack, cyclic)?;
             }
         }
+        let _ = stack.pop();
         if let Some(s) = state.get_mut(idx) {
             *s = VisitState::Visited;
         }

@@ -269,7 +269,7 @@ pub enum RepKind {
 #[derive(Clone, Debug)]
 pub enum Pattern {
     Wildcard(Span),
-    IntLit(u64, Span),
+    IntLit(i128, Span),
     BoolLit(bool, Span),
     CharLit(u8, Span),
     FlagVariant {

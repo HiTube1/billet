@@ -157,7 +157,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             path.display()
         )
     })?;
-    if let Err(e) = file.write_all(bytes) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -174,16 +174,38 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 
     if let Err(e) = fs::rename(&tmp_path, path) {
-        // On Windows, rename over existing file can fail; remove destination then rename
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp_path, path).map_err(|e2| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed to atomically move `{}` to `{}`: {e} / {e2}",
-                tmp_path.display(),
-                path.display()
-            )
-        })?;
+        // On Windows, rename over an existing file can fail. Move existing destination to a
+        // unique sibling backup before swapping so destination is never lost on failure.
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if is_symlink_or_reparse(&meta) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "refusing to overwrite symlink or reparse point `{}`",
+                    path.display()
+                ));
+            }
+        }
+        let bak_nonce = next_nonce();
+        let bak_path = path.with_file_name(format!("{file_name}.bak.{pid}.{bak_nonce:016x}"));
+        let moved_bak = fs::rename(path, &bak_path).is_ok();
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                if moved_bak {
+                    let _ = fs::remove_file(&bak_path);
+                }
+            }
+            Err(e2) => {
+                if moved_bak {
+                    let _ = fs::rename(&bak_path, path);
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to atomically move `{}` to `{}`: {e} / {e2}",
+                    tmp_path.display(),
+                    path.display()
+                ));
+            }
+        }
     }
     Ok(())
 }

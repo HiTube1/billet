@@ -208,7 +208,7 @@ pub(crate) fn emit_ret_value(
     alloc: &RegAllocResult,
     v: VReg,
     ret_mode: PassMode,
-    target: Target,
+    _target: Target,
 ) {
     load_vreg(enc, alloc, v, Reg::Rax);
     match ret_mode {
@@ -224,9 +224,8 @@ pub(crate) fn emit_ret_value(
             }
         }
         _ => {
-            if target == Target::Win64 {
-                normalize_narrow_ret(enc, ret_mode);
-            }
+            // Normalize narrow return values on BOTH Win64 and LinuxX64 (SysV)
+            normalize_narrow_ret(enc, ret_mode);
         }
     }
 }

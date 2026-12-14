@@ -199,7 +199,23 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit => {
                 self.bump();
                 let v = self.stream.int_value(tok).unwrap_or(0);
-                Some(Pattern::IntLit(v, span))
+                Some(Pattern::IntLit(i128::from(v), span))
+            }
+            TokenKind::Minus => {
+                self.bump();
+                let num_tok = self.cur();
+                if num_tok.kind != TokenKind::IntLit {
+                    self.error(
+                        "E0112",
+                        span,
+                        "expected integer literal after `-` in `cmp` pattern",
+                    );
+                    return None;
+                }
+                self.bump();
+                let num_span = self.stream.span_of(num_tok);
+                let v = self.stream.int_value(num_tok).unwrap_or(0);
+                Some(Pattern::IntLit(-i128::from(v), span.merge(num_span)))
             }
             TokenKind::True => {
                 self.bump();

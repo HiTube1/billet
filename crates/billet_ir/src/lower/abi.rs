@@ -175,7 +175,10 @@ impl<'a> FnLowerer<'a> {
         }
 
         let (args_start, args_len) = self.push_call_args(&lowered_args);
-        let proc_idx = u32::try_from(pid.index()).unwrap_or(0);
+        let Ok(proc_idx) = u32::try_from(pid.index()) else {
+            self.terminate(crate::Terminator::TrapAbort);
+            return self.emit_const(0);
+        };
         let dst = if ret_mode == PassMode::Void {
             None
         } else {

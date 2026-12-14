@@ -1,7 +1,7 @@
-// tests/fail/circular_data.blt
+// expect-error: E0201
 data Node {
     next: Node
 }
 proc main() : i32 {
-    ret 0
+    ret i32(0)
 }

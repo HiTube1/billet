@@ -110,8 +110,13 @@ fn format_inst(func: &IrFunc, inst: &IrInst, out: &mut String) {
         } => {
             let _ = writeln!(out, "{op:?}.{width}b v{}, v{}", lhs.raw(), rhs.raw());
         }
-        IrOp::Unary { op, src } => {
-            let _ = writeln!(out, "{op:?} v{}", src.raw());
+        IrOp::Unary {
+            op,
+            src,
+            width,
+            signed,
+        } => {
+            let _ = writeln!(out, "{op:?}.{width}b(signed={signed}) v{}", src.raw());
         }
         IrOp::Cast {
             src,

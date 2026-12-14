@@ -1,0 +1,5 @@
+// expect-error: E0003
+proc main() : i32 {
+    val s: byte[] = "\q"
+    ret i32(0)
+}

@@ -6,6 +6,9 @@ use billet_sema::Resolution;
 
 impl<'a> FnLowerer<'a> {
     pub(super) fn lower_lvalue(&mut self, expr_id: ExprId) -> VReg {
+        if let Some(sp) = self.ast.expr_span(expr_id) {
+            self.cur_trap_loc = self.resolve_trap_loc(sp);
+        }
         let Some(expr) = self.ast.expr(expr_id).cloned() else {
             return self.emit_const(0);
         };
@@ -137,6 +140,9 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr_id: ExprId) -> VReg {
+        if let Some(sp) = self.ast.expr_span(expr_id) {
+            self.cur_trap_loc = self.resolve_trap_loc(sp);
+        }
         let Some(expr) = self.ast.expr(expr_id).cloned() else {
             return self.emit_const(0);
         };
@@ -238,6 +244,8 @@ impl<'a> FnLowerer<'a> {
                                 IrOp::Unary {
                                     op: IrUnaryOp::F32Neg,
                                     src: v,
+                                    width: 4,
+                                    signed: true,
                                 },
                             );
                             d
@@ -248,23 +256,27 @@ impl<'a> FnLowerer<'a> {
                                 IrOp::Unary {
                                     op: IrUnaryOp::F64Neg,
                                     src: v,
+                                    width: 8,
+                                    signed: true,
                                 },
                             );
                             d
                         }
                         _ => {
+                            let (w, s) = match abi {
+                                AbiClass::Scalar { width, signed, .. } => (width, signed),
+                                _ => (8, true),
+                            };
                             self.emit(
                                 Some(d),
                                 IrOp::Unary {
                                     op: IrUnaryOp::Neg,
                                     src: v,
+                                    width: w,
+                                    signed: s,
                                 },
                             );
-                            if let AbiClass::Scalar { width, signed, .. } = abi {
-                                self.emit_normalize_int(d, width, signed)
-                            } else {
-                                d
-                            }
+                            self.emit_normalize_int(d, w, s)
                         }
                     }
                 }
@@ -276,6 +288,8 @@ impl<'a> FnLowerer<'a> {
                         IrOp::Unary {
                             op: IrUnaryOp::Not,
                             src: v,
+                            width: 1,
+                            signed: false,
                         },
                     );
                     d
@@ -283,18 +297,20 @@ impl<'a> FnLowerer<'a> {
                 UnaryOp::BitNot => {
                     let v = self.lower_expr(operand);
                     let d = self.new_vreg();
+                    let (w, s) = match abi {
+                        AbiClass::Scalar { width, signed, .. } => (width, signed),
+                        _ => (8, false),
+                    };
                     self.emit(
                         Some(d),
                         IrOp::Unary {
                             op: IrUnaryOp::BitNot,
                             src: v,
+                            width: w,
+                            signed: s,
                         },
                     );
-                    if let AbiClass::Scalar { width, signed, .. } = abi {
-                        self.emit_normalize_int(d, width, signed)
-                    } else {
-                        d
-                    }
+                    self.emit_normalize_int(d, w, s)
                 }
                 UnaryOp::AddrOf => self.lower_lvalue(operand),
                 UnaryOp::Deref => {

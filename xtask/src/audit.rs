@@ -1,0 +1,295 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if p.file_name().and_then(|s| s.to_str()) == Some("tests") {
+                continue;
+            }
+            collect_rs_files(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// Strips `//` line comments and string/char literals while preserving `"https://..."` safety.
+/// Returns `(code_without_strings_or_comments, string_literals_extracted)`.
+fn strip_comments_and_strings(line: &str) -> (String, Vec<String>) {
+    let bytes = line.as_bytes();
+    let mut code = String::with_capacity(line.len());
+    let mut strings = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Line comment outside string
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        // Raw string literal r#"..."# or r"..."
+        if bytes[i] == b'r' && (bytes.get(i + 1) == Some(&b'"') || bytes.get(i + 1) == Some(&b'#'))
+        {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while bytes.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                let start = j;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut end_h = 0usize;
+                        while end_h < hashes && bytes.get(j + 1 + end_h) == Some(&b'#') {
+                            end_h += 1;
+                        }
+                        if end_h == hashes {
+                            strings.push(String::from_utf8_lossy(&bytes[start..j]).into_owned());
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Regular string literal "..."
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            let mut prev_bs = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' && !prev_bs {
+                    strings.push(String::from_utf8_lossy(&bytes[start..i]).into_owned());
+                    i += 1;
+                    break;
+                }
+                prev_bs = b == b'\\' && !prev_bs;
+                i += 1;
+            }
+            continue;
+        }
+        // Char literal 'x' (avoid matching lifetimes like 'a)
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'\'') {
+                    i = j + 1;
+                    continue;
+                }
+            } else if bytes.get(i + 2) == Some(&b'\'') {
+                i += 3;
+                continue;
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            code.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (code, strings)
+}
+
+fn is_error_code(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[0] == b'E'
+        && b[1] == b'0'
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+}
+
+pub fn run_audit() -> ExitCode {
+    let mut violations: Vec<String> = Vec::new();
+    let mut rs_files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(Path::new("crates"), &mut rs_files);
+    rs_files.sort();
+
+    let mut active_error_codes: BTreeSet<String> = BTreeSet::new();
+
+    for path in &rs_files {
+        let Ok(content) = fs::read_to_string(path) else {
+            violations.push(format!("failed to read {}", path.display()));
+            continue;
+        };
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        let strict_fail_closed = path_str.contains("crates/billet_codegen_x64/")
+            || path_str.contains("crates/billet_linker/")
+            || path_str.contains("crates/billet_lexer/");
+
+        // Brace-tracked #[cfg(test)] state
+        let mut pending_cfg_test = false;
+        let mut test_brace_depth: usize = 0;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+                continue;
+            }
+            let (code, strings) = strip_comments_and_strings(raw_line);
+            let opens = code.chars().filter(|&c| c == '{').count();
+            let closes = code.chars().filter(|&c| c == '}').count();
+
+            if pending_cfg_test {
+                if opens > 0 {
+                    test_brace_depth = opens.saturating_sub(closes);
+                    pending_cfg_test = false;
+                } else if trimmed.ends_with(';') {
+                    pending_cfg_test = false;
+                }
+                continue;
+            }
+
+            if test_brace_depth > 0 {
+                test_brace_depth = test_brace_depth
+                    .saturating_add(opens)
+                    .saturating_sub(closes);
+                continue;
+            }
+
+            for s in &strings {
+                if is_error_code(s) {
+                    active_error_codes.insert(s.clone());
+                }
+            }
+
+            if code.contains("unsafe ") || code.contains("unsafe{") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `unsafe` in compiler code",
+                    path.display()
+                ));
+            }
+            if code.contains("todo!(") || code.contains("unimplemented!(") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `todo!`/`unimplemented!`",
+                    path.display()
+                ));
+            }
+            if code.contains(".unwrap()") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `.unwrap()` in non-test code",
+                    path.display()
+                ));
+            }
+            if strict_fail_closed
+                && (code.contains(".unwrap_or(0)")
+                    || code.contains(".unwrap_or(255)")
+                    || (code.contains("align_up(") && code.contains(".unwrap_or(")))
+            {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden fail-open `.unwrap_or(...)` in critical backend/lexer",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    // Check zero external crates.io dependencies across crates/ and xtask/
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    if let Ok(crate_dirs) = fs::read_dir("crates") {
+        for e in crate_dirs.flatten() {
+            let mf = e.path().join("Cargo.toml");
+            if mf.is_file() {
+                manifests.push(mf);
+            }
+        }
+    }
+    let xtask_mf = PathBuf::from("xtask/Cargo.toml");
+    if xtask_mf.is_file() {
+        manifests.push(xtask_mf);
+    }
+    manifests.sort();
+
+    for mf in &manifests {
+        let Ok(text) = fs::read_to_string(mf) else {
+            violations.push(format!("failed to read {}", mf.display()));
+            continue;
+        };
+        let mut in_deps = false;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with('[') {
+                in_deps = trimmed == "[dependencies]" || trimmed == "[dev-dependencies]";
+                continue;
+            }
+            if !in_deps || trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !trimmed.contains("path =") {
+                violations.push(format!(
+                    "{}:{}: external dependency forbidden in cleanroom build: {trimmed}",
+                    mf.display(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    // Verify negative-test coverage in tests/fail/ for every active E0xxx error code
+    let mut covered_codes: BTreeSet<String> = BTreeSet::new();
+    let fail_dir = Path::new("tests/fail");
+    if let Ok(entries) = fs::read_dir(fail_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("blt") {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    for line in text.lines() {
+                        if let Some(rest) = line.trim().strip_prefix("// expect-error:") {
+                            let code = rest.trim();
+                            if is_error_code(code) {
+                                covered_codes.insert(code.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Capacity/binary-encoding guards impractical as small UTF-8 .blt files are unit-tested directly
+    let exempt: [&str; 4] = ["E0010", "E0011", "E0115", "E0221"];
+    for code in &active_error_codes {
+        if exempt.contains(&code.as_str()) {
+            continue;
+        }
+        if !covered_codes.contains(code) {
+            violations.push(format!(
+                "missing negative test in tests/fail/ with `// expect-error: {code}`"
+            ));
+        }
+    }
+
+    if violations.is_empty() {
+        println!(
+            "xtask audit: PASS ({} source files, {} manifests, {}/{} active error codes covered — 0 unsafe, 0 todo!, 0 .unwrap(), 0 fail-open unwrap_or, 0 external deps)",
+            rs_files.len(),
+            manifests.len(),
+            covered_codes.len(),
+            active_error_codes.len()
+        );
+        ExitCode::SUCCESS
+    } else {
+        for v in &violations {
+            eprintln!("xtask audit FAIL: {v}");
+        }
+        eprintln!("xtask audit: {} violation(s) found", violations.len());
+        ExitCode::FAILURE
+    }
+}

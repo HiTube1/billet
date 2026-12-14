@@ -102,22 +102,77 @@ d3=7,8,9
 #[test]
 fn negative_fail_tests_return_exact_diagnostics() {
     let root = workspace_root();
-    let cases = [
-        ("tests/fail/raw_violation.blt", "E0205"),
-        ("tests/fail/circular_data.blt", "E0201"),
-    ];
-    for (rel, code) in cases {
-        let path = root.join(rel);
-        let Ok(out) = Command::new(billet_bin()).arg("check").arg(&path).output() else {
-            panic!("failed to run billet check on {rel}");
+    let fail_dir = root.join("tests/fail");
+    let Ok(entries) = fs::read_dir(&fail_dir) else {
+        panic!("failed to read tests/fail directory");
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("blt"))
+        .collect();
+    paths.sort();
+    assert!(
+        paths.len() >= 25,
+        "expected at least 25 negative tests in tests/fail/, found {}",
+        paths.len()
+    );
+
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            panic!("failed to read {}", path.display());
         };
-        assert!(!out.status.success(), "{rel} should have failed");
+        let expected_code = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("// expect-error:").map(str::trim))
+            .unwrap_or_else(|| {
+                panic!("{} missing `// expect-error: E0xxx` header", path.display())
+            });
+        let Ok(out) = Command::new(billet_bin()).arg("check").arg(&path).output() else {
+            panic!("failed to run billet check on {}", path.display());
+        };
+        assert!(
+            !out.status.success(),
+            "{} should have failed with {expected_code}",
+            path.display()
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains(code),
-            "expected {code} in stderr for {rel}, got:\n{stderr}"
+            stderr.contains(expected_code),
+            "expected {expected_code} in stderr for {}, got:\n{stderr}",
+            path.display()
         );
     }
+}
+
+#[test]
+fn v012_hardening_and_float_xmm_abi_match_o0_and_o2() {
+    for (rel, tag) in [
+        ("tests/pass/v012_hardening.blt", "v012_hard"),
+        ("tests/abi/float_xmm_mixed.blt", "xmm_abi"),
+    ] {
+        let out0 = build_and_run(rel, "-O0", tag);
+        let out2 = build_and_run(rel, "-O2", tag);
+        assert_eq!(out0, out2, "-O0 vs -O2 mismatch for {rel}");
+        assert!(!out0.is_empty(), "{rel} produced empty output");
+    }
+    let out = build_and_run("tests/pass/v012_hardening.blt", "-O2", "v012_hard_chk");
+    assert!(out.contains("ov1=5 ABCDE\n"), "overlap1 failed: {out}");
+    assert!(out.contains("ov2=5 ABCDE\n"), "overlap2 failed: {out}");
+    assert!(
+        out.contains("bool=true,true,false,true,false\n"),
+        "bool norm failed: {out}"
+    );
+    assert!(
+        out.contains("unary=255,-128\n"),
+        "narrow unary failed: {out}"
+    );
+    assert!(
+        out.contains("f2u=0,10000000000000000000,0\n"),
+        "saturating f2u failed: {out}"
+    );
+    let xmm = build_and_run("tests/abi/float_xmm_mixed.blt", "-O2", "xmm_abi_chk");
+    assert_eq!(xmm, "r1=60.0 r2=7.5\n");
 }
 
 #[test]
@@ -248,37 +303,58 @@ fn runtime_traps_emit_descriptive_stderr_and_exit_101() {
         (
             "div_zero",
             "proc div(a: i64, b: i64) : i64 { ret a / b }\nproc main() : i32 { val x = div(10, 0)\n ret i32(x) }\n",
-            "billet runtime trap: integer division or modulo by zero",
+            ":1: integer division or modulo by zero",
         ),
         (
-            "div_overflow",
+            "div_overflow_i64",
             "proc div(a: i64, b: i64) : i64 { ret a / b }\nproc main() : i32 { val m: i64 = -9223372036854775807 - 1\n val x = div(m, -1)\n ret i32(x) }\n",
-            "billet runtime trap: signed integer division overflow (i64::MIN / -1)",
+            ":1: signed integer division overflow",
+        ),
+        (
+            "div_overflow_i8",
+            "proc div8(a: i8, b: i8) : i8 { ret a / b }\nproc main() : i32 { val x = div8(i8(-128), i8(-1))\n ret i32(x) }\n",
+            ":1: signed integer division overflow",
+        ),
+        (
+            "div_overflow_i16",
+            "proc div16(a: i16, b: i16) : i16 { ret a / b }\nproc main() : i32 { val x = div16(i16(-32768), i16(-1))\n ret i32(x) }\n",
+            ":1: signed integer division overflow",
+        ),
+        (
+            "div_overflow_i32",
+            "proc div32(a: i32, b: i32) : i32 { ret a / b }\nproc main() : i32 { val m: i32 = i32(-2147483647) - i32(1)\n val x = div32(m, i32(-1))\n ret x }\n",
+            ":1: signed integer division overflow",
         ),
         (
             "slice_oob",
             "proc get(s: byte[], i: u64) : byte { ret s[i] }\nproc main() : i32 { var b: byte[3] = zero\n val x = get(b, 5)\n ret i32(x) }\n",
-            "billet runtime trap: slice index out of bounds",
+            ":1: slice index out of bounds",
         ),
         (
             "shift_oob_u8",
             "proc sh(a: u8, b: u8) : u8 { ret a << b }\nproc main() : i32 { val x = sh(u8(1), u8(8))\n ret i32(x) }\n",
-            "billet runtime trap: shift count out of range (>= bit width)",
+            ":1: shift count out of range (>= bit width)",
         ),
         (
             "shift_oob_u64",
             "proc sh(a: u64, b: u64) : u64 { ret a >> b }\nproc main() : i32 { val x = sh(u64(1), u64(64))\n ret i32(x) }\n",
-            "billet runtime trap: shift count out of range (>= bit width)",
+            ":1: shift count out of range (>= bit width)",
         ),
     ];
 
-    for (tag, src, expected_msg) in cases {
-        let (code, _stdout, stderr) = compile_and_run_inline(src, "-O0", tag);
-        assert_eq!(code, Some(101), "{tag} should trap with exit code 101");
-        assert!(
-            stderr.contains(expected_msg),
-            "{tag} stderr mismatch: expected `{expected_msg}`, got `{stderr}`"
-        );
+    for (tag, src, expected_suffix) in cases {
+        for opt_flag in ["-O0", "-O2"] {
+            let (code, _stdout, stderr) = compile_and_run_inline(src, opt_flag, tag);
+            assert_eq!(
+                code,
+                Some(101),
+                "{tag} ({opt_flag}) should trap with exit code 101"
+            );
+            assert!(
+                stderr.contains("billet runtime trap at ") && stderr.contains(expected_suffix),
+                "{tag} ({opt_flag}) stderr mismatch: expected `billet runtime trap at ...{expected_suffix}`, got `{stderr}`"
+            );
+        }
     }
 }
 

@@ -1,0 +1,7 @@
+// expect-error: E0215
+proc f(x: i32?) : i32 {
+    ret i32(0)
+}
+proc main() : i32 {
+    ret i32(0)
+}

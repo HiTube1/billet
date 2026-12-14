@@ -1,0 +1,10 @@
+// expect-error: E0209
+proc helper() : i32!i32 {
+    at_ret {
+        trap i32(1)
+    }
+    ret i32(0)
+}
+proc main() : i32 {
+    ret helper() catch e { e }
+}

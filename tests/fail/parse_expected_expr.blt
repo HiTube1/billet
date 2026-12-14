@@ -1,0 +1,5 @@
+// expect-error: E0111
+proc main() : i32 {
+    val x: i32 =
+    ret i32(0)
+}

@@ -1,0 +1,5 @@
+// expect-error: E0200
+inc foo.bar
+proc main() : i32 {
+    ret i32(0)
+}

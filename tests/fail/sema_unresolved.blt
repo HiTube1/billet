@@ -1,0 +1,4 @@
+// expect-error: E0206
+proc main() : i32 {
+    ret unknown_var
+}

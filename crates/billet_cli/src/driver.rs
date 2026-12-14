@@ -16,6 +16,16 @@ pub struct EmitFlags {
     pub asm: bool,
 }
 
+fn write_stdout_safe(text: &str) {
+    use std::io::{self, Write as _};
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+    }
+}
+
 fn format_tokens(ts: &TokenStream, interner: &StringInterner) -> String {
     let mut out = String::new();
     for (idx, tok) in ts.tokens.iter().enumerate() {
@@ -58,11 +68,14 @@ pub fn check_bytes_with_emit(
     let mut diags = DiagBag::new();
     let ts = lex(fid, src, &mut interner, &mut diags);
     if emit.tokens {
-        print!("=== TOKENS ===\n{}", format_tokens(&ts, &interner));
+        write_stdout_safe(&format!(
+            "=== TOKENS ===\n{}",
+            format_tokens(&ts, &interner)
+        ));
     }
     let ast = parse(&ts, &interner, &mut diags);
     if emit.ast {
-        println!("=== AST ===\n{ast:#?}");
+        write_stdout_safe(&format!("=== AST ===\n{ast:#?}\n"));
     }
     if diags.has_errors() {
         return Err(diags.render(&sm));
@@ -72,7 +85,7 @@ pub fn check_bytes_with_emit(
         return Err(diags.render(&sm));
     }
     if emit.ir || emit.asm {
-        let ir = lower::lower(&ast, &typed, &interner);
+        let ir = lower::lower_with_sources(&ast, &typed, &interner, Some(&sm));
         let verified = verify::verify_ir(ir).map_err(|e| {
             format!(
                 "internal IR verification error in `{}`: {}",
@@ -86,17 +99,17 @@ pub fn check_bytes_with_emit(
             )
         })?;
         if emit.ir {
-            print!(
+            write_stdout_safe(&format!(
                 "=== IR ===\n{}",
                 billet_ir::fmt_ir::format_ir(opt_ir.module())
-            );
+            ));
         }
         if emit.asm {
             let obj = billet_codegen_x64::compile(&opt_ir, target)?;
-            print!(
+            write_stdout_safe(&format!(
                 "=== ASM ===\n{}",
                 billet_codegen_x64::fmt_asm::format_asm(&obj)
-            );
+            ));
         }
     }
     Ok(())
@@ -118,11 +131,14 @@ pub fn compile_bytes_with_emit(
 
     let ts = lex(fid, src, &mut interner, &mut diags);
     if emit.tokens {
-        print!("=== TOKENS ===\n{}", format_tokens(&ts, &interner));
+        write_stdout_safe(&format!(
+            "=== TOKENS ===\n{}",
+            format_tokens(&ts, &interner)
+        ));
     }
     let ast = parse(&ts, &interner, &mut diags);
     if emit.ast {
-        println!("=== AST ===\n{ast:#?}");
+        write_stdout_safe(&format!("=== AST ===\n{ast:#?}\n"));
     }
     if diags.has_errors() {
         return Err(diags.render(&sm));
@@ -132,7 +148,7 @@ pub fn compile_bytes_with_emit(
         return Err(diags.render(&sm));
     }
 
-    let ir = lower::lower(&ast, &typed, &interner);
+    let ir = lower::lower_with_sources(&ast, &typed, &interner, Some(&sm));
     let verified = verify::verify_ir(ir).map_err(|e| {
         format!(
             "internal IR verification error in `{}`: {}",
@@ -146,18 +162,18 @@ pub fn compile_bytes_with_emit(
         )
     })?;
     if emit.ir {
-        print!(
+        write_stdout_safe(&format!(
             "=== IR ===\n{}",
             billet_ir::fmt_ir::format_ir(opt_ir.module())
-        );
+        ));
     }
 
     let obj = billet_codegen_x64::compile(&opt_ir, target)?;
     if emit.asm {
-        print!(
+        write_stdout_safe(&format!(
             "=== ASM ===\n{}",
             billet_codegen_x64::fmt_asm::format_asm(&obj)
-        );
+        ));
     }
     link(&obj).map_err(|e| format!("linker error: {e}"))
 }

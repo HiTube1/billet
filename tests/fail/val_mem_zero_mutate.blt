@@ -1,0 +1,7 @@
+// expect-error: E0212
+inc sys.mem
+proc main() : i32 {
+    val buf: byte[8] = zero
+    mem.zero(buf)
+    ret i32(0)
+}

@@ -4,17 +4,27 @@ mod intrinsics;
 mod stmt;
 
 use crate::{
-    BlockId, IrBinOp, IrBlock, IrFunc, IrInst, IrModule, IrOp, IrParam, SlotId, StackSlot,
-    Terminator, VReg,
+    BlockId, IrBinOp, IrBlock, IrFunc, IrInst, IrModule, IrOp, IrParam, RodataId, SlotId,
+    StackSlot, Terminator, VReg,
 };
 use billet_ast::{AstModule, AtRetBody, ExprId};
 use billet_sema::ty::{AbiClass, LocalId, PassMode, TyId};
 use billet_sema::{TypedModule, TypedProc};
-use billet_span::StringInterner;
+use billet_span::{SourceMap, Span, StringInterner};
 use std::collections::HashMap;
 
 pub fn lower(ast: &AstModule, typed: &TypedModule, interner: &StringInterner) -> IrModule {
+    lower_with_sources(ast, typed, interner, None)
+}
+
+pub fn lower_with_sources(
+    ast: &AstModule,
+    typed: &TypedModule,
+    interner: &StringInterner,
+    sources: Option<&SourceMap>,
+) -> IrModule {
     let mut rodata = Vec::new();
+    let mut trap_loc_cache: HashMap<String, RodataId> = HashMap::new();
     let mut funcs = Vec::with_capacity(typed.procs.len());
     let mut entry_proc = None;
 
@@ -23,7 +33,15 @@ pub fn lower(ast: &AstModule, typed: &TypedModule, interner: &StringInterner) ->
         if name == "main" {
             entry_proc = Some(tproc.sig.id);
         }
-        let f = lower_proc(ast, typed, tproc, &name, &mut rodata);
+        let f = lower_proc(
+            ast,
+            typed,
+            tproc,
+            &name,
+            &mut rodata,
+            sources,
+            &mut trap_loc_cache,
+        );
         funcs.push(f);
     }
 
@@ -45,6 +63,9 @@ struct FnLowerer<'a> {
     typed: &'a TypedModule,
     tproc: &'a TypedProc,
     rodata: &'a mut Vec<Vec<u8>>,
+    sources: Option<&'a SourceMap>,
+    trap_loc_cache: &'a mut HashMap<String, RodataId>,
+    cur_trap_loc: Option<RodataId>,
     params: Vec<IrParam>,
     has_sret: bool,
     sret_vreg: Option<VReg>,
@@ -68,6 +89,8 @@ fn lower_proc(
     tproc: &TypedProc,
     name: &str,
     rodata: &mut Vec<Vec<u8>>,
+    sources: Option<&SourceMap>,
+    trap_loc_cache: &mut HashMap<String, RodataId>,
 ) -> IrFunc {
     let ret_ty = tproc.sig.ret_ty;
     let ret_abi = typed.types.abi_of(ret_ty);
@@ -79,6 +102,9 @@ fn lower_proc(
         typed,
         tproc,
         rodata,
+        sources,
+        trap_loc_cache,
+        cur_trap_loc: None,
         params: Vec::new(),
         has_sret,
         sret_vreg: None,
@@ -233,12 +259,42 @@ impl<'a> FnLowerer<'a> {
         self.terminated = false;
     }
 
+    fn resolve_trap_loc(&mut self, span: Span) -> Option<RodataId> {
+        let sm = self.sources?;
+        let file = sm.get(span.file)?;
+        let (line, _) = file.line_col(span.start);
+        let base = file.name.rsplit(['/', '\\']).next().unwrap_or(&file.name);
+        let loc_str = format!("{base}:{line}");
+        if let Some(&id) = self.trap_loc_cache.get(&loc_str) {
+            return Some(id);
+        }
+        let id = RodataId::from_index(self.rodata.len())?;
+        self.rodata.push(loc_str.as_bytes().to_vec());
+        self.trap_loc_cache.insert(loc_str, id);
+        Some(id)
+    }
+
     fn emit(&mut self, dst: Option<VReg>, op: IrOp) {
         if self.terminated {
             return;
         }
+        let trap_loc = match op {
+            IrOp::BoundsCheck { .. }
+            | IrOp::BinOp {
+                op:
+                    IrBinOp::SDiv
+                    | IrBinOp::UDiv
+                    | IrBinOp::SMod
+                    | IrBinOp::UMod
+                    | IrBinOp::Shl
+                    | IrBinOp::AShr
+                    | IrBinOp::LShr,
+                ..
+            } => self.cur_trap_loc,
+            _ => None,
+        };
         if let Some(bb) = self.blocks.get_mut(self.cur_bb) {
-            bb.insts.push(IrInst { dst, op });
+            bb.insts.push(IrInst { dst, op, trap_loc });
         }
     }
 

@@ -1,0 +1,5 @@
+// expect-error: E0110
+proc main() : i32 {
+    var a: i32[abc] = zero
+    ret i32(0)
+}

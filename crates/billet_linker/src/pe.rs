@@ -104,8 +104,8 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
 
         // Hint/Name entries + DLL name strings, patching ILT/IAT and IDT
         for (idx, (dll, funcs)) in dll_list.iter().enumerate() {
-            let ilt_off = dll_ilt_offs.get(idx).copied().unwrap_or(0);
-            let iat_off = dll_iat_offs.get(idx).copied().unwrap_or(0);
+            let ilt_off = *dll_ilt_offs.get(idx).ok_or(LinkError::ImageOverflow)?;
+            let iat_off = *dll_iat_offs.get(idx).ok_or(LinkError::ImageOverflow)?;
 
             for (fidx, func) in funcs.iter().enumerate() {
                 if !rdata.len().is_multiple_of(2) {

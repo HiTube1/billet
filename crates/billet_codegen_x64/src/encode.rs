@@ -146,6 +146,10 @@ impl Encoder {
         self.emit_u8(0xFC);
     }
 
+    pub fn std(&mut self) {
+        self.emit_u8(0xFD);
+    }
+
     pub fn ud2(&mut self) {
         self.emit_u8(0x0F);
         self.emit_u8(0x0B);

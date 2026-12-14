@@ -38,12 +38,19 @@ fn opt_func(func: &mut IrFunc) {
                         }
                     }
                 }
-                IrOp::Unary { op, src } => {
+                IrOp::Unary {
+                    op,
+                    src,
+                    width,
+                    signed,
+                } => {
                     if let (Some(d), Some(&c)) = (inst.dst, consts.get(&src)) {
                         let folded = match op {
-                            IrUnaryOp::Neg => Some(c.wrapping_neg()),
+                            IrUnaryOp::Neg => {
+                                Some(normalize_int_width(c.wrapping_neg(), width, signed))
+                            }
                             IrUnaryOp::Not => Some(i64::from(c == 0)),
-                            IrUnaryOp::BitNot => Some(!c),
+                            IrUnaryOp::BitNot => Some(normalize_int_width(!c, width, signed)),
                             IrUnaryOp::F32Neg => Some(c ^ 0x8000_0000_i64),
                             IrUnaryOp::F64Neg => Some(c ^ i64::MIN),
                         };
@@ -153,21 +160,31 @@ fn normalize_int_width(val: i64, width: u8, signed: bool) -> i64 {
     }
 }
 
+fn signed_min_for_width(width: u8) -> i64 {
+    match width {
+        1 => i64::from(i8::MIN),
+        2 => i64::from(i16::MIN),
+        4 => i64::from(i32::MIN),
+        _ => i64::MIN,
+    }
+}
+
 fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
     let bit_width = u32::from(width).saturating_mul(8);
+    let smin = signed_min_for_width(width);
     match op {
         IrBinOp::Add => Some(a.wrapping_add(b)),
         IrBinOp::Sub => Some(a.wrapping_sub(b)),
         IrBinOp::Mul => Some(a.wrapping_mul(b)),
         IrBinOp::SDiv => {
-            if b == 0 || (a == i64::MIN && b == -1) {
+            if b == 0 || (a == smin && b == -1) {
                 None
             } else {
                 Some(a / b)
             }
         }
         IrBinOp::SMod => {
-            if b == 0 || (a == i64::MIN && b == -1) {
+            if b == 0 || (a == smin && b == -1) {
                 None
             } else {
                 Some(a % b)

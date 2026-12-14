@@ -1,7 +1,7 @@
 use crate::scope::LocalBinding;
 use crate::ty::{Ty, TyId};
 use crate::{Resolution, Sema, SysIntrinsic};
-use billet_ast::{BinaryOp, Expr, ExprId, UnaryOp};
+use billet_ast::{BinaryOp, CmpArmBody, Expr, ExprId, Stmt, UnaryOp};
 use billet_span::{Span, SymId};
 use std::collections::HashSet;
 
@@ -222,8 +222,15 @@ impl<'a> Sema<'a> {
         match op {
             UnaryOp::Neg => {
                 let t = self.check_expr(operand, expected);
-                if !self.types.is_int(t) && !self.types.is_float(t) && t != self.types.ty_error {
-                    self.error("E0207", span, "unary `-` requires numeric operand");
+                if !self.types.is_signed_int(t)
+                    && !self.types.is_float(t)
+                    && t != self.types.ty_error
+                {
+                    self.error(
+                        "E0207",
+                        span,
+                        "unary `-` requires signed integer or float operand",
+                    );
                 }
                 t
             }
@@ -243,6 +250,13 @@ impl<'a> Sema<'a> {
             }
             UnaryOp::AddrOf => {
                 let t = self.check_expr(operand, None);
+                if t != self.types.ty_error && !self.is_lvalue(operand) {
+                    self.error(
+                        "E0218",
+                        span,
+                        "cannot take address of non-lvalue expression",
+                    );
+                }
                 self.types.intern(Ty::Ptr(t))
             }
             UnaryOp::Deref => {
@@ -285,16 +299,39 @@ impl<'a> Sema<'a> {
                 }
                 self.types.ty_bool
             }
-            BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge => {
+            BinaryOp::Eq | BinaryOp::Ne => {
                 let lt = self.check_expr(lhs, None);
                 let rt = self.check_expr(rhs, Some(lt));
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "comparison operand types do not match");
+                } else if lt != self.types.ty_error && !self.types.is_equatable(lt) {
+                    if matches!(self.types.get(lt), Ty::Slice(e) if e == self.types.ty_u8) {
+                        self.error(
+                            "E0207",
+                            span,
+                            "cannot compare `byte[]` slices with `==`/`!=`; use `mem.eq(a, b)`",
+                        );
+                    } else {
+                        self.error(
+                            "E0207",
+                            span,
+                            "equality comparison requires scalar operands (int, float, bool, flag, ptr)",
+                        );
+                    }
+                }
+                self.types.ty_bool
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let lt = self.check_expr(lhs, None);
+                let rt = self.check_expr(rhs, Some(lt));
+                if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                    self.error("E0207", span, "comparison operand types do not match");
+                } else if lt != self.types.ty_error && !self.types.is_ordered(lt) {
+                    self.error(
+                        "E0207",
+                        span,
+                        "ordering comparison `<, <=, >, >=` requires numeric operands",
+                    );
                 }
                 self.types.ty_bool
             }
@@ -321,12 +358,30 @@ impl<'a> Sema<'a> {
                         span,
                         "binary arithmetic operand types do not match",
                     );
+                } else if lt != self.types.ty_error && !self.types.is_numeric(lt) {
+                    self.error(
+                        "E0207",
+                        span,
+                        "binary arithmetic operator requires numeric operands",
+                    );
                 }
                 lt
             }
-            BinaryOp::Mul
-            | BinaryOp::Div
-            | BinaryOp::Rem
+            BinaryOp::Mul | BinaryOp::Div => {
+                let lt = self.check_expr(lhs, expected);
+                let rt = self.check_expr(rhs, Some(lt));
+                if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                    self.error("E0207", span, "binary operand types do not match");
+                } else if lt != self.types.ty_error && !self.types.is_numeric(lt) {
+                    self.error(
+                        "E0207",
+                        span,
+                        "binary arithmetic operator requires numeric operands",
+                    );
+                }
+                lt
+            }
+            BinaryOp::Rem
             | BinaryOp::BitAnd
             | BinaryOp::BitOr
             | BinaryOp::BitXor
@@ -336,17 +391,7 @@ impl<'a> Sema<'a> {
                 let rt = self.check_expr(rhs, Some(lt));
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "binary operand types do not match");
-                }
-                if matches!(
-                    op,
-                    BinaryOp::Rem
-                        | BinaryOp::BitAnd
-                        | BinaryOp::BitOr
-                        | BinaryOp::BitXor
-                        | BinaryOp::Shl
-                        | BinaryOp::Shr
-                ) && matches!(self.types.get(lt), Ty::Float(_))
-                {
+                } else if lt != self.types.ty_error && !self.types.is_int(lt) {
                     self.error(
                         "E0207",
                         span,
@@ -504,6 +549,13 @@ impl<'a> Sema<'a> {
             SysIntrinsic::IoOut | SysIntrinsic::IoErr => {
                 for &arg in args {
                     let aty = self.check_expr(arg, None);
+                    if aty != self.types.ty_error && !self.types.is_printable(aty) {
+                        self.error(
+                            "E0207",
+                            span,
+                            "argument is not printable with `io.out`/`io.err` (only primitives, flags, `byte[]`, and `byte[N]` are allowed)",
+                        );
+                    }
                     if matches!(self.types.get(aty), Ty::Array { elem, .. } if elem == self.types.ty_u8)
                     {
                         self.coerce_array_to_slice.insert(arg);
@@ -518,6 +570,7 @@ impl<'a> Sema<'a> {
                 if let Some(&arg) = args.first() {
                     let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
                     self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                    self.check_mutable_slice_dst(arg, span);
                 }
                 self.types.ty_u64
             }
@@ -528,6 +581,7 @@ impl<'a> Sema<'a> {
                 if let Some(&arg) = args.first() {
                     let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
                     self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                    self.check_mutable_slice_dst(arg, span);
                 }
                 self.types.ty_void
             }
@@ -535,9 +589,12 @@ impl<'a> Sema<'a> {
                 if args.len() != 2 {
                     self.error("E0207", span, "`mem.copy` expects 2 `byte[]` arguments");
                 }
-                for &arg in args.iter().take(2) {
+                for (idx, &arg) in args.iter().take(2).enumerate() {
                     let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
                     self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                    if idx == 0 {
+                        self.check_mutable_slice_dst(arg, span);
+                    }
                 }
                 self.types.ty_u64
             }
@@ -586,7 +643,17 @@ impl<'a> Sema<'a> {
             if let Some(fl) = dinfo.fields.iter().find(|fl| fl.name == fname) {
                 let ety = self.check_expr(fexpr, Some(fl.ty));
                 self.check_assignable(fl.ty, ety, fexpr, fspan);
-                provided.insert(fname);
+                if !provided.insert(fname) {
+                    self.error(
+                        "E0202",
+                        fspan,
+                        format!(
+                            "duplicate field `{}` in `{}` struct literal",
+                            self.interner.resolve(fname),
+                            self.interner.resolve(name)
+                        ),
+                    );
+                }
             } else {
                 self.error(
                     "E0206",
@@ -655,5 +722,129 @@ impl<'a> Sema<'a> {
             span,
             "type mismatch: explicit cast required (implicit narrowing or conversion is forbidden)",
         );
+    }
+
+    pub(super) fn is_lvalue(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(_) => matches!(self.resolutions.get(&expr_id), Some(Resolution::Local(_))),
+            Expr::Field { base, .. } => {
+                let bty = self
+                    .expr_types
+                    .get(base.index())
+                    .copied()
+                    .unwrap_or(self.types.ty_error);
+                matches!(self.types.get(bty), Ty::Data(_)) && self.is_lvalue(*base)
+            }
+            Expr::Index { base, .. } => {
+                let bty = self
+                    .expr_types
+                    .get(base.index())
+                    .copied()
+                    .unwrap_or(self.types.ty_error);
+                matches!(self.types.get(bty), Ty::Slice(_) | Ty::Ptr(_)) || self.is_lvalue(*base)
+            }
+            Expr::Unary {
+                op: UnaryOp::Deref, ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_mutable_slice_dst(&mut self, arg: ExprId, span: Span) {
+        if self.expr_is_ro_slice(arg) {
+            self.error(
+                "E0217",
+                span,
+                "cannot pass read-only slice (string literal in .rdata) to mutating intrinsic",
+            );
+            return;
+        }
+        self.check_lvalue_mutable(arg, span);
+    }
+
+    pub(super) fn expr_is_ro_slice(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::StrLit(_) => true,
+            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
+                Some(Resolution::Local(lid)) => self.cur_local_ro_slice.contains(lid),
+                _ => false,
+            },
+            Expr::Field { base, .. } => self.expr_is_ro_slice(*base),
+            Expr::Catch { expr, handler, .. } => {
+                self.expr_is_ro_slice(*expr)
+                    || self
+                        .block_tail_expr(*handler)
+                        .is_some_and(|e| self.expr_is_ro_slice(e))
+            }
+            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
+                CmpArmBody::Expr(e) => self.expr_is_ro_slice(e),
+                CmpArmBody::Block(b) => self
+                    .block_tail_expr(b)
+                    .is_some_and(|e| self.expr_is_ro_slice(e)),
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn expr_is_stack_derived(&self, expr_id: ExprId) -> bool {
+        if self.coerce_array_to_slice.contains(&expr_id) {
+            return true;
+        }
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
+                Some(Resolution::Local(lid)) => self.cur_local_stack_derived.contains(lid),
+                _ => false,
+            },
+            Expr::Unary {
+                op: UnaryOp::AddrOf,
+                operand,
+            } => self.expr_roots_in_local(*operand),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .any(|&(_, fe, _)| self.expr_is_stack_derived(fe)),
+            Expr::Field { base, .. } => self.expr_is_stack_derived(*base),
+            Expr::Catch { expr, handler, .. } => {
+                self.expr_is_stack_derived(*expr)
+                    || self
+                        .block_tail_expr(*handler)
+                        .is_some_and(|e| self.expr_is_stack_derived(e))
+            }
+            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
+                CmpArmBody::Expr(e) => self.expr_is_stack_derived(e),
+                CmpArmBody::Block(b) => self
+                    .block_tail_expr(b)
+                    .is_some_and(|e| self.expr_is_stack_derived(e)),
+            }),
+            _ => false,
+        }
+    }
+
+    fn expr_roots_in_local(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(_) => matches!(self.resolutions.get(&expr_id), Some(Resolution::Local(_))),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_roots_in_local(*base),
+            _ => false,
+        }
+    }
+
+    fn block_tail_expr(&self, blk_id: billet_ast::BlockId) -> Option<ExprId> {
+        let blk = self.ast.block(blk_id)?;
+        let last = *blk.stmts.last()?;
+        match self.ast.stmt(last)? {
+            Stmt::Expr(e) => Some(*e),
+            _ => None,
+        }
     }
 }

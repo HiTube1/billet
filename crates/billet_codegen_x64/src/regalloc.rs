@@ -8,7 +8,7 @@ pub const ALLOC_REGS: [Reg; 5] = [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Location {
     Reg(Reg),
-    Spill(i32), // offset relative to RBP (negative)
+    Spill(i32), // offset relative to RBP (positive)
 }
 
 #[derive(Clone, Debug)]
@@ -26,7 +26,7 @@ struct LiveInterval {
 }
 
 /// Poletto & Sarkar Linear Scan register allocator over `ALLOC_REGS`.
-pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResult {
+pub fn allocate_regs(func: &IrFunc, spill_base_pos_offset: i32) -> RegAllocResult {
     let mut intervals: BTreeMap<VReg, (usize, usize)> = BTreeMap::new();
     let mut touch = |v: VReg, pos: usize| {
         intervals
@@ -189,8 +189,8 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
             let spill_here = active
                 .last()
                 .is_none_or(|&(last_iv, _)| last_iv.end <= iv.end);
-            spill_count += 1;
-            let disp = spill_base_neg_offset - spill_count * 8;
+            let disp = spill_base_pos_offset.saturating_add(spill_count.saturating_mul(8));
+            spill_count = spill_count.saturating_add(1);
             if spill_here {
                 locations.insert(iv.vreg, Location::Spill(disp));
             } else if let Some((victim_iv, reg)) = active.pop() {
@@ -210,7 +210,7 @@ pub fn allocate_regs(func: &IrFunc, spill_base_neg_offset: i32) -> RegAllocResul
     RegAllocResult {
         locations,
         used_callee_regs,
-        spill_bytes: u64::try_from(spill_count).unwrap_or(0).saturating_mul(8),
+        spill_bytes: u64::from(spill_count.unsigned_abs()).saturating_mul(8),
     }
 }
 
@@ -246,6 +246,7 @@ mod tests {
                     insts: vec![IrInst {
                         dst: Some(v_inv),
                         op: IrOp::ConstInt(42),
+                        trap_loc: None,
                     }],
                     term: Terminator::Jump {
                         target: b(1),
@@ -265,23 +266,28 @@ mod tests {
                                 rhs: v_inv,
                                 width: 8,
                             },
+                            trap_loc: None,
                         },
                         // Create register pressure AFTER last textual use of v_inv inside loop
                         IrInst {
                             dst: Some(v_b),
                             op: IrOp::ConstInt(1),
+                            trap_loc: None,
                         },
                         IrInst {
                             dst: Some(v_c),
                             op: IrOp::ConstInt(2),
+                            trap_loc: None,
                         },
                         IrInst {
                             dst: Some(v_d),
                             op: IrOp::ConstInt(3),
+                            trap_loc: None,
                         },
                         IrInst {
                             dst: Some(v_e),
                             op: IrOp::ConstInt(4),
+                            trap_loc: None,
                         },
                         IrInst {
                             dst: Some(v_cond),
@@ -291,10 +297,12 @@ mod tests {
                                 rhs: v_c,
                                 width: 8,
                             },
+                            trap_loc: None,
                         },
                         IrInst {
                             dst: None,
                             op: IrOp::BoundsCheck { idx: v_d, len: v_e },
+                            trap_loc: None,
                         },
                     ],
                     term: Terminator::Branch {
@@ -316,7 +324,7 @@ mod tests {
             next_vreg: 7,
         };
 
-        let res = allocate_regs(&func, -64);
+        let res = allocate_regs(&func, 64);
         let inv_loc = res.locations.get(&v_inv).copied();
         assert!(inv_loc.is_some());
         // v_inv must NOT share a register with any VReg live later in the loop body!

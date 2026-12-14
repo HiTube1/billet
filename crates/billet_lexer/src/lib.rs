@@ -436,7 +436,14 @@ impl<'a> Lexer<'a> {
                 }
                 b'"' => {
                     self.pos += 1;
-                    let idx = u32::try_from(self.str_lits.len()).unwrap_or(u32::MAX);
+                    let Ok(idx) = u32::try_from(self.str_lits.len()) else {
+                        diags.push(Diagnostic::error(
+                            "E0010",
+                            self.span(start, self.pos),
+                            "string literal table overflow",
+                        ));
+                        return;
+                    };
                     self.str_lits.push(out);
                     self.push_tok(TokenKind::StrLit, start, self.pos, idx);
                     return;
@@ -473,8 +480,8 @@ impl<'a> Lexer<'a> {
         let byte_val = match self.peek() {
             Some(b'\\') => {
                 let bytes = self.lex_escape(diags).unwrap_or_default();
-                if bytes.len() == 1 {
-                    bytes.first().copied().unwrap_or(0)
+                if let [single] = bytes.as_slice() {
+                    *single
                 } else {
                     diags.push(Diagnostic::error(
                         "E0007",
@@ -597,7 +604,14 @@ impl<'a> Lexer<'a> {
                 .collect();
             match cleaned.parse::<f64>() {
                 Ok(v) if v.is_finite() => {
-                    let idx = u32::try_from(self.float_lits.len()).unwrap_or(u32::MAX);
+                    let Ok(idx) = u32::try_from(self.float_lits.len()) else {
+                        diags.push(Diagnostic::error(
+                            "E0010",
+                            self.span(start, self.pos),
+                            "float literal table overflow",
+                        ));
+                        return;
+                    };
                     self.float_lits.push(v);
                     self.push_tok(TokenKind::FloatLit, start, self.pos, idx);
                 }
@@ -615,7 +629,14 @@ impl<'a> Lexer<'a> {
         let raw = self.src.get(start..self.pos).unwrap_or(&[]);
         match parse_radix_u64(raw, 10) {
             Ok(v) => {
-                let idx = u32::try_from(self.int_lits.len()).unwrap_or(u32::MAX);
+                let Ok(idx) = u32::try_from(self.int_lits.len()) else {
+                    diags.push(Diagnostic::error(
+                        "E0010",
+                        self.span(start, self.pos),
+                        "integer literal table overflow",
+                    ));
+                    return;
+                };
                 self.int_lits.push(v);
                 self.push_tok(TokenKind::IntLit, start, self.pos, idx);
             }
@@ -694,7 +715,12 @@ impl<'a> Lexer<'a> {
             _ => None,
         };
         if let Some(kind) = kw {
-            self.push_tok(kind, start, self.pos, 0);
+            let payload = if kind == TokenKind::Zero {
+                interner.intern(text).map_or(0, SymId::raw)
+            } else {
+                0
+            };
+            self.push_tok(kind, start, self.pos, payload);
         } else if let Some(sym) = interner.intern(text) {
             self.push_tok(TokenKind::Ident, start, self.pos, sym.raw());
         } else {

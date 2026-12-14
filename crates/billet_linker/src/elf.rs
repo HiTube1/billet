@@ -89,7 +89,7 @@ pub fn link_elf(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     write_u32(&mut image, 48, 0); // e_flags
     write_u16(&mut image, 52, 64); // e_ehsize
     write_u16(&mut image, 54, 56); // e_phentsize
-    write_u16(&mut image, 56, 2); // e_phnum
+    write_u16(&mut image, 56, 3); // e_phnum (PT_LOAD .text, PT_LOAD .rodata, PT_GNU_STACK)
     write_u16(&mut image, 58, 0); // e_shentsize
     write_u16(&mut image, 60, 0); // e_shnum
     write_u16(&mut image, 62, 0); // e_shstrndx
@@ -98,11 +98,17 @@ pub fn link_elf(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     let text_flags: u32 = 5;
     // Program Header 1: PT_LOAD (.rodata, PF_R = 4)
     let rodata_flags: u32 = 4;
-    // Strict W^X security invariant: no PT_LOAD segment may be both writable (PF_W=2) and executable (PF_X=1).
+    // Program Header 2: PT_GNU_STACK (non-executable stack: PF_R | PF_W = 6)
+    const PT_GNU_STACK: u32 = 0x6474_E551;
+    let stack_flags: u32 = 6;
+    // Strict W^X security invariant: no segment may be both writable (PF_W=2) and executable (PF_X=1).
     const PF_WX: u32 = 2 | 1;
-    if (text_flags & PF_WX) == PF_WX || (rodata_flags & PF_WX) == PF_WX {
+    if (text_flags & PF_WX) == PF_WX
+        || (rodata_flags & PF_WX) == PF_WX
+        || (stack_flags & PF_WX) == PF_WX
+    {
         return Err(LinkError::UnsupportedReloc(
-            "ELF64 W^X violation: RWX PT_LOAD segment forbidden".into(),
+            "ELF64 W^X violation: RWX segment forbidden".into(),
         ));
     }
 
@@ -127,6 +133,17 @@ pub fn link_elf(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         rodata_len,
         rodata_len,
         PAGE_SIZE,
+    );
+    write_phdr(
+        &mut image,
+        64 + 56 * 2,
+        PT_GNU_STACK,
+        stack_flags,
+        0,
+        0,
+        0,
+        0,
+        16,
     );
 
     // Copy .text and .rodata

@@ -1,4 +1,4 @@
-// tests/fail/raw_violation.blt
+// expect-error: E0205
 proc main() : i32 {
     var x: u32 = 1
     val p: u32* = &x

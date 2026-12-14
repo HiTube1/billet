@@ -38,7 +38,18 @@ impl<'a> Sema<'a> {
                 continue;
             };
             let mut seen = HashSet::new();
-            let mut variants = Vec::with_capacity(f.variants.len());
+            let mut variants = Vec::with_capacity(f.variants.len().min(65_536));
+            if f.variants.len() > 65_536 {
+                self.error(
+                    "E0221",
+                    f.span,
+                    format!(
+                        "flag `{}` has {} variants; maximum supported is 65536",
+                        self.interner.resolve(f.name),
+                        f.variants.len()
+                    ),
+                );
+            }
             for (i, v) in f.variants.iter().enumerate() {
                 if !seen.insert(v.name) {
                     self.error(
@@ -48,7 +59,9 @@ impl<'a> Sema<'a> {
                     );
                     continue;
                 }
-                let tag = u16::try_from(i).unwrap_or(u16::MAX);
+                let Ok(tag) = u16::try_from(i) else {
+                    break;
+                };
                 variants.push((v.name, tag, v.span));
             }
             let width = if variants.len() <= 256 { 1 } else { 2 };
@@ -101,7 +114,19 @@ impl<'a> Sema<'a> {
                 );
             }
             let mut params = Vec::with_capacity(p.params.len());
+            let mut seen_params = HashSet::new();
             for param in &p.params {
+                if !seen_params.insert(param.name) {
+                    self.error(
+                        "E0202",
+                        param.span,
+                        format!(
+                            "duplicate parameter `{}` in procedure `{}`",
+                            self.interner.resolve(param.name),
+                            self.interner.resolve(p.name)
+                        ),
+                    );
+                }
                 let pty = self.resolve_type(param.ty);
                 params.push((param.name, pty));
             }
@@ -109,6 +134,18 @@ impl<'a> Sema<'a> {
                 Some(rt) => self.resolve_type(rt),
                 None => self.types.ty_void,
             };
+            if self.interner.resolve(p.name) == "main" {
+                let valid_ret = ret_ty == self.types.ty_i32
+                    || ret_ty == self.types.ty_void
+                    || ret_ty == self.types.ty_error;
+                if !params.is_empty() || !valid_ret {
+                    self.error(
+                        "E0220",
+                        p.span,
+                        "`main` procedure must take 0 parameters and return `i32` or `void`",
+                    );
+                }
+            }
             self.proc_by_name.insert(p.name, id);
             self.proc_sigs.push(ProcSig {
                 id,
@@ -153,6 +190,14 @@ impl<'a> Sema<'a> {
             }
             TypeNode::Array { elem, len } => {
                 let t = self.resolve_type(elem);
+                let elem_size = self.types.abi_of(t).size();
+                if elem_size
+                    .checked_mul(len)
+                    .is_none_or(|sz| sz > (1u64 << 30))
+                {
+                    self.error("E0203", span, "array size overflow (exceeds 1 GiB limit)");
+                    return self.types.ty_error;
+                }
                 self.types.intern(Ty::Array { elem: t, len })
             }
             TypeNode::Slice(elem) => {

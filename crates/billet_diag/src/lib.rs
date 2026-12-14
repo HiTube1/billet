@@ -108,9 +108,7 @@ impl DiagBag {
                 let line_text = String::from_utf8_lossy(file.line_bytes(line));
                 let _ = writeln!(out, "  | {line_text}");
                 let indent = usize::try_from(col.saturating_sub(1)).unwrap_or(0);
-                let width =
-                    usize::try_from(diag.span.end.saturating_sub(diag.span.start).clamp(1, 64))
-                        .unwrap_or(1);
+                let width = file.span_char_width(diag.span.start, diag.span.end);
                 let _ = writeln!(out, "  | {}{}", " ".repeat(indent), "^".repeat(width));
             } else {
                 let _ = writeln!(out, "{}[{}]: {}", sev, diag.code, diag.message);
@@ -120,5 +118,33 @@ impl DiagBag {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_utf8_cyrillic_column_and_caret_alignment() {
+        let src = "// привет мир\nval привет = x\n";
+        let mut sm = SourceMap::new();
+        let Some(fid) = sm.add_file("cyr.blt", src.as_bytes().to_vec()) else {
+            panic!("add_file failed");
+        };
+        let Some(x_pos) = src.rfind('x') else {
+            panic!("missing x");
+        };
+        let x_u32 = u32::try_from(x_pos).unwrap_or(0);
+        let mut bag = DiagBag::new();
+        bag.push(Diagnostic::error(
+            "E0200",
+            Span::new(fid, x_u32, x_u32 + 1),
+            "unknown identifier `x`",
+        ));
+        let rendered = bag.render(&sm);
+        // Line 2: "val привет = x" -> 13 Unicode chars before 'x', so col = 14 (not byte col 20!)
+        assert!(rendered.contains("cyr.blt:2:14:"), "got:\n{rendered}");
+        assert!(rendered.contains("  |              ^"), "got:\n{rendered}");
     }
 }

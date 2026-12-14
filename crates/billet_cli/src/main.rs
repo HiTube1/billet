@@ -28,12 +28,35 @@ fn default_out_path(input: &Path, target: Target) -> PathBuf {
     }
 }
 
+fn write_stdout_safe(text: &str) {
+    use std::io::{self, Write as _};
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+    }
+}
+
 fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
     let p = Path::new(raw);
     if p.is_absolute() {
-        // Still reject control characters and ADS on the filename component
+        // Reject control characters, `..` traversal, and NTFS ADS (`:`) in any non-prefix component
         if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(format!("illegal control character in path `{raw}`"));
+        }
+        for comp in p.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    return Err(format!(
+                        "parent directory traversal `..` forbidden in path `{raw}`"
+                    ));
+                }
+                std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':') => {
+                    return Err(format!("illegal `:` (NTFS ADS) in path component `{raw}`"));
+                }
+                _ => {}
+            }
         }
         Ok(p.to_path_buf())
     } else {
@@ -65,7 +88,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
             if !rest.is_empty() {
                 return Err("unexpected extra arguments after `--version`".into());
             }
-            println!("billet {VERSION}");
+            write_stdout_safe(&format!("billet {VERSION}\n"));
             Ok(ExitCode::SUCCESS)
         }
         "--help" | "-h" => {
@@ -83,7 +106,7 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn print_usage() {
-    println!(
+    write_stdout_safe(&format!(
         "billet {VERSION} — standalone native x86-64 compiler\n\
          \n\
          USAGE:\n\
@@ -91,8 +114,8 @@ fn print_usage() {
          \tbillet build [--target win64|linux-x64] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
          \tbillet run [-O0|-O2] <file.blt>\n\
          \tbillet test <file.blt | dir>\n\
-         \tbillet --version"
-    );
+         \tbillet --version\n"
+    ));
 }
 
 fn parse_emit_flag(flag: &str, emit: &mut EmitFlags) -> Result<bool, String> {
@@ -393,5 +416,12 @@ mod tests {
             "a.blt".into(),
         ];
         assert!(run_cli(&args4).is_err());
+    }
+
+    #[test]
+    fn absolute_path_rejects_parent_traversal_and_ntfs_ads() {
+        assert!(validate_cli_path("C:\\tmp\\..\\evil.exe").is_err());
+        assert!(validate_cli_path("C:\\tmp\\out.exe:stream").is_err());
+        assert!(validate_cli_path("/tmp/../evil").is_err());
     }
 }

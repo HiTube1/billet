@@ -1,0 +1,54 @@
+// tests/pass/v012_hardening.blt
+// Regression tests for Billet v0.1.2:
+// - mem.copy self-overlapping slices
+// - bool(x) canonical normalization
+// - narrow-width unary ~ and -
+// - saturating float-to-uint casts (negative, NaN, large >= 2^63)
+// - large/small/special f64 formatting without cvttsd2si overflow
+
+inc sys.io
+inc sys.mem
+
+proc main() : i32 {
+    // 1. mem.copy + self-overlap (memmove semantics)
+    var buf: byte[5] = zero
+    val n1: u64 = mem.copy(buf, "ABCDE")
+    val n2: u64 = mem.copy(buf, buf)
+    io.out("ov1=", n1, " ", buf)
+    io.out("ov2=", n2, " ", buf)
+
+    // 2. bool(x) normalization
+    val b2: bool = bool(2)
+    val b256: bool = bool(256)
+    val b0: bool = bool(0)
+    val eq_t: bool = b2 == true
+    val not_b2: bool = !b2
+    io.out("bool=", b2, ",", b256, ",", b0, ",", eq_t, ",", not_b2)
+
+    // 3. Narrow unary ~ and -
+    val u0: u8 = u8(0)
+    val unot: u8 = ~u0
+    val imin: i8 = i8(-128)
+    val ineg: i8 = -imin
+    io.out("unary=", unot, ",", ineg)
+
+    // 4. Saturating float-to-uint
+    val neg_u: u64 = u64(-5.5)
+    val big_f: f64 = 10000000000000000000.0
+    val big_u: u64 = u64(big_f)
+    val f32_neg: u64 = u64(f32(-3.25))
+    io.out("f2u=", neg_u, ",", big_u, ",", f32_neg)
+
+    // 5. Float formatting: large, small, -0.0, Inf, NaN
+    val ten10: f64 = 10000000000.0
+    val huge: f64 = ten10 * ten10
+    val neg_huge: f64 = -huge
+    val tiny: f64 = 1.0 / ten10
+    val zero_f: f64 = 0.0
+    val neg_zero: f64 = -zero_f
+    val pos_inf: f64 = 1.0 / zero_f
+    val nan_v: f64 = zero_f / zero_f
+    io.out("flt=", huge, " ", neg_huge, " ", tiny, " ", neg_zero, " ", pos_inf, " ", nan_v)
+
+    ret i32(0)
+}

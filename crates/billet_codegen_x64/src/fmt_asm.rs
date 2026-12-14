@@ -25,8 +25,10 @@ pub fn format_asm(obj: &ObjModule) -> String {
         let end = syms
             .get(idx + 1)
             .map_or(u32::try_from(obj.text.len()).unwrap_or(start), |&(n, _)| n);
-        let s = usize::try_from(start).unwrap_or(0);
-        let e = usize::try_from(end).unwrap_or(s).min(obj.text.len());
+        let Ok(s) = usize::try_from(start) else {
+            continue;
+        };
+        let e = usize::try_from(end).map_or(obj.text.len(), |v| v.min(obj.text.len()));
         let _ = writeln!(
             out,
             "\n{name}: ; 0x{start:04X}..0x{end:04X} ({} bytes)",

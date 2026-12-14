@@ -1,0 +1,5 @@
+// expect-error: E0203
+proc main() : i32 {
+    var huge: i64[200000000] = zero
+    ret i32(huge[0])
+}

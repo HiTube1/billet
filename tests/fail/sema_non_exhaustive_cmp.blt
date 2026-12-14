@@ -1,0 +1,10 @@
+// expect-error: E0208
+flag Color { Red, Green, Blue }
+proc main() : i32 {
+    val c: Color = Color.Red
+    cmp c {
+        Color.Red : { ret i32(1) }
+        Color.Green : { ret i32(2) }
+    }
+    ret i32(0)
+}

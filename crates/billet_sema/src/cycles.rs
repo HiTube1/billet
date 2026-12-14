@@ -103,7 +103,13 @@ impl<'a> Sema<'a> {
                         offset = next;
                     }
                 }
-                let total_size = align_up(offset, max_align).unwrap_or(offset);
+                let total_size = match align_up(offset, max_align) {
+                    Some(sz) if sz <= (1u64 << 30) => sz,
+                    _ => {
+                        self.error("E0203", d.span, "struct size overflow");
+                        offset
+                    }
+                };
                 if let Some(info) = self.types.datas.get_mut(did.index()) {
                     info.fields = layouts;
                     info.size = total_size;

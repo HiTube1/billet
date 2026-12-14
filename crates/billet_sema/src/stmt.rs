@@ -1,6 +1,6 @@
 use crate::scope::LocalBinding;
 use crate::ty::{Ty, TyId};
-use crate::Sema;
+use crate::{Resolution, Sema, SysIntrinsic};
 use billet_ast::{
     AssignOp, AtRetBody, BlockId, CmpArm, CmpArmBody, ElseBranch, Expr, ExprId, Pattern, RepKind,
     Stmt, StmtId, UnaryOp,
@@ -48,6 +48,12 @@ impl<'a> Sema<'a> {
                     None => init_ty,
                 };
                 if let Some(lid) = self.alloc_local(name, final_ty, false, false) {
+                    if self.expr_is_stack_derived(init) {
+                        self.cur_local_stack_derived.insert(lid);
+                    }
+                    if self.expr_is_ro_slice(init) {
+                        self.cur_local_ro_slice.insert(lid);
+                    }
                     self.cur_stmt_locals.insert(stmt_id, lid);
                     self.scopes.define(
                         name,
@@ -71,6 +77,12 @@ impl<'a> Sema<'a> {
                     None => init_ty,
                 };
                 if let Some(lid) = self.alloc_local(name, final_ty, true, false) {
+                    if self.expr_is_stack_derived(init) {
+                        self.cur_local_stack_derived.insert(lid);
+                    }
+                    if self.expr_is_ro_slice(init) {
+                        self.cur_local_ro_slice.insert(lid);
+                    }
                     self.cur_stmt_locals.insert(stmt_id, lid);
                     self.scopes.define(
                         name,
@@ -163,6 +175,13 @@ impl<'a> Sema<'a> {
                     Some(e) => {
                         let ety = self.check_expr(e, Some(ok_expected));
                         self.check_assignable(ok_expected, ety, e, span);
+                        if self.expr_is_stack_derived(e) {
+                            self.error(
+                                "E0216",
+                                span,
+                                "cannot return slice or pointer referencing local stack memory (use-after-return)",
+                            );
+                        }
                     }
                     None => {
                         if ok_expected != self.types.ty_void && ok_expected != self.types.ty_error {
@@ -187,6 +206,10 @@ impl<'a> Sema<'a> {
                 self.types.ty_void
             }
             Stmt::Trap(expr) => {
+                if self.in_at_ret {
+                    self.error("E0209", span, "`trap` is forbidden inside `at_ret`");
+                    return self.types.ty_void;
+                }
                 let ret_ty = self.cur_ret_ty.unwrap_or(self.types.ty_void);
                 match self.types.get(ret_ty) {
                     Ty::ErrorUnion { err, .. } => {
@@ -234,19 +257,51 @@ impl<'a> Sema<'a> {
                 let lhs_ty = self.check_expr(target, None);
                 self.check_lvalue_mutable(target, span);
                 let rhs_ty = self.check_expr(value, Some(lhs_ty));
-                if op == AssignOp::Assign {
-                    self.check_assignable(lhs_ty, rhs_ty, value, span);
-                } else if !self.types.is_int(lhs_ty)
-                    && !self.types.is_float(lhs_ty)
-                    && lhs_ty != self.types.ty_error
-                {
-                    self.error(
-                        "E0207",
-                        span,
-                        "compound assignment requires numeric operand",
-                    );
-                } else {
-                    self.check_assignable(lhs_ty, rhs_ty, value, span);
+                match op {
+                    AssignOp::Assign => {
+                        self.check_assignable(lhs_ty, rhs_ty, value, span);
+                        if let Some(Resolution::Local(lid)) = self.resolutions.get(&target).copied()
+                        {
+                            if self.expr_is_stack_derived(value) {
+                                self.cur_local_stack_derived.insert(lid);
+                            }
+                            if self.expr_is_ro_slice(value) {
+                                self.cur_local_ro_slice.insert(lid);
+                            } else {
+                                self.cur_local_ro_slice.remove(&lid);
+                            }
+                        }
+                    }
+                    AssignOp::AddAssign
+                    | AssignOp::SubAssign
+                    | AssignOp::MulAssign
+                    | AssignOp::DivAssign => {
+                        if !self.types.is_numeric(lhs_ty) && lhs_ty != self.types.ty_error {
+                            self.error(
+                                "E0207",
+                                span,
+                                "compound arithmetic assignment requires numeric operand",
+                            );
+                        } else {
+                            self.check_assignable(lhs_ty, rhs_ty, value, span);
+                        }
+                    }
+                    AssignOp::RemAssign
+                    | AssignOp::BitAndAssign
+                    | AssignOp::BitOrAssign
+                    | AssignOp::BitXorAssign
+                    | AssignOp::ShlAssign
+                    | AssignOp::ShrAssign => {
+                        if !self.types.is_int(lhs_ty) && lhs_ty != self.types.ty_error {
+                            self.error(
+                                "E0207",
+                                span,
+                                "bitwise, shift, and remainder compound assignment requires integer operand",
+                            );
+                        } else {
+                            self.check_assignable(lhs_ty, rhs_ty, value, span);
+                        }
+                    }
                 }
                 self.types.ty_void
             }
@@ -254,7 +309,7 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn check_lvalue_mutable(&mut self, target: ExprId, span: Span) {
+    pub(super) fn check_lvalue_mutable(&mut self, target: ExprId, span: Span) {
         let Some(expr) = self.ast.expr(target).cloned() else {
             return;
         };
@@ -273,7 +328,18 @@ impl<'a> Sema<'a> {
                     }
                 }
             }
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+            Expr::Index { base, .. } => {
+                if self.expr_is_ro_slice(base) {
+                    self.error(
+                        "E0217",
+                        span,
+                        "cannot mutate elements of read-only slice (string literal in .rdata)",
+                    );
+                    return;
+                }
+                self.check_lvalue_mutable(base, span);
+            }
+            Expr::Field { base, .. } => {
                 self.check_lvalue_mutable(base, span);
             }
             Expr::Unary {
@@ -290,6 +356,102 @@ impl<'a> Sema<'a> {
             _ => {
                 self.error("E0212", span, "invalid assignment target");
             }
+        }
+    }
+
+    pub(super) fn block_always_returns(&self, blk_id: BlockId) -> bool {
+        let Some(blk) = self.ast.block(blk_id) else {
+            return false;
+        };
+        blk.stmts.iter().any(|&s| self.stmt_always_returns(s))
+    }
+
+    fn stmt_always_returns(&self, stmt_id: StmtId) -> bool {
+        let Some(stmt) = self.ast.stmt(stmt_id) else {
+            return false;
+        };
+        match stmt {
+            Stmt::Ret(_) | Stmt::Trap(_) => true,
+            Stmt::Expr(e) => self.expr_always_diverges(*e),
+            Stmt::If {
+                then_blk,
+                else_branch: Some(eb),
+                ..
+            } => {
+                let then_r = self.block_always_returns(*then_blk);
+                let else_r = match eb {
+                    ElseBranch::Block(b) => self.block_always_returns(*b),
+                    ElseBranch::If(nested) => self.stmt_always_returns(*nested),
+                };
+                then_r && else_r
+            }
+            Stmt::Cmp { arms, .. } => {
+                !arms.is_empty()
+                    && arms.iter().all(|arm| match arm.body {
+                        CmpArmBody::Block(b) => self.block_always_returns(b),
+                        CmpArmBody::Expr(e) => self.expr_always_diverges(e),
+                    })
+            }
+            Stmt::Zone { body, .. } | Stmt::Raw(body) => self.block_always_returns(*body),
+            Stmt::Rep {
+                kind: RepKind::Forever,
+                body,
+            } => !self.block_contains_break(*body),
+            _ => false,
+        }
+    }
+
+    fn expr_always_diverges(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Call { callee, .. } => {
+                self.resolutions.get(callee) == Some(&Resolution::Intrinsic(SysIntrinsic::OsExit))
+            }
+            Expr::CmpExpr { arms, .. } => {
+                !arms.is_empty()
+                    && arms.iter().all(|arm| match arm.body {
+                        CmpArmBody::Block(b) => self.block_always_returns(b),
+                        CmpArmBody::Expr(e) => self.expr_always_diverges(e),
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn block_contains_break(&self, blk_id: BlockId) -> bool {
+        let Some(blk) = self.ast.block(blk_id) else {
+            return false;
+        };
+        blk.stmts.iter().any(|&s| self.stmt_contains_break(s))
+    }
+
+    fn stmt_contains_break(&self, stmt_id: StmtId) -> bool {
+        let Some(stmt) = self.ast.stmt(stmt_id) else {
+            return false;
+        };
+        match stmt {
+            Stmt::Break => true,
+            Stmt::If {
+                then_blk,
+                else_branch,
+                ..
+            } => {
+                self.block_contains_break(*then_blk)
+                    || match else_branch {
+                        Some(ElseBranch::Block(b)) => self.block_contains_break(*b),
+                        Some(ElseBranch::If(nested)) => self.stmt_contains_break(*nested),
+                        None => false,
+                    }
+            }
+            Stmt::Cmp { arms, .. } => arms.iter().any(|arm| match arm.body {
+                CmpArmBody::Block(b) => self.block_contains_break(b),
+                CmpArmBody::Expr(_) => false,
+            }),
+            Stmt::Zone { body, .. } | Stmt::Raw(body) => self.block_contains_break(*body),
+            // Breaks inside nested loops target the inner loop, not the outer one.
+            _ => false,
         }
     }
 

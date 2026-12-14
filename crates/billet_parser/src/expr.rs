@@ -58,8 +58,20 @@ impl<'a> Parser<'a> {
                     TokenKind::Dot => {
                         self.bump();
                         self.skip_newlines();
-                        let (field, fspan) =
-                            self.expect_ident("expected field or variant name after `.`")?;
+                        let (field, fspan) = if self.cur_kind() == TokenKind::Zero {
+                            let tok = self.bump();
+                            let Some(sym) = self.stream.sym(tok) else {
+                                self.error(
+                                    "E0101",
+                                    self.stream.span_of(tok),
+                                    "expected field or variant name after `.`",
+                                );
+                                return None;
+                            };
+                            (sym, self.stream.span_of(tok))
+                        } else {
+                            self.expect_ident("expected field or variant name after `.`")?
+                        };
                         let span = self.ast.expr_span(lhs).unwrap_or(fspan).merge(fspan);
                         lhs = self
                             .ast

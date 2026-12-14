@@ -7,7 +7,7 @@ use billet_diag::{DiagBag, Diagnostic};
 use billet_lexer::{Token, TokenKind, TokenStream};
 use billet_span::{Span, StringInterner, SymId};
 
-pub const MAX_PARSE_DEPTH: usize = 256;
+pub const MAX_PARSE_DEPTH: usize = 96;
 
 pub fn parse(tokens: &TokenStream, interner: &StringInterner, diags: &mut DiagBag) -> AstModule {
     let mut parser = Parser {
@@ -133,7 +133,7 @@ impl<'a> Parser<'a> {
             self.error(
                 "E0102",
                 self.cur_span(),
-                "maximum syntactic nesting depth (256) exceeded",
+                "maximum syntactic nesting depth (96) exceeded",
             );
             return None;
         }

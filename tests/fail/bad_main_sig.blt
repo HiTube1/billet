@@ -1,0 +1,4 @@
+// expect-error: E0220
+proc main(a: i64) : f64 {
+    ret f64(a)
+}

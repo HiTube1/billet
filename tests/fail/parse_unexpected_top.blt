@@ -1,0 +1,5 @@
+// expect-error: E0103
+proc main() : i32 {
+    ret i32(0)
+}
+foo

@@ -1,0 +1,5 @@
+// expect-error: E0210
+proc main() : i32 {
+    val x: i32 = i32(1) catch e { e }
+    ret x
+}

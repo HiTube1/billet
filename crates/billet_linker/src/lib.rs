@@ -167,21 +167,29 @@ mod tests {
         assert_eq!(b1.get(4), Some(&2)); // ELFCLASS64
         assert_eq!(b1.get(16..18), Some(&2u16.to_le_bytes()[..])); // ET_EXEC
         assert_eq!(b1.get(18..20), Some(&62u16.to_le_bytes()[..])); // EM_X86_64
-                                                                    // Verify strict W^X on every PT_LOAD program header (e_phoff = 64, e_phnum = 2, e_phentsize = 56)
-        for i in 0..2usize {
+                                                                    // Verify strict W^X on every PT_LOAD program header + PT_GNU_STACK non-executable
+        let phnum = read_u16(&b1, 56);
+        assert_eq!(phnum, 3);
+        let mut saw_gnu_stack = false;
+        for i in 0..usize::from(phnum) {
             let ph_off = 64 + i * 56;
             let p_type = read_u32(&b1, ph_off);
             let p_flags = read_u32(&b1, ph_off + 4);
             let p_offset = read_u64(&b1, ph_off + 8);
             let p_vaddr = read_u64(&b1, ph_off + 16);
-            assert_eq!(p_type, 1); // PT_LOAD
             assert_ne!(
                 p_flags & 3,
                 3,
-                "PT_LOAD segment {i} violates W^X (flags={p_flags:#x})"
+                "segment {i} violates W^X (flags={p_flags:#x})"
             );
-            assert_eq!(p_vaddr % 0x1000, p_offset % 0x1000);
+            if p_type == 1 {
+                assert_eq!(p_vaddr % 0x1000, p_offset % 0x1000);
+            } else if p_type == 0x6474_E551 {
+                assert_eq!(p_flags, 6, "PT_GNU_STACK must be PF_R|PF_W (non-exec)");
+                saw_gnu_stack = true;
+            }
         }
+        assert!(saw_gnu_stack, "PT_GNU_STACK header must be present");
     }
 
     #[test]

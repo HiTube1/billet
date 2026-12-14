@@ -8,14 +8,143 @@ pub struct VerifyError {
 }
 
 pub fn verify_ir(module: IrModule) -> Result<VerifiedIr, VerifyError> {
-    let func_count = module.funcs.len();
     for func in &module.funcs {
-        verify_func(func, func_count, module.rodata.len())?;
+        verify_func(func, &module.funcs, module.rodata.len())?;
     }
     Ok(VerifiedIr(module))
 }
 
-fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<(), VerifyError> {
+/// Computes immediate dominators using the Cooper–Harvey–Kennedy iterative algorithm
+/// over reachable blocks (indexed in `func.blocks`, entry = 0).
+fn compute_dominators(
+    num_blocks: usize,
+    preds: &[Vec<usize>],
+    rpo: &[usize],
+    rpo_pos: &[usize],
+) -> Vec<Option<usize>> {
+    let mut idom: Vec<Option<usize>> = vec![None; num_blocks];
+    if num_blocks == 0 || rpo.is_empty() {
+        return idom;
+    }
+    if let Some(slot) = idom.get_mut(0) {
+        *slot = Some(0);
+    }
+
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[Option<usize>]| -> usize {
+        while b1 != b2 {
+            while rpo_pos.get(b1).copied().unwrap_or(usize::MAX)
+                > rpo_pos.get(b2).copied().unwrap_or(usize::MAX)
+            {
+                let Some(next) = idom.get(b1).and_then(|&x| x) else {
+                    return 0;
+                };
+                if next == b1 {
+                    return 0;
+                }
+                b1 = next;
+            }
+            while rpo_pos.get(b2).copied().unwrap_or(usize::MAX)
+                > rpo_pos.get(b1).copied().unwrap_or(usize::MAX)
+            {
+                let Some(next) = idom.get(b2).and_then(|&x| x) else {
+                    return 0;
+                };
+                if next == b2 {
+                    return 0;
+                }
+                b2 = next;
+            }
+        }
+        b1
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo {
+            if b == 0 {
+                continue;
+            }
+            let Some(p_list) = preds.get(b) else {
+                continue;
+            };
+            let mut new_idom: Option<usize> = None;
+            for &p in p_list {
+                if idom.get(p).and_then(|&x| x).is_some() {
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => intersect(p, cur, &idom),
+                    });
+                }
+            }
+            if new_idom.is_some() && idom.get(b).copied().flatten() != new_idom {
+                if let Some(slot) = idom.get_mut(b) {
+                    *slot = new_idom;
+                }
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+fn dominates(dom: usize, mut node: usize, idom: &[Option<usize>]) -> bool {
+    if dom == node {
+        return true;
+    }
+    let mut steps = 0usize;
+    while steps <= idom.len() {
+        let Some(parent) = idom.get(node).and_then(|&x| x) else {
+            return false;
+        };
+        if parent == dom {
+            return true;
+        }
+        if parent == node {
+            return false;
+        }
+        node = parent;
+        steps += 1;
+    }
+    false
+}
+
+fn compute_rpo(num_blocks: usize, succs: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let mut visited = vec![false; num_blocks];
+    let mut postorder = Vec::with_capacity(num_blocks);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    if let Some(v) = visited.get_mut(0) {
+        *v = true;
+    }
+    while let Some((b, next_idx)) = stack.pop() {
+        let s_list = succs.get(b).map_or(&[][..], Vec::as_slice);
+        if let Some(&target) = s_list.get(next_idx) {
+            stack.push((b, next_idx + 1));
+            if !visited.get(target).copied().unwrap_or(true) {
+                if let Some(v) = visited.get_mut(target) {
+                    *v = true;
+                }
+                stack.push((target, 0));
+            }
+        } else {
+            postorder.push(b);
+        }
+    }
+    postorder.reverse();
+    let mut rpo_pos = vec![usize::MAX; num_blocks];
+    for (pos, &b) in postorder.iter().enumerate() {
+        if let Some(slot) = rpo_pos.get_mut(b) {
+            *slot = pos;
+        }
+    }
+    (postorder, rpo_pos)
+}
+
+fn verify_func(
+    func: &IrFunc,
+    all_funcs: &[IrFunc],
+    rodata_count: usize,
+) -> Result<(), VerifyError> {
     let err = |msg: String| VerifyError {
         func: func.name.clone(),
         message: msg,
@@ -24,28 +153,64 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
         return Err(err("function has no basic blocks".into()));
     }
 
-    let mut block_param_counts: HashMap<BlockId, usize> = HashMap::new();
-    for bb in &func.blocks {
+    let num_blocks = func.blocks.len();
+    let mut block_idx_map: HashMap<BlockId, usize> = HashMap::with_capacity(num_blocks);
+    let mut block_param_counts: HashMap<BlockId, usize> = HashMap::with_capacity(num_blocks);
+    for (i, bb) in func.blocks.iter().enumerate() {
+        if block_idx_map.insert(bb.id, i).is_some() {
+            return Err(err(format!("duplicate basic block id {:?}", bb.id)));
+        }
         block_param_counts.insert(bb.id, bb.params.len());
     }
 
-    // Collect all defined vregs across function to validate def-before-use within each block
-    // and ensure no undefined vregs exist.
-    let mut global_defs: HashSet<VReg> = HashSet::new();
-    for p in &func.params {
-        if !global_defs.insert(p.vreg) {
-            return Err(err(format!("duplicate parameter vreg {:?}", p.vreg)));
+    // Build CFG edges and dominator tree
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    for (i, bb) in func.blocks.iter().enumerate() {
+        let targets: Vec<BlockId> = match &bb.term {
+            Terminator::Jump { target, .. } => vec![*target],
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => vec![*then_bb, *else_bb],
+            Terminator::Ret(_) | Terminator::TrapAbort => vec![],
+        };
+        for t in targets {
+            let Some(&ti) = block_idx_map.get(&t) else {
+                return Err(err(format!(
+                    "terminator target block {:?} does not exist",
+                    t
+                )));
+            };
+            if let Some(s) = succs.get_mut(i) {
+                s.push(ti);
+            }
+            if let Some(p) = preds.get_mut(ti) {
+                p.push(i);
+            }
         }
     }
-    for bb in &func.blocks {
+    let (rpo, rpo_pos) = compute_rpo(num_blocks, &succs);
+    let idom = compute_dominators(num_blocks, &preds, &rpo, &rpo_pos);
+
+    // Record exact defining (block_idx, inst_pos) for every VReg:
+    // Function params are defined at (0, 0); block params at (bi, 0); insts at (bi, idx + 1).
+    let mut def_site: HashMap<VReg, (usize, usize)> = HashMap::new();
+    let mut param_vregs: HashSet<VReg> = HashSet::new();
+    for p in &func.params {
+        if def_site.insert(p.vreg, (0, 0)).is_some() {
+            return Err(err(format!("duplicate parameter vreg {:?}", p.vreg)));
+        }
+        param_vregs.insert(p.vreg);
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
         for &bp in &bb.params {
-            if !global_defs.insert(bp) {
+            if def_site.insert(bp, (bi, 0)).is_some() {
                 return Err(err(format!("duplicate block param vreg {:?}", bp)));
             }
         }
-        for inst in &bb.insts {
+        for (ii, inst) in bb.insts.iter().enumerate() {
             if let Some(d) = inst.dst {
-                if !global_defs.insert(d) {
+                if def_site.insert(d, (bi, ii + 1)).is_some() {
                     return Err(err(format!("duplicate SSA definition {:?}", d)));
                 }
             }
@@ -53,15 +218,42 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
     }
 
     let slot_count = func.slots.len();
-    let check_vreg = |v: VReg| -> Result<(), VerifyError> {
-        if !global_defs.contains(&v) {
-            return Err(err(format!("use of undefined vreg {:?}", v)));
-        }
-        Ok(())
-    };
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let is_reachable = rpo_pos.get(bi).copied().unwrap_or(usize::MAX) != usize::MAX;
+        let check_use = |v: VReg, use_pos: usize| -> Result<(), VerifyError> {
+            let Some(&(def_bb, def_pos)) = def_site.get(&v) else {
+                return Err(err(format!("use of undefined vreg {:?}", v)));
+            };
+            if !is_reachable {
+                // Unreachable blocks are dead; only require that vreg exists somewhere.
+                return Ok(());
+            }
+            if def_bb == bi {
+                if def_pos >= use_pos && !param_vregs.contains(&v) {
+                    return Err(err(format!(
+                        "use-before-def of {:?} in bb{} (def@{def_pos}, use@{use_pos})",
+                        v,
+                        bb.id.raw()
+                    )));
+                }
+            } else if !dominates(def_bb, bi, &idom) {
+                return Err(err(format!(
+                    "vreg {:?} defined in bb{} does not dominate use in bb{}",
+                    v,
+                    func.blocks.get(def_bb).map_or(0, |b| b.id.raw()),
+                    bb.id.raw()
+                )));
+            }
+            Ok(())
+        };
 
-    for bb in &func.blocks {
-        for inst in &bb.insts {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let use_pos = ii + 1;
+            if let Some(rid) = inst.trap_loc {
+                if rid.index() >= rodata_count {
+                    return Err(err("trap_loc rodata id out of bounds".into()));
+                }
+            }
             match inst.op {
                 IrOp::ConstInt(_) => {}
                 IrOp::ConstRodata(rid) => {
@@ -69,34 +261,34 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
                         return Err(err("rodata id out of bounds".into()));
                     }
                 }
-                IrOp::Copy(v) => check_vreg(v)?,
+                IrOp::Copy(v) => check_use(v, use_pos)?,
                 IrOp::StackAddr(sid) => {
                     if sid.index() >= slot_count {
                         return Err(err("stack slot id out of bounds".into()));
                     }
                 }
                 IrOp::Load { addr, width, .. } | IrOp::LoadVol { addr, width, .. } => {
-                    check_vreg(addr)?;
+                    check_use(addr, use_pos)?;
                     if !matches!(width, 1 | 2 | 4 | 8) {
                         return Err(err(format!("invalid load width {width}")));
                     }
                 }
                 IrOp::Store { addr, val, width } | IrOp::StoreVol { addr, val, width } => {
-                    check_vreg(addr)?;
-                    check_vreg(val)?;
+                    check_use(addr, use_pos)?;
+                    check_use(val, use_pos)?;
                     if !matches!(width, 1 | 2 | 4 | 8) {
                         return Err(err(format!("invalid store width {width}")));
                     }
                 }
                 IrOp::Memcpy { dst, src, size } => {
-                    check_vreg(dst)?;
-                    check_vreg(src)?;
+                    check_use(dst, use_pos)?;
+                    check_use(src, use_pos)?;
                     if size == 0 {
                         return Err(err("0-byte Memcpy is forbidden".into()));
                     }
                 }
                 IrOp::Memzero { dst, size } => {
-                    check_vreg(dst)?;
+                    check_use(dst, use_pos)?;
                     if size == 0 {
                         return Err(err("0-byte Memzero is forbidden".into()));
                     }
@@ -104,18 +296,24 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
                 IrOp::BinOp {
                     lhs, rhs, width, ..
                 } => {
-                    check_vreg(lhs)?;
-                    check_vreg(rhs)?;
+                    check_use(lhs, use_pos)?;
+                    check_use(rhs, use_pos)?;
                     if !matches!(width, 1 | 2 | 4 | 8) {
                         return Err(err(format!("invalid binop width {width}")));
                     }
                 }
-                IrOp::Unary { src, .. } | IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
-                    check_vreg(src)?;
+                IrOp::Unary { src, width, .. } => {
+                    check_use(src, use_pos)?;
+                    if !matches!(width, 1 | 2 | 4 | 8) {
+                        return Err(err(format!("invalid unary width {width}")));
+                    }
+                }
+                IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
+                    check_use(src, use_pos)?;
                 }
                 IrOp::BoundsCheck { idx, len } => {
-                    check_vreg(idx)?;
-                    check_vreg(len)?;
+                    check_use(idx, use_pos)?;
+                    check_use(len, use_pos)?;
                 }
                 IrOp::Call {
                     proc_idx,
@@ -123,22 +321,31 @@ fn verify_func(func: &IrFunc, func_count: usize, rodata_count: usize) -> Result<
                     args_len,
                 } => {
                     let pidx = usize::try_from(proc_idx).unwrap_or(usize::MAX);
-                    if pidx >= func_count {
+                    let Some(callee) = all_funcs.get(pidx) else {
                         return Err(err(format!("call target proc {proc_idx} out of bounds")));
+                    };
+                    if usize::from(args_len) != callee.params.len() {
+                        return Err(err(format!(
+                            "call to `{}` arg count {} != param count {}",
+                            callee.name,
+                            args_len,
+                            callee.params.len()
+                        )));
                     }
-                    check_args(func, args_start, args_len, &check_vreg, &err)?;
+                    check_args(func, args_start, args_len, |v| check_use(v, use_pos), &err)?;
                 }
                 IrOp::SysCall {
                     args_start,
                     args_len,
                     ..
                 } => {
-                    check_args(func, args_start, args_len, &check_vreg, &err)?;
+                    check_args(func, args_start, args_len, |v| check_use(v, use_pos), &err)?;
                 }
             }
         }
 
-        verify_term(bb, &block_param_counts, &check_vreg, &err)?;
+        let term_pos = bb.insts.len() + 1;
+        verify_term(bb, &block_param_counts, |v| check_use(v, term_pos), &err)?;
     }
 
     Ok(())
@@ -148,7 +355,7 @@ fn check_args(
     func: &IrFunc,
     start: u32,
     len: u16,
-    check_vreg: &impl Fn(VReg) -> Result<(), VerifyError>,
+    check_vreg: impl Fn(VReg) -> Result<(), VerifyError>,
     err: &impl Fn(String) -> VerifyError,
 ) -> Result<(), VerifyError> {
     let s = usize::try_from(start).unwrap_or(usize::MAX);
@@ -168,7 +375,7 @@ fn check_args(
 fn verify_term(
     bb: &IrBlock,
     block_param_counts: &HashMap<BlockId, usize>,
-    check_vreg: &impl Fn(VReg) -> Result<(), VerifyError>,
+    check_vreg: impl Fn(VReg) -> Result<(), VerifyError>,
     err: &impl Fn(String) -> VerifyError,
 ) -> Result<(), VerifyError> {
     match &bb.term {

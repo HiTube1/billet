@@ -1,0 +1,4 @@
+// expect-error: E0101
+proc 123() : i32 {
+    ret i32(0)
+}

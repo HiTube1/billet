@@ -1,0 +1,9 @@
+// expect-error: E0219
+proc maybe(x: i32) : i32 {
+    if x > 0 {
+        ret i32(1)
+    }
+}
+proc main() : i32 {
+    ret maybe(i32(0))
+}

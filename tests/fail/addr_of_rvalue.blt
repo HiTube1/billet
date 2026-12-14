@@ -1,0 +1,8 @@
+// expect-error: E0218
+proc main() : i32 {
+    raw {
+        val p = &42
+        val sink = p
+    }
+    ret i32(0)
+}

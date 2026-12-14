@@ -1,0 +1,6 @@
+// expect-error: E0207
+proc main() : i32 {
+    var x: f64 = 5.0
+    x %= 2.0
+    ret i32(0)
+}

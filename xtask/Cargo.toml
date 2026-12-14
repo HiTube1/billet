@@ -4,5 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+billet_ast = { path = "../crates/billet_ast" }
+billet_codegen_x64 = { path = "../crates/billet_codegen_x64" }
+billet_diag = { path = "../crates/billet_diag" }
+billet_ir = { path = "../crates/billet_ir" }
+billet_lexer = { path = "../crates/billet_lexer" }
+billet_linker = { path = "../crates/billet_linker" }
+billet_parser = { path = "../crates/billet_parser" }
+billet_sema = { path = "../crates/billet_sema" }
+billet_span = { path = "../crates/billet_span" }
+
 [lints]
 workspace = true

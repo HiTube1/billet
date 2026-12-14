@@ -1,0 +1,6 @@
+// expect-error: E0202
+data Vec2 { x: i32, y: i32 }
+proc main() : i32 {
+    val v: Vec2 = Vec2 { x: i32(1), x: i32(2), y: i32(3) }
+    ret v.x
+}

@@ -1,0 +1,5 @@
+// expect-error: E0211
+proc main() : i32 {
+    break
+    ret i32(0)
+}

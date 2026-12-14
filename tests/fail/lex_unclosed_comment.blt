@@ -1,0 +1,5 @@
+// expect-error: E0002
+/* unclosed block comment
+proc main() : i32 {
+    ret i32(0)
+}

@@ -1,4 +1,5 @@
 pub mod fmt_ir;
+pub mod interp;
 pub mod lower;
 pub mod opt;
 pub mod verify;
@@ -179,6 +180,8 @@ pub enum IrOp {
     Unary {
         op: IrUnaryOp,
         src: VReg,
+        width: u8,
+        signed: bool,
     },
     Cast {
         src: VReg,
@@ -211,6 +214,7 @@ pub enum IrOp {
 pub struct IrInst {
     pub dst: Option<VReg>,
     pub op: IrOp,
+    pub trap_loc: Option<RodataId>,
 }
 
 const _: () = assert!(std::mem::size_of::<IrInst>() <= 32);
@@ -427,6 +431,7 @@ proc main() : i32 {
                             src: v1,
                             size: 0,
                         },
+                        trap_loc: None,
                     }],
                     term: Terminator::Ret(None),
                 }],

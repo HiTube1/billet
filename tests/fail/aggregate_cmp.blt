@@ -1,0 +1,7 @@
+// expect-error: E0207
+data Pt { x: i32 }
+proc main() : i32 {
+    val eq: bool = Pt { x: 1 } == Pt { x: 1 }
+    if eq { ret i32(1) }
+    ret i32(0)
+}

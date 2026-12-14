@@ -97,6 +97,8 @@ pub fn check(ast: &AstModule, interner: &StringInterner, diags: &mut DiagBag) ->
         cur_locals: Vec::new(),
         cur_stmt_locals: HashMap::new(),
         cur_expr_locals: HashMap::new(),
+        cur_local_stack_derived: HashSet::new(),
+        cur_local_ro_slice: HashSet::new(),
         cur_ret_ty: None,
         in_raw_depth: 0,
         in_loop_depth: 0,
@@ -126,6 +128,8 @@ struct Sema<'a> {
     cur_locals: Vec<LocalDecl>,
     cur_stmt_locals: HashMap<StmtId, LocalId>,
     cur_expr_locals: HashMap<ExprId, LocalId>,
+    cur_local_stack_derived: HashSet<LocalId>,
+    cur_local_ro_slice: HashSet<LocalId>,
     cur_ret_ty: Option<TyId>,
     in_raw_depth: u32,
     in_loop_depth: u32,
@@ -162,6 +166,8 @@ impl<'a> Sema<'a> {
             self.cur_locals.clear();
             self.cur_stmt_locals.clear();
             self.cur_expr_locals.clear();
+            self.cur_local_stack_derived.clear();
+            self.cur_local_ro_slice.clear();
             self.scopes = ScopeStack::new();
             self.scopes.push_scope();
             self.cur_ret_ty = Some(sig.ret_ty);
@@ -182,6 +188,19 @@ impl<'a> Sema<'a> {
                 }
             }
             let _ = self.check_block(proc_decl.body, None);
+            if sig.ret_ty != self.types.ty_void
+                && sig.ret_ty != self.types.ty_error
+                && !self.block_always_returns(proc_decl.body)
+            {
+                self.error(
+                    "E0219",
+                    sig.span,
+                    format!(
+                        "not all control paths return a value in procedure `{}`",
+                        self.interner.resolve(sig.name)
+                    ),
+                );
+            }
             self.scopes.pop_scope();
 
             typed_procs.push(TypedProc {

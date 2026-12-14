@@ -1,0 +1,34 @@
+// tests/abi/float_xmm_mixed.blt
+// Verifies mixed integer + f32 + f64 + struct ABI (XMM0..XMM3 Win64 positional / XMM0..XMM7 SysV)
+// and float return values in XMM0.
+
+inc sys.io
+
+data Pair { a: i64, b: i64 }
+
+proc mixed_call(
+    a: i64,
+    b: f64,
+    c: i32,
+    d: f32,
+    e: f64,
+    f: i64,
+    p: Pair,
+    g: f32
+) : f64 {
+    val s1: f64 = f64(a) + b + f64(c) + f64(d)
+    val s2: f64 = e + f64(f) + f64(p.a + p.b) + f64(g)
+    ret s1 + s2
+}
+
+proc ret_f32(x: f32, y: f32) : f32 {
+    ret (x + y) * f32(2.0)
+}
+
+proc main() : i32 {
+    val p: Pair = Pair { a: 10, b: 20 }
+    val r1: f64 = mixed_call(1, 2.5, i32(3), f32(4.25), 5.5, 6, p, f32(7.75))
+    val r2: f32 = ret_f32(f32(1.25), f32(2.5))
+    io.out("r1=", r1, " r2=", r2)
+    ret i32(0)
+}

@@ -1,0 +1,5 @@
+// expect-error: E0008
+proc main() : i32 {
+    val x: u64 = 0x
+    ret i32(0)
+}

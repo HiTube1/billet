@@ -112,8 +112,24 @@ impl SourceFile {
         };
         let line_start = self.line_starts.get(idx).copied().unwrap_or(0);
         let line = u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1);
-        let col = byte_offset.saturating_sub(line_start).saturating_add(1);
+        let start_usize = usize::try_from(line_start).unwrap_or(0);
+        let end_usize = usize::try_from(byte_offset)
+            .unwrap_or(self.bytes.len())
+            .min(self.bytes.len());
+        let prefix = self.bytes.get(start_usize..end_usize).unwrap_or(&[]);
+        let char_count = String::from_utf8_lossy(prefix).chars().count();
+        let col = u32::try_from(char_count)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
         (line, col)
+    }
+
+    #[must_use]
+    pub fn span_char_width(&self, start: u32, end: u32) -> usize {
+        let s = usize::try_from(start).unwrap_or(0).min(self.bytes.len());
+        let e = usize::try_from(end).unwrap_or(s).clamp(s, self.bytes.len());
+        let slice = self.bytes.get(s..e).unwrap_or(&[]);
+        String::from_utf8_lossy(slice).chars().count().clamp(1, 64)
     }
 
     #[must_use]

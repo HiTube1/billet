@@ -1,0 +1,7 @@
+// expect-error: E0217
+inc sys.io
+proc main() : i32 {
+    var s: byte[] = "hello"
+    io.clear(s)
+    ret i32(0)
+}

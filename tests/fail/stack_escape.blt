@@ -1,0 +1,10 @@
+// expect-error: E0216
+proc leak() : byte[] {
+    var local: byte[16] = zero
+    var alias: byte[] = local
+    ret alias
+}
+proc main() : i32 {
+    val sink = leak()
+    ret i32(0)
+}

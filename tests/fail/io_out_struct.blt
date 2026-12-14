@@ -1,0 +1,8 @@
+// expect-error: E0207
+inc sys.io
+data Pair { a: i64, b: i64 }
+proc main() : i32 {
+    val p: Pair = Pair { a: 1, b: 2 }
+    io.out(p)
+    ret i32(0)
+}

@@ -1,0 +1,5 @@
+// expect-error: E0005
+proc main() : i32 {
+    val s: byte[] = "\u1234"
+    ret i32(0)
+}

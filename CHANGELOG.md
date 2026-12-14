@@ -2,6 +2,21 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.1.2] - 2026-12-14
+
+### Added — Self-Defending Verification Engine
+- **Strict reference IR interpreter & differential oracle (`crates/billet_ir/src/interp.rs`)**: Pure-`std` interpreter enforcing per-slot bounds, read-only `.rdata`, use-after-return detection, exact narrow-integer widths, IEEE-754 floats, and `file:line` trap diagnostics; verifies exact `(exit_code, stdout, stderr)` equality across `Interp == Native -O0 == Native -O2`.
+- **Pure-Rust in-process fuzzer & Mini-Csmith (`cargo xtask fuzz [--seed N] [--iters N]`)**: Deterministic `SplitMix64` mutation fuzzer + typed random Billet program generator (1–10 mixed scalar/float/struct parameters, nested `if`/`else`, `rep`, `cmp`, `at_ret`, `trap`/`catch`, narrow ints, SSE2 floats, arrays/slices) verified against the native differential oracle.
+- **`verify_ir` v2 & binary verifier (`cargo xtask verify-bin`)**: Cooper–Harvey–Kennedy CFG dominator verification + intra-block def-before-use, call signature and load/store width checks; full PE32+ (ASLR/DEP, zero `Abs64` relocs, `.pdata`/`UNWIND_INFO` v1 canonical order, jump-free Win64 prologs, Windows SEH `RtlLookupFunctionEntry` check) and ELF64 (`W^X`, `PT_GNU_STACK`) verifier.
+- **Hardened `cargo xtask audit`**: Brace-tracked `#[cfg(test)]` exclusion, string-literal-aware comment stripping, ban on fail-open `.unwrap_or(...)` in `codegen_x64`/`linker`/`lexer`, and active `E0xxx` negative-test coverage check.
+- **Negative safety matrix (`tests/fail/*.blt`) & source-location traps**: 35+ `// expect-error: E0xxx` tests wired into `cargo test` and `xtask ci`; runtime traps now report `billet runtime trap at <file>:<line>: <reason>`.
+
+### Fixed — Memory Safety, Type System, ABI, Runtime & CI Hardening
+- **Memory safety (`billet_sema`)**: Conservative stack escape analysis (`E0216`), read-only `.rdata` string-slice provenance (`E0217`), `val`/RO mutability enforcement on `io.clear`/`io.read`/`mem.zero`/`mem.copy` (`E0212`/`E0217`), `&rvalue` rejection (`E0218`).
+- **Type & control-flow soundness (`billet_sema`)**: Centralized type capability helpers (`is_numeric`, `is_signed_int`, `is_ordered`, `is_equatable`, `is_printable`); rejected non-numeric binary ops, unprintable `io.out` aggregates, aggregate `==`/`<` address comparisons, float `%=/<<=/&=` compound assigns, unsigned unary `-`, `trap` inside `at_ret` (`E0209`), missing returns (`E0219`), duplicate parameters/struct fields (`E0202`), invalid `main` signatures (`E0220`), `flag > 65536` variants (`E0221`), and checked array/struct size overflows (`E0203`).
+- **IR, optimizer & codegen (`billet_ir`, `billet_codegen_x64`)**: Canonical `bool(x) -> x != 0` normalization; width-aware `IrOp::Unary` folding; cycle-safe parallel moves for SSA block parameters; narrow signed division overflow traps (`i8`/`i16`/`i32`/`i64::MIN / -1`); saturating `F32ToUInt`/`F64ToUInt` casts; scientific/decimal `__billet_write_float` avoiding `cvttsd2si` overflow (`1e20`, `1e-10`, `-0.0`, `Inf`, `NaN`); Linux `EINTR`/partial-write I/O loop and Win64 `<= 0x7FFF_FFFF` chunked `WriteFile`/`ReadFile` `BOOL` check; `memmove`-safe overlapping `__billet_mem_copy`; out-of-line `__billet_chkstk` and canonical jump-free Win64 prolog `UNWIND_INFO`; XMM float calling convention (`XMM0..XMM3` Win64 positional / `XMM0..XMM7` SysV, return in `XMM0`); split `codegen_x64` and `runtime` into focused `<= 450 LOC` submodules; removed fail-open `.unwrap_or` in backend/linker/lexer.
+- **Parser, linker, CLI, diagnostics & CI**: Lowered `MAX_PARSE_DEPTH` to `96` to prevent Windows 1 MiB stack overflows before `E0102`; allowed `.zero` after `.` so `mem.zero(...)` parses cleanly; added ELF64 `PT_GNU_STACK` (`PF_R | PF_W`); fixed UTF-8/Cyrillic diagnostic column alignment; hardened `validate_cli_path` against `..` and NTFS ADS `:` in absolute paths; made CLI stdout `BrokenPipe`-safe; fixed Windows smoke test output paths in `.github/workflows/ci.yml`.
+
 ## [0.1.1] - 2026-12-14
 
 ### Fixed

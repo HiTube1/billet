@@ -11,10 +11,10 @@ Billet pairs **memory-safe high-level ergonomics** (`val`/`var`, exact-width int
 
 ## Implementation Status
 
-### Implemented in v0.1.1
-- **Core language & types**: `val`/`var`, `bool`, `byte`/`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64` (exact-width wrapping & sign extension at `-O0` and `-O2`), hardware SSE2 `f32`/`f64` with IEEE-754 `NaN` comparisons, `data` structs, `flag` enums, fixed arrays `T[N]`, bounds-checked fat slices `T[]`, error unions `T!E` (`trap`/`catch`), LIFO `at_ret`, `cmp` exhaustiveness, and `raw` pointer/MMIO blocks.
-- **Native x86-64 backend & linkers**: Linear Scan register allocation with loop-backedge liveness, deterministic Windows PE32+ `.exe` (`kernel32.dll` only, spec-compliant `.pdata`/`.xdata` `UNWIND_INFO` v1, `_chkstk` page probing, ASLR + NX) and static Linux ELF64 (`ET_EXEC`, strict `W^X`, zero `libc`).
-- **Runtime safety & observability**: Descriptive stderr trap messages + exit `101` for division by zero, `i64::MIN / -1`, slice out-of-bounds, and shift count `>= bit_width`; built-in compiler debugger (`--emit-tokens`, `--emit-ast`, `--emit-ir`, `--emit-asm`).
+### Implemented in v0.1.2
+- **Core language & memory safety**: `val`/`var`, `bool` (canonical `0`/`1`), `byte`/`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`, hardware SSE2 `f32`/`f64` with saturating float-to-unsigned casts, `data` structs, `flag` enums, fixed arrays `T[N]`, bounds-checked fat slices `T[]` with read-only `.rdata` provenance and conservative stack escape analysis (`E0216`/`E0217`), error unions `T!E` (`trap`/`catch`), LIFO `at_ret`, definite-return analysis, `cmp` exhaustiveness, and `raw` pointer/MMIO blocks.
+- **Native x86-64 backend & linkers**: Linear Scan register allocation with loop-backedge liveness, cycle-safe SSA block-parameter moves, native XMM float calling convention (`XMM0..XMM3` Win64 / `XMM0..XMM7` SysV), `memmove`-safe `mem.copy`, deterministic Windows PE32+ `.exe` (`kernel32.dll` only, jump-free prologs, out-of-line `__billet_chkstk`, SEH-verified `.pdata`/`.xdata` `UNWIND_INFO` v1, ASLR + NX) and static Linux ELF64 (`ET_EXEC`, `PT_GNU_STACK`, strict `W^X`, zero `libc`).
+- **Verification engine & diagnostics**: Source-location runtime traps (`billet runtime trap at file.blt:line: reason`) including narrow signed division overflow (`i8..i64::MIN / -1`), strict IR interpreter (`Interp == -O0 == -O2` differential oracle), `cargo xtask audit`, `cargo xtask verify-bin`, `cargo xtask fuzz`, and `--emit-tokens`/`--emit-ast`/`--emit-ir`/`--emit-asm`.
 
 ### Planned for v0.2
 - Optional types (`T?` with `some`/`none` constructors and `?` unwrapping) — currently rejected with `E0215`.

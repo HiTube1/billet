@@ -1,0 +1,7 @@
+// expect-error: E0212
+inc sys.io
+proc main() : i32 {
+    val buf: byte[8] = zero
+    io.clear(buf)
+    ret i32(0)
+}

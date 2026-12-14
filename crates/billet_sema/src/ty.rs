@@ -310,8 +310,41 @@ impl TypeArena {
     }
 
     #[must_use]
+    pub fn is_signed_int(&self, id: TyId) -> bool {
+        matches!(self.get(id), Ty::Int(w) if w.is_signed())
+    }
+
+    #[must_use]
     pub fn is_float(&self, id: TyId) -> bool {
         matches!(self.get(id), Ty::Float(_))
+    }
+
+    #[must_use]
+    pub fn is_numeric(&self, id: TyId) -> bool {
+        self.is_int(id) || self.is_float(id)
+    }
+
+    #[must_use]
+    pub fn is_ordered(&self, id: TyId) -> bool {
+        self.is_numeric(id)
+    }
+
+    #[must_use]
+    pub fn is_equatable(&self, id: TyId) -> bool {
+        matches!(
+            self.get(id),
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Flag(_) | Ty::Ptr(_)
+        )
+    }
+
+    #[must_use]
+    pub fn is_printable(&self, id: TyId) -> bool {
+        match self.get(id) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Flag(_) => true,
+            Ty::Slice(e) => e == self.ty_u8,
+            Ty::Array { elem, .. } => elem == self.ty_u8,
+            _ => false,
+        }
     }
 
     #[must_use]

@@ -1,0 +1,5 @@
+// expect-error: E0006
+proc main() : i32 {
+    val s: byte[] = "unterminated
+    ret i32(0)
+}

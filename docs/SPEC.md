@@ -33,15 +33,19 @@ Every type has an explicit bit width and deterministic layout:
 
 ### Safe vs `raw` Operations
 
-- `val` bindings are immutable; `var` bindings are mutable.
-- Narrow integer operations (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`) wrap and sign-extend to their exact declared width at both `-O0` and `-O2`.
-- Runtime traps write a descriptive message to `stderr` and exit with code `101`:
-  - `billet runtime trap: integer division or modulo by zero`
-  - `billet runtime trap: signed integer division overflow (i64::MIN / -1)`
-  - `billet runtime trap: slice index out of bounds`
-  - `billet runtime trap: shift count out of range (>= bit width)`
-- Pointer dereferencing (`*p`), pointer arithmetic, raw address casts (both to and from `T*`), and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`.
-- Explicit casts (`u16(x)`, `u32(x)`, `i64(x)`, `f32(x)`, `f64(x)`, `byte(x)`) are required; implicit narrowing is forbidden. Bitwise, shift, and `%` operators on floats are rejected (`E0207`).
+- `val` bindings are immutable; `var` bindings are mutable. Mutating a `val` or read-only `.rdata` string slice via indexing or `io.clear`/`io.read`/`mem.zero`/`mem.copy` is rejected at compile time (`E0212` / `E0217`).
+- Conservative stack escape analysis (`E0216`) prevents returning slices derived from local stack arrays.
+- `mem.copy(dst, src)` provides `memmove` semantics (safe for overlapping slices).
+- Narrow integer operations (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`) wrap and sign-extend to their exact declared width at both `-O0` and `-O2`; `bool(x)` normalizes via `x != 0`.
+- Float-to-unsigned casts (`u64(f)`, etc.) use saturating semantics (negative and `NaN` values clamp to `0`; values in `[2^63, 2^64)` convert accurately).
+- Runtime traps include source location (`file:line`), write a descriptive message to `stderr`, and exit with code `101`:
+  - `billet runtime trap at <file>:<line>: integer division or modulo by zero`
+  - `billet runtime trap at <file>:<line>: signed integer division overflow` (all signed widths `i8`/`i16`/`i32`/`i64`)
+  - `billet runtime trap at <file>:<line>: slice index out of bounds`
+  - `billet runtime trap at <file>:<line>: shift count out of range (>= bit width)`
+- Pointer dereferencing (`*p`), pointer arithmetic, raw address casts (both to and from `T*`), and volatile MMIO (`ld.vol`, `st.vol`) are permitted **only** inside `raw { ... }` blocks or `raw proc`. Taking `&` of an rvalue is rejected (`E0218`).
+- Explicit casts (`u16(x)`, `u32(x)`, `i64(x)`, `f32(x)`, `f64(x)`, `byte(x)`) are required; implicit narrowing is forbidden. Bitwise, shift, and `%` operators on floats, unary `-` on unsigned ints, and aggregate `==`/`<` comparisons are rejected (`E0207`).
+- Floating-point arguments and returns follow platform x86-64 XMM conventions (`XMM0..XMM3` positional slots on Win64; `XMM0..XMM7` on System V Linux; return in `XMM0`).
 
 ## 3. Grammar
 

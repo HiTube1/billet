@@ -38,6 +38,19 @@ impl<'a> FnLowerer<'a> {
                     _ => (8, false),
                 };
 
+                if matches!(tgt_kind, Ty::Bool) {
+                    if src_is_f32 {
+                        let z = self.emit_const(0);
+                        return self.emit_binop_w(crate::IrBinOp::F32Ne, v, z, 4);
+                    }
+                    if src_is_f64 {
+                        let z = self.emit_const(0);
+                        return self.emit_binop_w(crate::IrBinOp::F64Ne, v, z, 8);
+                    }
+                    let z = self.emit_const(0);
+                    return self.emit_binop_w(crate::IrBinOp::Ne, v, z, fw);
+                }
+
                 if src_is_f32 || src_is_f64 || tgt_is_f32 || tgt_is_f64 {
                     if (src_is_f32 && tgt_is_f32) || (src_is_f64 && tgt_is_f64) {
                         return v;

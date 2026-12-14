@@ -1,0 +1,9 @@
+// expect-error: E0112
+flag F { A, B }
+proc main() : i32 {
+    val f: F = F.A
+    cmp f {
+        + : ret i32(0)
+    }
+    ret i32(0)
+}

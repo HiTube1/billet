@@ -22,8 +22,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -j 2 -- -D warnings
-      - name: Run tests
+      - name: Run workspace tests (unit + E2E + negative safety matrix)
         run: cargo test --workspace -j 2
+      - name: Run cleanroom audit
+        run: cargo xtask audit
+      - name: Verify PE32+ and ELF64 binaries
+        run: cargo xtask verify-bin
+      - name: Run deterministic mutation & differential fuzzer
+        run: cargo xtask fuzz --seed 42 --iters 2000
       - name: Build release compiler
         run: cargo build --release --bin billet -j 2
       - name: Smoke test Win64 PE32+ and Linux ELF64 cross-compilation
@@ -32,11 +38,11 @@ jobs:
           BIN=./target/release/billet
           if [ -f ./target/release/billet.exe ]; then BIN=./target/release/billet.exe; fi
           "$BIN" --version
-          "$BIN" build --target win64 -O2 -o /tmp/port_win64.exe examples/port_parser.blt
-          "$BIN" build --target linux-x64 -O2 -o /tmp/port_linux examples/port_parser.blt
+          "$BIN" build --target win64 -O2 -o target/port_win64.exe examples/port_parser.blt
+          "$BIN" build --target linux-x64 -O2 -o target/port_linux examples/port_parser.blt
           if [ "$(uname -s)" = "Linux" ]; then
-            chmod +x /tmp/port_linux
-            /tmp/port_linux
+            chmod +x target/port_linux
+            ./target/port_linux
           else
-            /tmp/port_win64.exe
+            ./target/port_win64.exe
           fi

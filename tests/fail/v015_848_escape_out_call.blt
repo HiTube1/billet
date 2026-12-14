@@ -1,0 +1,15 @@
+// expect-error: E0216
+proc get_out(o: mut byte[][]) : mut byte[][] {
+    ret o
+}
+
+proc bad(out: mut byte[][]) {
+    var local_buf: byte[4] = [65, 66, 67, 68]
+    get_out(out)[0] = local_buf
+}
+
+proc main() : i32 {
+    var slots: byte[][1] = ["abcd"]
+    bad(slots)
+    ret 0
+}

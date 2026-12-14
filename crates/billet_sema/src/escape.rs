@@ -121,6 +121,11 @@ impl<'a> Sema<'a> {
         for local in &self.cur_locals {
             if local.is_param && self.ty_can_contain_mut_ref(local.ty) {
                 state.caller_escaping.insert(local.id);
+                state
+                    .backing_locals
+                    .entry(local.id)
+                    .or_default()
+                    .insert(local.id);
             }
         }
 
@@ -153,13 +158,86 @@ impl<'a> Sema<'a> {
     }
 
     fn expr_is_caller_escaping(&self, expr_id: ExprId, state: &EscapeState) -> bool {
-        if let Some(root) = self.expr_root_local(expr_id) {
-            if state.caller_escaping.contains(&root) {
-                return true;
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
+                Some(Resolution::Local(lid)) => {
+                    state.caller_escaping.contains(lid)
+                        || state.backing_locals.get(lid).is_some_and(|set| {
+                            set.iter().any(|b| state.caller_escaping.contains(b))
+                        })
+                }
+                Some(
+                    Resolution::Proc(_)
+                    | Resolution::FlagVariant { .. }
+                    | Resolution::Cast(_)
+                    | Resolution::Intrinsic(_)
+                    | Resolution::ModuleNamespace(_)
+                    | Resolution::FlagNamespace(_),
+                )
+                | None => false,
+            },
+            Expr::Unary { op, operand } => match op {
+                UnaryOp::AddrOf
+                | UnaryOp::Deref
+                | UnaryOp::Neg
+                | UnaryOp::Not
+                | UnaryOp::BitNot => self.expr_is_caller_escaping(*operand, state),
+            },
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_is_caller_escaping(*lhs, state)
+                    || self.expr_is_caller_escaping(*rhs, state)
             }
+            Expr::Call { callee, args } => {
+                let is_cast = matches!(self.resolutions.get(callee), Some(Resolution::Cast(_)));
+                if is_cast {
+                    args.iter().any(|&a| self.expr_is_caller_escaping(a, state))
+                } else if self.ty_can_contain_ref(self.expr_ty_of(expr_id)) {
+                    args.iter().any(|&a| {
+                        (self.coerce_array_to_slice.contains(&a)
+                            || self.ty_can_contain_ref(self.expr_ty_of(a)))
+                            && self.expr_is_caller_escaping(a, state)
+                    })
+                } else {
+                    false
+                }
+            }
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .any(|&(_, fe, _)| self.expr_is_caller_escaping(fe, state)),
+            Expr::ArrayLit(elems) => elems
+                .iter()
+                .any(|&e| self.expr_is_caller_escaping(e, state)),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                (self.coerce_array_to_slice.contains(&expr_id)
+                    || self.ty_can_contain_ref(self.expr_ty_of(expr_id)))
+                    && self.expr_is_caller_escaping(*base, state)
+            }
+            Expr::Catch { expr, handler, .. } => {
+                self.expr_is_caller_escaping(*expr, state)
+                    || self
+                        .block_tail_expr(*handler)
+                        .is_some_and(|e| self.expr_is_caller_escaping(e, state))
+            }
+            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
+                CmpArmBody::Expr(e) => self.expr_is_caller_escaping(e, state),
+                CmpArmBody::Block(b) => self
+                    .block_tail_expr(b)
+                    .is_some_and(|e| self.expr_is_caller_escaping(e, state)),
+            }),
+            Expr::IntLit(_)
+            | Expr::FloatLit(_)
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StrLit(_)
+            | Expr::Zero
+            | Expr::LdVol(_)
+            | Expr::StVol { .. }
+            | Expr::SizeOf(_)
+            | Expr::AlignOf(_) => false,
         }
-        let back = self.expr_backing_locals(expr_id, &state.backing_locals);
-        back.iter().any(|b| state.caller_escaping.contains(b))
     }
 
     fn target_writes_to_caller_escaping(&self, target: ExprId, state: &EscapeState) -> bool {

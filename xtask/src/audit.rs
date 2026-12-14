@@ -270,11 +270,12 @@ pub fn run_audit() -> ExitCode {
         }
     }
 
-    // Architectural check: the 6 Sema AST-analysis functions must be 100% exhaustive (0 `_ =>` wildcards).
+    // Architectural check: the 7 Sema AST-analysis functions must be 100% exhaustive (0 `_ =>` wildcards).
     let exhaustive_sema_fns = [
         "fn stmt_contains_break(",
         "fn expr_contains_break(",
         "fn expr_is_stack_derived(",
+        "fn expr_is_caller_escaping(",
         "fn expr_backing_locals(",
         "fn stmt_always_returns(",
         "fn stmt_always_diverges(",

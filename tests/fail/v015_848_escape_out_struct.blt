@@ -1,0 +1,16 @@
+// expect-error: E0216
+data OutWrap {
+    dst: mut byte[][]
+}
+
+proc bad(out: mut byte[][]) {
+    var local_buf: byte[4] = [66, 67, 68, 69]
+    val w: OutWrap = OutWrap { dst: out }
+    w.dst[0] = local_buf
+}
+
+proc main() : i32 {
+    var slots: byte[][1] = ["abcd"]
+    bad(slots)
+    ret 0
+}

@@ -1,0 +1,12 @@
+// expect-error: E0216
+proc bad(out: mut byte[][]) {
+    var local_buf: byte[4] = [67, 68, 69, 70]
+    val arr: mut byte[][][1] = [out]
+    arr[0][0] = local_buf
+}
+
+proc main() : i32 {
+    var slots: byte[][1] = ["abcd"]
+    bad(slots)
+    ret 0
+}

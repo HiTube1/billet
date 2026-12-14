@@ -1,0 +1,19 @@
+// expect-error: E0216
+data OutWrap {
+    dst: mut byte[][]
+}
+
+proc store_w(w: OutWrap, src: byte[]) {
+    w.dst[0] = src
+}
+
+proc bad(out: mut byte[][]) {
+    var local_buf: byte[4] = [69, 70, 71, 72]
+    store_w(OutWrap { dst: out }, local_buf)
+}
+
+proc main() : i32 {
+    var slots: byte[][1] = ["abcd"]
+    bad(slots)
+    ret 0
+}

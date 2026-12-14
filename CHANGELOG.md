@@ -2,6 +2,13 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.1.5+848] - 2026-12-14
+
+### Complete `caller_escaping` Soundness Fix (Zero Compound-Expression UAR Bypasses)
+- **Escape Analysis (`crates/billet_sema/src/escape.rs`)**: Seeded `state.backing_locals` with each caller-escaping `mut T[]`/`T*` parameter's own `LocalId` and replaced `expr_is_caller_escaping` with a 100% exhaustive recursive AST walker covering every `Expr` variant (`Ident`, `Unary`, `Binary`, `Call`, `Field`, `Index`, `StructLit`, `ArrayLit`, `Catch`, `CmpExpr`). Eliminates all safe-code UAR bypasses via `get_out(out)[0] = local_buf`, `OutWrap { dst: out }`, `[out]`, `cmp`, and wrapped helper calls (`E0216`).
+- **Audit Gate (`xtask/src/audit.rs`)**: Added `fn expr_is_caller_escaping(` to `exhaustive_sema_fns` (7 exhaustive Sema AST functions with 0 `_ =>` wildcards).
+- **Regression Suite**: Added 5 new negative tests (`tests/fail/v015_848_escape_out_*.blt`) verifying all compound `caller_escaping` bypass vectors are rejected with `E0216`.
+
 ## [0.1.5+844] - 2026-12-14
 
 ### Critical Soundness Fixes, Nested `at_ret`, CLI Hardening & 6-Stage Verification Matrix

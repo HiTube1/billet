@@ -11,6 +11,7 @@ pub enum TokenKind {
     Proc,
     Val,
     Var,
+    Mut,
     If,
     Else,
     Rep,
@@ -529,11 +530,26 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             self.push_tok(TokenKind::CharLit, start, self.pos, u32::from(byte_val));
         } else {
-            diags.push(Diagnostic::error(
-                "E0007",
-                self.span(start, self.pos),
-                "unterminated character literal",
-            ));
+            // Scan forward on the same line for a closing `'` to recover cleanly from
+            // multi-byte UTF-8 or multi-character literals (e.g. 'я', '😀', 'ab') with one E0007.
+            let mut found_close = false;
+            while let Some(c) = self.peek() {
+                if c == b'\'' {
+                    self.pos += 1;
+                    found_close = true;
+                    break;
+                }
+                if c == b'\n' || c == b'\r' || c == 0 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            let msg = if found_close {
+                "character literal must be a single byte"
+            } else {
+                "unterminated character literal"
+            };
+            diags.push(Diagnostic::error("E0007", self.span(start, self.pos), msg));
         }
     }
 
@@ -741,6 +757,7 @@ impl<'a> Lexer<'a> {
             "proc" => Some(TokenKind::Proc),
             "val" => Some(TokenKind::Val),
             "var" => Some(TokenKind::Var),
+            "mut" => Some(TokenKind::Mut),
             "if" => Some(TokenKind::If),
             "else" => Some(TokenKind::Else),
             "rep" => Some(TokenKind::Rep),
@@ -920,6 +937,13 @@ mod tests {
         let mut diags = DiagBag::new();
         let ts = lex(fid, src, &mut interner, &mut diags);
         (ts, diags)
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_char_with_single_e0007() {
+        let (_, diags) = lex_src("val c: byte = 'я';".as_bytes());
+        let codes: Vec<&str> = diags.items().iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["E0007"]);
     }
 
     #[test]

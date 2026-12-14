@@ -817,6 +817,121 @@ fn run_cartesian_matrix_fuzz() -> Result<(usize, usize), String> {
     Ok((total, executed))
 }
 
+fn run_v015_adversarial_suites(rng: &mut Rng) -> Result<usize, String> {
+    let mut checked = 0usize;
+
+    // 1. Control-flow + aliasing generator (`rep` loops, `at_ret` LIFO, `Wrap[]`, `byte[][]`, `i64*[]`, `T[]` vs `mut T[]`).
+    let cf_alias_cases: [(&str, &str); 6] = [
+        (
+            "adv_mut_slice_loop_ok.blt",
+            "inc sys.io\nproc main() : i32 {\n    var buf: byte[4] = [byte(65), byte(66), byte(67), byte(68)];\n    var s: mut byte[] = buf;\n    var i: u64 = 0;\n    rep i < s.len {\n        s[i] = byte(65 + i);\n        i = i + 1;\n    }\n    val ro: byte[] = s;\n    io.out(ro);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_lifo_at_ret_mut_slice_ok.blt",
+            "inc sys.io\nproc main() : i32 {\n    var buf: byte[3] = [byte(48), byte(49), byte(50)];\n    var s: mut byte[] = buf;\n    at_ret { io.out(s); }\n    at_ret { s[0] = byte(57); }\n    s[1] = byte(56);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_loop_ro_slice_reject.blt",
+            "proc main() : i32 { var buf: byte[4] = zero; var s: byte[] = buf; var i: i32 = 0; rep i < 2 { if i == 1 { s[0] = byte(88); } s = \"ro\"; i = i + 1; } ret i32(0); }\n",
+        ),
+        (
+            "adv_wrap_slice_alias_reject.blt",
+            "data Wrap { s: mut byte[] }\nproc main() : i32 { var buf: byte[4] = zero; var arr: Wrap[1] = [Wrap { s: buf }]; var ws: mut Wrap[] = arr; ws[0].s = \"ro\"; ret i32(0); }\n",
+        ),
+        (
+            "adv_slice_of_slices_reject.blt",
+            "proc main() : i32 { var buf: byte[4] = zero; var arr: byte[][1] = [buf]; var ss: mut byte[][] = arr; ss[0] = \"ro\"; arr[0][0] = byte(88); ret i32(0); }\n",
+        ),
+        (
+            "adv_ptr_slice_alias_escape_reject.blt",
+            "proc leak() : i64* { var x: i64 = 7; var out: i64*[1] = [zero]; var ps: mut i64*[] = out; raw { ps[0] = &x; } ret out[0]; }\nproc main() : i32 { val _p: i64* = leak(); ret i32(0); }\n",
+        ),
+    ];
+    for (name, src) in cf_alias_cases {
+        let _ = check_matrix_program(name, src)?;
+        checked += 1;
+    }
+
+    // 2. Aggregate + `at_ret` differential generator (`S3`, `S5`, `S24`, `byte[4]`, `S16!E16` in `cmp`/`catch`).
+    let agg_at_ret_cases: [(&str, &str); 4] = [
+        (
+            "adv_cmp_s3_at_ret.blt",
+            "inc sys.io\ndata S3 { a: u8, b: u8, c: u8 }\nproc main() : i32 {\n    val r: S3 = cmp i32(1) {\n        1 : { var s: S3 = S3 { a: u8(11), b: u8(22), c: u8(33) }; at_ret { s.a = u8(99); s.b = u8(99); s.c = u8(99); } s }\n        _ : { S3 { a: u8(0), b: u8(0), c: u8(0) } }\n    };\n    io.out(u64(r.a), \" \", u64(r.b), \" \", u64(r.c));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_cmp_s5_at_ret.blt",
+            "inc sys.io\ndata S5 { a: u8, b: u8, c: u8, d: u8, e: u8 }\nproc main() : i32 {\n    val r: S5 = cmp i32(2) {\n        2 : { var s: S5 = S5 { a: u8(1), b: u8(2), c: u8(3), d: u8(4), e: u8(5) }; at_ret { s.e = u8(255); } s }\n        _ : { zero }\n    };\n    io.out(u64(r.a), \" \", u64(r.e));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_catch_arr4_at_ret.blt",
+            "inc sys.io\nproc fail_arr() : byte[4]!i32 { trap i32(1); }\nproc main() : i32 {\n    val r: byte[4] = fail_arr() catch _e {\n        var a: byte[4] = [byte(10), byte(20), byte(30), byte(40)];\n        at_ret { a[0] = byte(99); a[3] = byte(99); }\n        a\n    };\n    io.out(u64(r[0]), \" \", u64(r[3]));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_catch_s16_err_at_ret.blt",
+            "inc sys.io\ndata S16 { x: i64, y: i64 }\ndata E16 { code: i64, aux: i64 }\nproc fail_eu() : S16!E16 { trap E16 { code: 7, aux: 9 }; }\nproc main() : i32 {\n    val r: S16 = fail_eu() catch e {\n        var s: S16 = S16 { x: e.code * 10, y: e.aux * 10 };\n        at_ret { s.x = -1; s.y = -1; }\n        s\n    };\n    io.out(r.x, \" \", r.y);\n    ret i32(0);\n}\n",
+        ),
+    ];
+    for (name, src) in agg_at_ret_cases {
+        run_differential_source(name, src.as_bytes())?;
+        checked += 1;
+    }
+
+    // 3. Struct ABI & self-aliasing generator (`S3`/`S5`/`S7` inside `Outer`, `sret` self-aliasing `x = rotate(x)`, float structs, `u16` flags).
+    let abi_cases: [(&str, &str); 3] = [
+        (
+            "adv_abi_outer_s3_s7.blt",
+            "inc sys.io\ndata S3 { a: u8, b: u8, c: u8 }\ndata S7 { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8 }\ndata Outer { s3: S3, guard: u64, s7: S7 }\nproc make_outer() : Outer {\n    ret Outer { s3: S3 { a: u8(3), b: u8(4), c: u8(5) }, guard: u64(0x11223344), s7: S7 { a: u8(1), b: u8(2), c: u8(3), d: u8(4), e: u8(5), f: u8(6), g: u8(7) } };\n}\nproc main() : i32 {\n    val o: Outer = make_outer();\n    io.out(u64(o.s3.c), \" \", o.guard, \" \", u64(o.s7.g));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_abi_sret_self_alias.blt",
+            "inc sys.io\ndata S24 { a: i64, b: i64, c: i64 }\nproc rotate(x: S24) : S24 { ret S24 { a: x.b, b: x.c, c: x.a }; }\nproc main() : i32 {\n    var v: S24 = S24 { a: 1, b: 2, c: 3 };\n    v = rotate(v);\n    v = rotate(v);\n    io.out(v.a, \" \", v.b, \" \", v.c);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "adv_abi_float_struct.blt",
+            "inc sys.io\ndata Vec2 { x: f64, y: f32 }\nproc add_v(a: Vec2, b: Vec2) : Vec2 { ret Vec2 { x: a.x + b.x, y: a.y + b.y }; }\nproc main() : i32 {\n    val r: Vec2 = add_v(Vec2 { x: 1.5, y: f32(2.25) }, Vec2 { x: 2.5, y: f32(3.75) });\n    io.out(i64(r.x), \" \", i64(r.y));\n    ret i32(0);\n}\n",
+        ),
+    ];
+    for (name, src) in abi_cases {
+        run_differential_source(name, src.as_bytes())?;
+        checked += 1;
+    }
+
+    // 4. UTF-8 / Lexer-Parser adversarial fuzz generator (random UTF-8, surrogates, invalid bytes, deep nesting).
+    let utf8_samples: [&[u8]; 6] = [
+        "proc main() : i32 { val c: byte = 'я'; ret i32(0); }".as_bytes(),
+        "proc main() : i32 { val c: byte = '😀'; ret i32(0); }".as_bytes(),
+        b"proc main() : i32 { val s: byte[] = \"\\u{D800}\\u{110000}\\xZZ\"; ret i32(0); }",
+        b"\xFF\xFE\xFDproc main() : i32 { ret 0; }",
+        b"proc main() : i32 { val x: mut mut i32 = 0; ret x; }",
+        b"flag Empty {} proc main() : i32 { ret 0; }",
+    ];
+    for sample in utf8_samples {
+        run_pipeline_no_panic(sample)?;
+        checked += 1;
+    }
+    for _ in 0..16 {
+        let len = 8 + rng.gen_range(96);
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            let b = match rng.gen_range(8) {
+                0 => b'\'',
+                1 => b'"',
+                2 => b'\\',
+                3 => b'(',
+                4 => b'{',
+                5 => b'[',
+                6 => 0xC0u8.wrapping_add(u8::try_from(rng.gen_range(64)).unwrap_or(0)),
+                _ => u8::try_from(rng.gen_range(256)).unwrap_or(0),
+            };
+            raw.push(b);
+        }
+        run_pipeline_no_panic(&raw)?;
+        checked += 1;
+    }
+
+    Ok(checked)
+}
+
 pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     let mut rng = Rng::new(seed);
     let seeds = collect_seeds();
@@ -867,6 +982,13 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let adv_count = match run_v015_adversarial_suites(&mut rng) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fuzz v015-adversarial FAIL: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // 3. Run mutation fuzzing + Mini-Csmith differential oracle.
     let csmith_every = (iters / 60).max(20);
@@ -903,7 +1025,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     }
 
     println!(
-        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, matrix={matrix_total}/{matrix_exec} exec, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
+        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, matrix={matrix_total}/{matrix_exec} exec, adv={adv_count}, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
     );
     ExitCode::SUCCESS
 }

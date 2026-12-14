@@ -1,0 +1,7 @@
+// expect-error: E0217
+proc main() : i32 {
+    val buf: byte[4] = [byte(1), byte(2), byte(3), byte(4)];
+    var s: mut byte[] = buf;
+    s[0] = byte(88);
+    ret i32(0);
+}

@@ -2,6 +2,19 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.1.5+155] - 2026-12-14
+
+### Total Soundness, `T[]` vs `mut T[]` Type Split & Zero-Escape Hardening
+- **Type-Level `T[]` vs `mut T[]` Slice Split (`billet_lexer`, `billet_ast`, `billet_parser`, `billet_sema`)**: Added the `mut` keyword and `mut T[]` slice type syntax (`Ty::Slice { elem, is_mut }`). `mut T[]` implicitly coerces to read-only `T[]`; `T[]` and immutable `val T[N]` never coerce to `mut T[]` (`E0217`). Mutating slice elements (`s[i] = ...`) and mutating intrinsics (`mem.copy` dst, `mem.zero`, `io.read`, `io.clear`) require `mut T[]`. Deleted single-pass `cur_local_ro_slice` taint completely, eliminating all `.rdata` `SIGSEGV` and `val`-immutability bypasses across loops, `at_ret`, struct-slice aliasing, and slice-of-slices aliasing.
+- **Fixed-Point, Alias-Aware Stack-Escape Analysis (`crates/billet_sema/src/escape.rs`)**: Replaced single-pass `cur_local_stack_derived` with a 2-phase monotonic fixed-point pass tracking `backing_locals` across `rep` loops, `at_ret`, `cmp`/`catch`, and writes through aliased slices/pointers (`ps[0] = &x` -> taints `out` -> `ret out[0]` rejected with `E0216`), with zero `_ =>` AST wildcards.
+- **Pre-`at_ret` Tail Aggregate Snapshotting (`crates/billet_ir/src/lower/stmt.rs`)**: `FnLowerer::lower_block` now snapshots non-scalar tail values (structs, arrays, slices, error unions) into a fresh stack slot before running `emit_defers_down_to(defer_mark)`, preventing `at_ret` cleanups from corrupting aggregates returned from `cmp` or `catch` blocks.
+- **Sema, Lexer & CLI Hardening**:
+  - Rejected empty `flag Empty {}` declarations with `E0221` (`crates/billet_sema/src/decls.rs`).
+  - Recovered cleanly in `lex_char` on multi-byte UTF-8 literals (e.g. `'я'`, `'😀'`) with a single `E0007` instead of a multi-error cascade (`crates/billet_lexer/src/lib.rs`).
+  - Hardened `billet test` with `is_symlink_or_reparse` checks on root and `.blt` entries and RAII `TempFileGuard` cleanup (`crates/billet_cli/src/main.rs`).
+  - Propagated Unix signal termination codes (`128 + sig`) in `billet run` (`crates/billet_cli/src/main.rs`).
+- **Verification & Regression Suite**: Added 9 new negative tests (`tests/fail/v015_*.blt`), `tests/pass/v015_cmp_catch_at_ret_agg.blt`, lexer UTF-8 single-error unit test, and 4 new adversarial generators in `xtask/src/fuzz.rs` (control-flow + aliasing, aggregate + `at_ret`, struct ABI/self-aliasing, and UTF-8/lexer-parser fuzzing).
+
 ## [0.1.4] - 2026-12-14
 
 ### Architectural Bug-Class Elimination & Matrix Verification

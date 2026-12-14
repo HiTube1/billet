@@ -1,0 +1,6 @@
+// expect-error: E0221
+flag Empty {}
+
+proc main() : i32 {
+    ret i32(0);
+}

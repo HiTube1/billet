@@ -22,6 +22,17 @@ impl<'a> FnLowerer<'a> {
             last_val = self.lower_stmt(stmt_id, wanted);
         }
         if !self.terminated {
+            if self.defer_stack.len() > defer_mark {
+                if let (Some(ty), Some(src_val)) = (tail_ty, last_val) {
+                    let abi = self.typed.types.abi_of(ty);
+                    if !matches!(abi, AbiClass::Scalar { .. } | AbiClass::Void) {
+                        let tmp_slot = self.alloc_slot(abi.size().max(1), abi.align().max(1));
+                        let tmp_addr = self.emit_stack_addr(tmp_slot);
+                        self.emit_store_val(tmp_addr, src_val, ty);
+                        last_val = Some(tmp_addr);
+                    }
+                }
+            }
             self.emit_defers_down_to(defer_mark);
         }
         self.defer_stack.truncate(defer_mark);
@@ -220,7 +231,7 @@ impl<'a> FnLowerer<'a> {
                 let iter_ty = self.expr_ty(iter);
                 let iter_addr = self.lower_expr(iter);
                 let (data_ptr, len_val, elem_ty) = match self.typed.types.get(iter_ty) {
-                    Ty::Slice(e) => {
+                    Ty::Slice { elem: e, .. } => {
                         let ptr = self.new_vreg();
                         self.emit(
                             Some(ptr),

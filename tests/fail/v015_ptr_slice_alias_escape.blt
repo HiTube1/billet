@@ -1,0 +1,15 @@
+// expect-error: E0216
+proc leak() : i64* {
+    var x: i64 = 42;
+    var out: i64*[1] = [zero];
+    var ps: mut i64*[] = out;
+    raw {
+        ps[0] = &x;
+    }
+    ret out[0];
+}
+
+proc main() : i32 {
+    val _p: i64* = leak();
+    ret i32(0);
+}

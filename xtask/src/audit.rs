@@ -275,7 +275,7 @@ pub fn run_audit() -> ExitCode {
         "fn stmt_contains_break(",
         "fn expr_contains_break(",
         "fn expr_is_stack_derived(",
-        "fn expr_is_ro_slice(",
+        "fn expr_backing_locals(",
         "fn stmt_always_returns(",
         "fn stmt_always_diverges(",
     ];
@@ -402,7 +402,7 @@ pub fn run_audit() -> ExitCode {
         }
     }
     // Capacity/binary-encoding guards impractical as small UTF-8 .blt files are unit-tested directly
-    let exempt: [&str; 4] = ["E0010", "E0011", "E0115", "E0221"];
+    let exempt: [&str; 3] = ["E0010", "E0011", "E0115"];
     for code in &active_error_codes {
         if exempt.contains(&code.as_str()) {
             continue;

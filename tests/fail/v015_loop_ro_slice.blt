@@ -1,0 +1,14 @@
+// expect-error: E0217
+proc main() : i32 {
+    var buf: byte[5] = zero;
+    var s: byte[] = buf;
+    var i: i32 = 0;
+    rep i < 2 {
+        if i == 1 {
+            s[0] = byte(88);
+        }
+        s = "hello";
+        i = i + 1;
+    }
+    ret i32(0);
+}

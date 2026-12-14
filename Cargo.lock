@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "billet_ast"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_span",
 ]
 
 [[package]]
 name = "billet_cli"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_ast",
  "billet_codegen_x64",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "billet_codegen_x64"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_diag",
  "billet_ir",
@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "billet_diag"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_span",
 ]
 
 [[package]]
 name = "billet_ir"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "billet_lexer"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_diag",
  "billet_span",
@@ -65,14 +65,14 @@ dependencies = [
 
 [[package]]
 name = "billet_linker"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_codegen_x64",
 ]
 
 [[package]]
 name = "billet_parser"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "billet_sema"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -93,11 +93,11 @@ dependencies = [
 
 [[package]]
 name = "billet_span"
-version = "0.1.4"
+version = "0.1.5+155"
 
 [[package]]
 name = "xtask"
-version = "0.1.4"
+version = "0.1.5+155"
 dependencies = [
  "billet_ast",
  "billet_codegen_x64",

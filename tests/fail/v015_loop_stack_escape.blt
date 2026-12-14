@@ -1,0 +1,19 @@
+// expect-error: E0216
+proc leak() : byte[] {
+    var buf: byte[4] = zero;
+    var r: byte[] = "ok";
+    var i: i32 = 0;
+    rep i < 2 {
+        if i == 1 {
+            ret r;
+        }
+        r = buf;
+        i = i + 1;
+    }
+    ret "ok";
+}
+
+proc main() : i32 {
+    val _s: byte[] = leak();
+    ret i32(0);
+}

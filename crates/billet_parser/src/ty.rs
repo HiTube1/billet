@@ -8,8 +8,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_inner(&mut self) -> Option<TypeId> {
-        let (name, mut span) = self.expect_ident("expected type name")?;
-        let mut ty = self.ast.alloc_type(TypeNode::Named(name), span)?;
+        let mut pending_mut = if self.cur_kind() == TokenKind::Mut {
+            let tok = self.bump();
+            Some(self.stream.span_of(tok))
+        } else {
+            None
+        };
+        let (name, name_span) = self.expect_ident("expected type name")?;
+        let mut span = pending_mut.map_or(name_span, |ms| ms.merge(name_span));
+        let mut ty = self.ast.alloc_type(TypeNode::Named(name), name_span)?;
 
         // Postfix modifiers: `*`, `[N]`, `[]`, `?`, `!E`
         loop {
@@ -24,7 +31,18 @@ impl<'a> Parser<'a> {
                     if self.cur_kind() == TokenKind::RBracket {
                         let close = self.bump();
                         span = span.merge(self.stream.span_of(close));
-                        ty = self.ast.alloc_type(TypeNode::Slice(ty), span)?;
+                        // If another `[]` immediately follows (e.g. `mut byte[][]`), apply `mut`
+                        // to the outer slice so `mut byte[][]` means a mutable slice of `byte[]`.
+                        let next_is_slice = self.cur_kind() == TokenKind::LBracket
+                            && self.peek_at(1).kind == TokenKind::RBracket;
+                        let is_mut = if next_is_slice {
+                            false
+                        } else {
+                            pending_mut.take().is_some()
+                        };
+                        ty = self
+                            .ast
+                            .alloc_type(TypeNode::Slice { elem: ty, is_mut }, span)?;
                     } else if self.cur_kind() == TokenKind::IntLit {
                         let len_tok = self.bump();
                         let len = self.stream.int_value(len_tok).unwrap_or(0);
@@ -44,11 +62,25 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Question => {
+                    if let Some(ms) = pending_mut.take() {
+                        self.error(
+                            "E0110",
+                            ms,
+                            "`mut` qualifier is only valid on slice types (`mut T[]`)",
+                        );
+                    }
                     let tok = self.bump();
                     span = span.merge(self.stream.span_of(tok));
                     ty = self.ast.alloc_type(TypeNode::Optional(ty), span)?;
                 }
                 TokenKind::Bang => {
+                    if let Some(ms) = pending_mut.take() {
+                        self.error(
+                            "E0110",
+                            ms,
+                            "`mut` qualifier is only valid on slice types (`mut T[]`)",
+                        );
+                    }
                     self.bump();
                     let err_ty = self.parse_type()?;
                     let err_span = self.ast.type_span(err_ty).unwrap_or(span);
@@ -63,6 +95,13 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+        }
+        if let Some(ms) = pending_mut {
+            self.error(
+                "E0110",
+                ms,
+                "`mut` qualifier is only valid on slice types (`mut T[]`)",
+            );
         }
         Some(ty)
     }

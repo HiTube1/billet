@@ -202,7 +202,7 @@ pub enum TypeNode {
     Named(SymId),
     Ptr(TypeId),
     Array { elem: TypeId, len: u64 },
-    Slice(TypeId),
+    Slice { elem: TypeId, is_mut: bool },
     Optional(TypeId),
     ErrorUnion { ok: TypeId, err: TypeId },
 }

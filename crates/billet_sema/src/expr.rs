@@ -1,7 +1,7 @@
 use crate::scope::LocalBinding;
 use crate::ty::{AbiClass, Ty, TyId};
 use crate::{Resolution, Sema, SysIntrinsic};
-use billet_ast::{BinaryOp, CmpArmBody, Expr, ExprId, Stmt, UnaryOp};
+use billet_ast::{BinaryOp, Expr, ExprId, Stmt, UnaryOp};
 use billet_span::{Span, SymId};
 use std::collections::HashSet;
 
@@ -65,7 +65,7 @@ impl<'a> Sema<'a> {
                     self.error("E0207", span, "index must be an integer");
                 }
                 match self.types.get(bty) {
-                    Ty::Slice(elem) | Ty::Array { elem, .. } => elem,
+                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } => elem,
                     Ty::Ptr(elem) => {
                         if self.in_raw_depth == 0 {
                             self.error(
@@ -96,9 +96,6 @@ impl<'a> Sema<'a> {
                     Ty::ErrorUnion { ok, err } => {
                         self.scopes.push_scope();
                         if let Some(lid) = self.alloc_local(err_binding, err, false, false) {
-                            if self.type_contains_slice(err) {
-                                self.cur_local_ro_slice.insert(lid);
-                            }
                             self.cur_expr_locals.insert(expr_id, lid);
                             self.scopes.define(
                                 err_binding,
@@ -380,7 +377,8 @@ impl<'a> Sema<'a> {
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "comparison operand types do not match");
                 } else if lt != self.types.ty_error && !self.types.is_equatable(lt) {
-                    if matches!(self.types.get(lt), Ty::Slice(e) if e == self.types.ty_u8) {
+                    if matches!(self.types.get(lt), Ty::Slice { elem, .. } if elem == self.types.ty_u8)
+                    {
                         self.error(
                             "E0207",
                             span,
@@ -526,7 +524,7 @@ impl<'a> Sema<'a> {
 
         // Built-in `.len` on slices and arrays
         if self.interner.resolve(field) == "len"
-            && matches!(self.types.get(bty), Ty::Slice(_) | Ty::Array { .. })
+            && matches!(self.types.get(bty), Ty::Slice { .. } | Ty::Array { .. })
         {
             return self.types.ty_u64;
         }
@@ -660,36 +658,40 @@ impl<'a> Sema<'a> {
             }
             SysIntrinsic::IoRead => {
                 if args.len() != 1 {
-                    self.error("E0207", span, "`io.read` expects 1 `byte[]` argument");
+                    self.error("E0207", span, "`io.read` expects 1 `mut byte[]` argument");
                 }
                 if let Some(&arg) = args.first() {
-                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
-                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
-                    self.check_mutable_slice_dst(arg, span);
+                    let aty = self.check_expr(arg, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, aty, arg, span);
                 }
                 self.types.ty_u64
             }
             SysIntrinsic::IoClear | SysIntrinsic::MemZero => {
                 if args.len() != 1 {
-                    self.error("E0207", span, "expected 1 `byte[]` argument");
+                    self.error("E0207", span, "expected 1 `mut byte[]` argument");
                 }
                 if let Some(&arg) = args.first() {
-                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
-                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
-                    self.check_mutable_slice_dst(arg, span);
+                    let aty = self.check_expr(arg, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, aty, arg, span);
                 }
                 self.types.ty_void
             }
             SysIntrinsic::MemCopy => {
                 if args.len() != 2 {
-                    self.error("E0207", span, "`mem.copy` expects 2 `byte[]` arguments");
+                    self.error(
+                        "E0207",
+                        span,
+                        "`mem.copy` expects `(mut byte[], byte[])` arguments",
+                    );
                 }
                 for (idx, &arg) in args.iter().take(2).enumerate() {
-                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
-                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
-                    if idx == 0 {
-                        self.check_mutable_slice_dst(arg, span);
-                    }
+                    let expected_ty = if idx == 0 {
+                        self.types.ty_mut_byte_slice
+                    } else {
+                        self.types.ty_byte_slice
+                    };
+                    let aty = self.check_expr(arg, Some(expected_ty));
+                    self.check_assignable(expected_ty, aty, arg, span);
                 }
                 self.types.ty_u64
             }
@@ -776,7 +778,7 @@ impl<'a> Sema<'a> {
 
     fn check_array_lit(&mut self, elems: &[ExprId], expected: Option<TyId>, span: Span) -> TyId {
         let exp_elem = expected.and_then(|e| match self.types.get(e) {
-            Ty::Array { elem, .. } | Ty::Slice(elem) => Some(elem),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } => Some(elem),
             _ => None,
         });
         let mut elem_ty = exp_elem;
@@ -803,11 +805,51 @@ impl<'a> Sema<'a> {
         if expected == actual || expected == self.types.ty_error || actual == self.types.ty_error {
             return;
         }
-        // Array T[N] -> Slice T[] coercion
-        if let (Ty::Slice(se), Ty::Array { elem: ae, .. }) =
-            (self.types.get(expected), self.types.get(actual))
+        // Slice mutability subtyping: `mut T[]` implicitly coerces to read-only `T[]`,
+        // while `T[]` NEVER coerces to `mut T[]`.
+        if let (
+            Ty::Slice {
+                elem: se,
+                is_mut: exp_mut,
+            },
+            Ty::Slice {
+                elem: ae,
+                is_mut: act_mut,
+            },
+        ) = (self.types.get(expected), self.types.get(actual))
         {
             if se == ae {
+                if !exp_mut && act_mut {
+                    return;
+                }
+                if exp_mut && !act_mut {
+                    self.error(
+                        "E0217",
+                        span,
+                        "cannot coerce read-only slice `T[]` to mutable slice `mut T[]`",
+                    );
+                    return;
+                }
+            }
+        }
+        // Array T[N] -> Slice `T[]` or `mut T[]` coercion
+        if let (
+            Ty::Slice {
+                elem: se,
+                is_mut: exp_mut,
+            },
+            Ty::Array { elem: ae, .. },
+        ) = (self.types.get(expected), self.types.get(actual))
+        {
+            if se == ae {
+                if exp_mut && !self.expr_is_mutable_lvalue(expr_id) {
+                    self.error(
+                        "E0217",
+                        span,
+                        "cannot coerce immutable array `val T[N]` or rvalue to mutable slice `mut T[]`",
+                    );
+                    return;
+                }
                 self.coerce_array_to_slice.insert(expr_id);
                 return;
             }
@@ -839,7 +881,8 @@ impl<'a> Sema<'a> {
                     .get(base.index())
                     .copied()
                     .unwrap_or(self.types.ty_error);
-                matches!(self.types.get(bty), Ty::Slice(_) | Ty::Ptr(_)) || self.is_lvalue(*base)
+                matches!(self.types.get(bty), Ty::Slice { .. } | Ty::Ptr(_))
+                    || self.is_lvalue(*base)
             }
             Expr::Unary {
                 op: UnaryOp::Deref, ..
@@ -848,16 +891,28 @@ impl<'a> Sema<'a> {
         }
     }
 
-    pub(super) fn check_mutable_slice_dst(&mut self, arg: ExprId, span: Span) {
-        if self.expr_is_ro_slice(arg) {
-            self.error(
-                "E0217",
-                span,
-                "cannot pass read-only slice (string literal in .rdata) to mutating intrinsic",
-            );
-            return;
+    pub(super) fn expr_is_mutable_lvalue(&self, expr_id: ExprId) -> bool {
+        let Some(expr) = self.ast.expr(expr_id) else {
+            return false;
+        };
+        match expr {
+            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
+                Some(Resolution::Local(lid)) => {
+                    self.cur_locals.get(lid.index()).is_some_and(|l| l.is_mut)
+                }
+                _ => false,
+            },
+            Expr::Field { base, .. } => self.expr_is_mutable_lvalue(*base),
+            Expr::Index { base, .. } => match self.types.get(self.expr_ty(*base)) {
+                Ty::Slice { is_mut, .. } => is_mut,
+                Ty::Ptr(_) => self.in_raw_depth > 0,
+                _ => self.expr_is_mutable_lvalue(*base),
+            },
+            Expr::Unary {
+                op: UnaryOp::Deref, ..
+            } => self.in_raw_depth > 0,
+            _ => false,
         }
-        self.check_lvalue_mutable(arg, span);
     }
 
     pub(super) fn check_const_fits(&mut self, val: i128, ty: TyId, span: Span) {
@@ -881,134 +936,6 @@ impl<'a> Sema<'a> {
             self.types.get(ty),
             Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Flag(_)
         )
-    }
-
-    pub(super) fn expr_is_ro_slice(&self, expr_id: ExprId) -> bool {
-        let Some(expr) = self.ast.expr(expr_id) else {
-            return false;
-        };
-        let ty = self.expr_ty(expr_id);
-        match expr {
-            Expr::StrLit(_) => true,
-            Expr::Zero => self.type_contains_slice(ty),
-            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
-                Some(Resolution::Local(lid)) => self.cur_local_ro_slice.contains(lid),
-                Some(
-                    Resolution::Proc(_)
-                    | Resolution::FlagVariant { .. }
-                    | Resolution::Cast(_)
-                    | Resolution::Intrinsic(_)
-                    | Resolution::ModuleNamespace(_)
-                    | Resolution::FlagNamespace(_),
-                )
-                | None => false,
-            },
-            Expr::Call { .. } | Expr::LdVol(_) => self.type_contains_slice(ty),
-            Expr::Unary { op, operand } => {
-                self.expr_is_ro_slice(*operand)
-                    || (matches!(op, UnaryOp::Deref) && self.type_contains_slice(ty))
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.expr_is_ro_slice(*lhs) || self.expr_is_ro_slice(*rhs)
-            }
-            Expr::StructLit { fields, .. } => {
-                fields.iter().any(|&(_, fe, _)| self.expr_is_ro_slice(fe))
-            }
-            Expr::ArrayLit(elems) => elems.iter().any(|&e| self.expr_is_ro_slice(e)),
-            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_is_ro_slice(*base),
-            Expr::Catch { expr, handler, .. } => {
-                self.expr_is_ro_slice(*expr)
-                    || self
-                        .block_tail_expr(*handler)
-                        .is_some_and(|e| self.expr_is_ro_slice(e))
-            }
-            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
-                CmpArmBody::Expr(e) => self.expr_is_ro_slice(e),
-                CmpArmBody::Block(b) => self
-                    .block_tail_expr(b)
-                    .is_some_and(|e| self.expr_is_ro_slice(e)),
-            }),
-            Expr::IntLit(_)
-            | Expr::FloatLit(_)
-            | Expr::BoolLit(_)
-            | Expr::CharLit(_)
-            | Expr::StVol { .. }
-            | Expr::SizeOf(_)
-            | Expr::AlignOf(_) => false,
-        }
-    }
-
-    pub(super) fn expr_is_stack_derived(&self, expr_id: ExprId) -> bool {
-        if self.coerce_array_to_slice.contains(&expr_id) {
-            return true;
-        }
-        let Some(expr) = self.ast.expr(expr_id) else {
-            return false;
-        };
-        match expr {
-            Expr::Ident(_) => match self.resolutions.get(&expr_id) {
-                Some(Resolution::Local(lid)) => self.cur_local_stack_derived.contains(lid),
-                Some(
-                    Resolution::Proc(_)
-                    | Resolution::FlagVariant { .. }
-                    | Resolution::Cast(_)
-                    | Resolution::Intrinsic(_)
-                    | Resolution::ModuleNamespace(_)
-                    | Resolution::FlagNamespace(_),
-                )
-                | None => false,
-            },
-            Expr::Unary { op, operand } => match op {
-                UnaryOp::AddrOf => self.expr_roots_in_local(*operand),
-                UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Deref => {
-                    self.expr_is_stack_derived(*operand)
-                }
-            },
-            Expr::Binary { lhs, rhs, .. } => {
-                self.expr_is_stack_derived(*lhs) || self.expr_is_stack_derived(*rhs)
-            }
-            Expr::StructLit { fields, .. } => fields
-                .iter()
-                .any(|&(_, fe, _)| self.expr_is_stack_derived(fe)),
-            Expr::ArrayLit(elems) => elems.iter().any(|&e| self.expr_is_stack_derived(e)),
-            Expr::Field { base, .. } | Expr::Index { base, .. } => {
-                self.expr_is_stack_derived(*base)
-            }
-            Expr::Catch { expr, handler, .. } => {
-                self.expr_is_stack_derived(*expr)
-                    || self
-                        .block_tail_expr(*handler)
-                        .is_some_and(|e| self.expr_is_stack_derived(e))
-            }
-            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
-                CmpArmBody::Expr(e) => self.expr_is_stack_derived(e),
-                CmpArmBody::Block(b) => self
-                    .block_tail_expr(b)
-                    .is_some_and(|e| self.expr_is_stack_derived(e)),
-            }),
-            Expr::IntLit(_)
-            | Expr::FloatLit(_)
-            | Expr::BoolLit(_)
-            | Expr::CharLit(_)
-            | Expr::StrLit(_)
-            | Expr::Zero
-            | Expr::Call { .. }
-            | Expr::LdVol(_)
-            | Expr::StVol { .. }
-            | Expr::SizeOf(_)
-            | Expr::AlignOf(_) => false,
-        }
-    }
-
-    fn expr_roots_in_local(&self, expr_id: ExprId) -> bool {
-        let Some(expr) = self.ast.expr(expr_id) else {
-            return false;
-        };
-        match expr {
-            Expr::Ident(_) => matches!(self.resolutions.get(&expr_id), Some(Resolution::Local(_))),
-            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_roots_in_local(*base),
-            _ => false,
-        }
     }
 
     pub(super) fn block_tail_expr(&self, blk_id: billet_ast::BlockId) -> Option<ExprId> {

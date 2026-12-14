@@ -1,0 +1,13 @@
+// expect-error: E0217
+data Wrap {
+    s: mut byte[]
+}
+
+proc main() : i32 {
+    var buf: byte[5] = zero;
+    var arr: Wrap[1] = [Wrap { s: buf }];
+    var ws: mut Wrap[] = arr;
+    ws[0].s = "hello";
+    arr[0].s[0] = byte(88);
+    ret i32(0);
+}

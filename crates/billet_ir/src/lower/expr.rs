@@ -47,7 +47,7 @@ impl<'a> FnLowerer<'a> {
                 let bty = self.expr_ty(base);
                 let idx_val = self.lower_expr(index);
                 match self.typed.types.get(bty) {
-                    Ty::Slice(elem) => {
+                    Ty::Slice { elem, .. } => {
                         let saddr = self.lower_expr(base);
                         let ptr = self.new_vreg();
                         self.emit(
@@ -414,7 +414,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 let bty = self.expr_ty(base);
                 match self.typed.types.get(bty) {
-                    Ty::Slice(_) => {
+                    Ty::Slice { .. } => {
                         let saddr = self.lower_expr(base);
                         let len_addr = self.emit_add_const(saddr, 8);
                         let d = self.new_vreg();

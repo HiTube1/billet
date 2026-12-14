@@ -18,7 +18,7 @@ impl<'a> FnLowerer<'a> {
                     let aty = self.expr_ty(arg);
                     let v = self.lower_expr_coerced(arg);
                     match self.typed.types.get(aty) {
-                        Ty::Slice(_) | Ty::Array { .. } => {
+                        Ty::Slice { .. } | Ty::Array { .. } => {
                             let ptr = self.new_vreg();
                             self.emit(
                                 Some(ptr),

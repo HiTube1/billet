@@ -1,0 +1,42 @@
+inc sys.io
+
+data S24 {
+    a: i64,
+    b: i64,
+    c: i64
+}
+
+proc fail_s24() : S24!i32 {
+    trap i32(1);
+}
+
+proc main() : i32 {
+    val from_cmp: S24 = cmp i32(1) {
+        1 : {
+            var s: S24 = S24 { a: 42, b: 100, c: 200 };
+            at_ret {
+                s.a = 999;
+                s.b = 999;
+                s.c = 999;
+            }
+            s
+        }
+        _ : { S24 { a: 0, b: 0, c: 0 } }
+    };
+
+    val from_catch: S24 = fail_s24() catch _e {
+        var s: S24 = S24 { a: 55, b: 300, c: 400 };
+        at_ret {
+            s.a = 888;
+            s.b = 888;
+            s.c = 888;
+        }
+        s
+    };
+
+    io.out(from_cmp.a, " ", from_catch.a);
+    if from_cmp.a != 42 || from_catch.a != 55 {
+        ret i32(1);
+    }
+    ret i32(0);
+}

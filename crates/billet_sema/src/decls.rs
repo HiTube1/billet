@@ -39,6 +39,16 @@ impl<'a> Sema<'a> {
             };
             let mut seen = HashSet::new();
             let mut variants = Vec::with_capacity(f.variants.len().min(65_536));
+            if f.variants.is_empty() {
+                self.error(
+                    "E0221",
+                    f.span,
+                    format!(
+                        "flag `{}` must declare at least one variant",
+                        self.interner.resolve(f.name)
+                    ),
+                );
+            }
             if f.variants.len() > 65_536 {
                 self.error(
                     "E0221",
@@ -213,9 +223,10 @@ impl<'a> Sema<'a> {
                 self.pending_layout_checks.push((arr_ty, span));
                 arr_ty
             }
-            TypeNode::Slice(elem) => {
+            TypeNode::Slice { elem, is_mut } => {
                 let t = self.resolve_type(elem);
-                self.types.intern(Ty::Slice(t))
+                self.require_value_type(t, span, "slice element type");
+                self.types.intern(Ty::Slice { elem: t, is_mut })
             }
             TypeNode::Optional(inner) => {
                 let _ = self.resolve_type(inner);

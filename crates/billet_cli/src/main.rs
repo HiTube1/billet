@@ -4,7 +4,10 @@ mod safe_path;
 use billet_codegen_x64::Target;
 use billet_ir::OptLevel;
 use driver::EmitFlags;
-use safe_path::{read_source_capped, write_file_atomic, write_unique_temp_exe, SafeRelPath};
+use safe_path::{
+    is_symlink_or_reparse, read_source_capped, write_file_atomic, write_unique_temp_exe,
+    SafeRelPath,
+};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -358,13 +361,30 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         .map_err(|e| format!("failed to execute compiled binary: {e}"))?;
     drop(tmp_guard);
 
-    let code = status.code().unwrap_or(1);
+    let code = exit_code_from_status(status);
     if let Ok(exit_u8) = u8::try_from(code) {
         Ok(ExitCode::from(exit_u8))
     } else {
         // Preserve full 32-bit Windows exit codes > 255 or negative NTSTATUS codes.
         std::process::exit(code);
     }
+}
+
+#[cfg(unix)]
+fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128i32.saturating_add(sig)
+    } else {
+        1
+    }
+}
+
+#[cfg(not(unix))]
+fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
 }
 
 fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
@@ -378,14 +398,30 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!("unknown flag `{raw}` for `billet test`"));
     }
     let path = validate_cli_path(raw)?;
+    let root_meta = fs::symlink_metadata(&path)
+        .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(format!(
+            "refusing to traverse symlink or reparse point `{}`",
+            path.display()
+        ));
+    }
     let mut files = Vec::new();
-    if path.is_dir() {
+    if root_meta.is_dir() {
         let entries = fs::read_dir(&path)
             .map_err(|e| format!("failed to read test dir `{}`: {e}", path.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
             let ep = entry.path();
             if ep.extension().and_then(|s| s.to_str()) == Some("blt") {
+                let emeta = fs::symlink_metadata(&ep)
+                    .map_err(|e| format!("failed to stat `{}`: {e}", ep.display()))?;
+                if is_symlink_or_reparse(&emeta) {
+                    return Err(format!(
+                        "refusing to read symlink or reparse point `{}`",
+                        ep.display()
+                    ));
+                }
                 files.push(ep);
             }
         }
@@ -402,9 +438,11 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
         match driver::compile_bytes(&file.display().to_string(), &src, tgt, OptLevel::O2) {
             Ok(bytes) => {
                 let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
-                let tmp = write_unique_temp_exe("billet_test", ext, &bytes)?;
-                let ok = Command::new(&tmp).status().is_ok_and(|s| s.success());
-                let _ = fs::remove_file(&tmp);
+                let tmp_guard = TempFileGuard(write_unique_temp_exe("billet_test", ext, &bytes)?);
+                let ok = Command::new(&tmp_guard.0)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                drop(tmp_guard);
                 if ok {
                     println!("PASS {}", file.display());
                     passed += 1;

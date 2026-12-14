@@ -1,0 +1,6 @@
+// expect-error: E0212
+proc main() : i32 {
+    val x: i32 = 1;
+    x = 2;
+    ret x;
+}

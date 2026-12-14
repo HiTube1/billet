@@ -144,7 +144,7 @@ impl<'a> Sema<'a> {
             }
             // Pointers and slices break value cycles
             Ty::Ptr(_)
-            | Ty::Slice(_)
+            | Ty::Slice { .. }
             | Ty::Error
             | Ty::Void
             | Ty::Bool

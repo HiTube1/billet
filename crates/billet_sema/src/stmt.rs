@@ -49,12 +49,6 @@ impl<'a> Sema<'a> {
                 };
                 self.require_value_type(final_ty, span, "`val` binding");
                 if let Some(lid) = self.alloc_local(name, final_ty, false, false) {
-                    if self.expr_is_stack_derived(init) {
-                        self.cur_local_stack_derived.insert(lid);
-                    }
-                    if self.expr_is_ro_slice(init) {
-                        self.cur_local_ro_slice.insert(lid);
-                    }
                     self.cur_stmt_locals.insert(stmt_id, lid);
                     self.scopes.define(
                         name,
@@ -79,12 +73,6 @@ impl<'a> Sema<'a> {
                 };
                 self.require_value_type(final_ty, span, "`var` binding");
                 if let Some(lid) = self.alloc_local(name, final_ty, true, false) {
-                    if self.expr_is_stack_derived(init) {
-                        self.cur_local_stack_derived.insert(lid);
-                    }
-                    if self.expr_is_ro_slice(init) {
-                        self.cur_local_ro_slice.insert(lid);
-                    }
                     self.cur_stmt_locals.insert(stmt_id, lid);
                     self.scopes.define(
                         name,
@@ -106,12 +94,7 @@ impl<'a> Sema<'a> {
                 if cty != self.types.ty_bool && cty != self.types.ty_error {
                     self.error("E0207", span, "`if` condition must have type `bool`");
                 }
-                let pre_ro = self.cur_local_ro_slice.clone();
-                let pre_stack = self.cur_local_stack_derived.clone();
                 let _ = self.check_block(then_blk, None);
-                let then_ro = std::mem::replace(&mut self.cur_local_ro_slice, pre_ro.clone());
-                let then_stack =
-                    std::mem::replace(&mut self.cur_local_stack_derived, pre_stack.clone());
                 if let Some(eb) = else_branch {
                     match eb {
                         ElseBranch::If(nested) => {
@@ -121,19 +104,11 @@ impl<'a> Sema<'a> {
                             let _ = self.check_block(eblk, None);
                         }
                     }
-                    self.cur_local_ro_slice.extend(then_ro);
-                    self.cur_local_stack_derived.extend(then_stack);
-                } else {
-                    // Without an `else` branch, flow may skip `then_blk`; join pre and then.
-                    self.cur_local_ro_slice.extend(then_ro);
-                    self.cur_local_stack_derived.extend(then_stack);
                 }
                 self.types.ty_void
             }
             Stmt::Rep { kind, body } => {
                 self.scopes.push_scope();
-                let pre_ro = self.cur_local_ro_slice.clone();
-                let pre_stack = self.cur_local_stack_derived.clone();
                 match kind {
                     RepKind::Forever => {}
                     RepKind::Cond(cond) => {
@@ -145,7 +120,7 @@ impl<'a> Sema<'a> {
                     RepKind::ForIn { binding, iter } => {
                         let ity = self.check_expr(iter, None);
                         let elem_ty = match self.types.get(ity) {
-                            Ty::Slice(e) | Ty::Array { elem: e, .. } => e,
+                            Ty::Slice { elem: e, .. } | Ty::Array { elem: e, .. } => e,
                             Ty::Error => self.types.ty_error,
                             _ => {
                                 self.error(
@@ -157,12 +132,6 @@ impl<'a> Sema<'a> {
                             }
                         };
                         if let Some(lid) = self.alloc_local(binding, elem_ty, false, false) {
-                            if self.expr_is_stack_derived(iter) {
-                                self.cur_local_stack_derived.insert(lid);
-                            }
-                            if self.expr_is_ro_slice(iter) {
-                                self.cur_local_ro_slice.insert(lid);
-                            }
                             self.cur_stmt_locals.insert(stmt_id, lid);
                             self.scopes.define(
                                 binding,
@@ -178,8 +147,6 @@ impl<'a> Sema<'a> {
                 self.in_loop_depth += 1;
                 let _ = self.check_block(body, None);
                 self.in_loop_depth -= 1;
-                self.cur_local_ro_slice.extend(pre_ro);
-                self.cur_local_stack_derived.extend(pre_stack);
                 self.scopes.pop_scope();
                 self.types.ty_void
             }
@@ -206,13 +173,6 @@ impl<'a> Sema<'a> {
                         } else {
                             let ety = self.check_expr(e, Some(ok_expected));
                             self.check_assignable(ok_expected, ety, e, span);
-                            if self.expr_is_stack_derived(e) {
-                                self.error(
-                                    "E0216",
-                                    span,
-                                    "cannot return slice or pointer referencing local stack memory (use-after-return)",
-                                );
-                            }
                         }
                     }
                     None => {
@@ -247,13 +207,6 @@ impl<'a> Sema<'a> {
                     Ty::ErrorUnion { err, .. } => {
                         let ety = self.check_expr(expr, Some(err));
                         self.check_assignable(err, ety, expr, span);
-                        if self.expr_is_stack_derived(expr) {
-                            self.error(
-                                "E0216",
-                                span,
-                                "cannot trap slice or pointer referencing local stack memory (use-after-return)",
-                            );
-                        }
                     }
                     Ty::Error => {}
                     _ => {
@@ -299,24 +252,6 @@ impl<'a> Sema<'a> {
                 match op {
                     AssignOp::Assign => {
                         self.check_assignable(lhs_ty, rhs_ty, value, span);
-                        if let Some(Resolution::Local(lid)) = self.resolutions.get(&target).copied()
-                        {
-                            if self.expr_is_stack_derived(value) {
-                                self.cur_local_stack_derived.insert(lid);
-                            }
-                            if self.expr_is_ro_slice(value) {
-                                self.cur_local_ro_slice.insert(lid);
-                            } else {
-                                self.cur_local_ro_slice.remove(&lid);
-                            }
-                        } else if let Some(root_lid) = self.expr_root_local(target) {
-                            if self.expr_is_stack_derived(value) {
-                                self.cur_local_stack_derived.insert(root_lid);
-                            }
-                            if self.expr_is_ro_slice(value) {
-                                self.cur_local_ro_slice.insert(root_lid);
-                            }
-                        }
                     }
                     AssignOp::AddAssign
                     | AssignOp::SubAssign
@@ -374,17 +309,28 @@ impl<'a> Sema<'a> {
                     }
                 }
             }
-            Expr::Index { base, .. } => {
-                if self.expr_is_ro_slice(base) {
+            Expr::Index { base, .. } => match self.types.get(self.expr_ty(base)) {
+                Ty::Slice { is_mut: false, .. } => {
                     self.error(
                         "E0217",
                         span,
-                        "cannot mutate elements of read-only slice (string literal in .rdata)",
+                        "cannot mutate elements of read-only slice `T[]`; use `mut T[]`",
                     );
-                    return;
                 }
-                self.check_lvalue_mutable(base, span);
-            }
+                Ty::Slice { is_mut: true, .. } => {}
+                Ty::Ptr(_) => {
+                    if self.in_raw_depth == 0 {
+                        self.error(
+                            "E0205",
+                            span,
+                            "pointer index write requires `raw` block or `raw proc`",
+                        );
+                    }
+                }
+                _ => {
+                    self.check_lvalue_mutable(base, span);
+                }
+            },
             Expr::Field { base, .. } => {
                 self.check_lvalue_mutable(base, span);
             }
@@ -567,7 +513,7 @@ impl<'a> Sema<'a> {
         }
     }
 
-    fn expr_root_local(&self, expr_id: ExprId) -> Option<LocalId> {
+    pub(super) fn expr_root_local(&self, expr_id: ExprId) -> Option<LocalId> {
         let expr = self.ast.expr(expr_id)?;
         match expr {
             Expr::Ident(_) => match self.resolutions.get(&expr_id) {
@@ -713,11 +659,6 @@ impl<'a> Sema<'a> {
         let mut seen_ints: HashSet<i128> = HashSet::new();
         let mut arm_ty: Option<TyId> = expected;
 
-        let pre_ro = self.cur_local_ro_slice.clone();
-        let pre_stack = self.cur_local_stack_derived.clone();
-        let mut joined_ro: HashSet<LocalId> = HashSet::new();
-        let mut joined_stack: HashSet<LocalId> = HashSet::new();
-
         for arm in arms {
             match &arm.pattern {
                 Pattern::Wildcard(pspan) => {
@@ -812,14 +753,10 @@ impl<'a> Sema<'a> {
                 }
             }
 
-            self.cur_local_ro_slice = pre_ro.clone();
-            self.cur_local_stack_derived = pre_stack.clone();
             let bty = match arm.body {
                 CmpArmBody::Block(b) => self.check_block(b, arm_ty),
                 CmpArmBody::Expr(e) => self.check_expr(e, arm_ty),
             };
-            joined_ro.extend(self.cur_local_ro_slice.iter().copied());
-            joined_stack.extend(self.cur_local_stack_derived.iter().copied());
 
             let arm_diverges = match arm.body {
                 CmpArmBody::Block(b) => self.block_always_diverges(b),
@@ -853,21 +790,6 @@ impl<'a> Sema<'a> {
         }
 
         // Exhaustiveness check
-        let is_exhaustive = has_wildcard
-            || match self.types.get(sty) {
-                Ty::Flag(fid) => self
-                    .types
-                    .flag(fid)
-                    .is_some_and(|finfo| covered_variants.len() >= finfo.variants.len()),
-                Ty::Bool => covered_bools[0] && covered_bools[1],
-                _ => false,
-            };
-        if !is_exhaustive || arms.is_empty() {
-            joined_ro.extend(pre_ro);
-            joined_stack.extend(pre_stack);
-        }
-        self.cur_local_ro_slice = joined_ro;
-        self.cur_local_stack_derived = joined_stack;
         if !has_wildcard && sty != self.types.ty_error {
             match self.types.get(sty) {
                 Ty::Flag(fid) => {

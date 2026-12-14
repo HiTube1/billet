@@ -202,7 +202,7 @@ pub enum Ty {
     Float(FloatWidth),
     Ptr(TyId),
     Array { elem: TyId, len: u64 },
-    Slice(TyId),
+    Slice { elem: TyId, is_mut: bool },
     Optional(TyId),
     ErrorUnion { ok: TyId, err: TyId },
     Data(DataId),
@@ -255,6 +255,7 @@ pub struct TypeArena {
     pub ty_f32: TyId,
     pub ty_f64: TyId,
     pub ty_byte_slice: TyId,
+    pub ty_mut_byte_slice: TyId,
 }
 
 impl TypeArena {
@@ -279,7 +280,14 @@ impl TypeArena {
         let ty_i64 = add(Ty::Int(IntWidth::I64));
         let ty_f32 = add(Ty::Float(FloatWidth::F32));
         let ty_f64 = add(Ty::Float(FloatWidth::F64));
-        let ty_byte_slice = add(Ty::Slice(ty_u8));
+        let ty_byte_slice = add(Ty::Slice {
+            elem: ty_u8,
+            is_mut: false,
+        });
+        let ty_mut_byte_slice = add(Ty::Slice {
+            elem: ty_u8,
+            is_mut: true,
+        });
         Self {
             tys,
             datas: Vec::new(),
@@ -298,6 +306,7 @@ impl TypeArena {
             ty_f32,
             ty_f64,
             ty_byte_slice,
+            ty_mut_byte_slice,
         }
     }
 
@@ -366,7 +375,7 @@ impl TypeArena {
     pub fn is_printable(&self, id: TyId) -> bool {
         match self.get(id) {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Flag(_) => true,
-            Ty::Slice(e) => e == self.ty_u8,
+            Ty::Slice { elem, .. } => elem == self.ty_u8,
             Ty::Array { elem, .. } => elem == self.ty_u8,
             _ => false,
         }
@@ -409,7 +418,7 @@ impl TypeArena {
                     is_float: false,
                 }
             }
-            Ty::Slice(_) => AbiClass::Aggregate { size: 16, align: 8 },
+            Ty::Slice { .. } => AbiClass::Aggregate { size: 16, align: 8 },
             Ty::Array { .. } | Ty::Optional(_) | Ty::ErrorUnion { .. } => {
                 self.checked_abi_of(id).unwrap_or(AbiClass::Void)
             }

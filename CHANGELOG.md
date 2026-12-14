@@ -2,6 +2,17 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.1.4] - 2026-12-14
+
+### Architectural Bug-Class Elimination & Matrix Verification
+- **Linux CI & Temp Executable Hardening (`crates/billet_cli/src/safe_path.rs`, `xtask/src/fuzz.rs`)**: Fixed Linux `clippy::needless_bool` in `is_symlink_or_reparse` via explicit `#[cfg(windows)]` / `#[cfg(not(windows))]` implementations; tightened Unix temporary executable permissions from `0o755` to `0o700` with full error propagation and cleanup on failure.
+- **Zero-Wildcard Exhaustive Sema AST Analysis (`crates/billet_sema/src/{expr.rs, stmt.rs}`)**: Eliminated every `_ =>` catch-all wildcard across `stmt_contains_break`, `expr_contains_break`, `expr_is_stack_derived`, `expr_is_ro_slice`, `stmt_always_returns`, and `stmt_always_diverges`. Any new AST variant now causes a compile-time error until handled in every safety pass. Fixes `rep { val x = fail() catch _e { break } }` return-path bypass (`E0219`) and pointer-arithmetic stack escapes (`ret (&x) + 0`, `E0216`).
+- **Single-Gate `void` & Constant-Range Validation (`crates/billet_sema/src/{lib.rs, decls.rs, cycles.rs, expr.rs, stmt.rs}`)**: Routed `data` fields, `T[N]` array elements, `proc` parameters, `val`/`var` bindings, and `ret <expr>` in `void` procs through a single `require_value_type` gate (`E0207`); routed `IntLit`, `-IntLit`, `CharLit`, `@size_of`, `@align_of`, and `Pattern::IntLit` through a single `check_const_fits(i128)` gate (`E0207`).
+- **Whitelist-First `.rdata` Slice Protection (`crates/billet_sema/src/{lib.rs, expr.rs}`)**: Switched slice mutability from blacklist to conservative whitelist-first — `byte[]` parameters, call returns, `catch e` error bindings, `StrLit`, and `zero` slices are conservatively read-only (`E0217` on mutation), while slices derived from local mutable `var buf: byte[N]` remain writable.
+- **CLI Path & Optimizer Soundness (`crates/billet_cli/src/main.rs`, `crates/billet_ir/src/opt.rs`)**: Normalized `/` to `\` before UNC/DeviceNS prefix checks in `validate_cli_path` and `SafeRelPath::parse` (blocking mixed-slash `\/server\share`, `/\server\share`, `/./NUL`, `/?/UNC/...`); removed forced `signed = false` normalization in `fold_binop` so narrow-width constant folding matches `interp.rs` and x86-64 codegen.
+- **Cartesian Grammar-Matrix Fuzzer, Hard Safety Oracle & Delta-Shrinking (`xtask/src/fuzz.rs`)**: Added deterministic type × context Cartesian matrix testing with a Hard Safety Oracle (zero native signals/NTSTATUS crashes, zero `UninitRead`/`PointerLeak`, exact `Interp(O0) == Interp(O2) == Native -O0 == Native -O2` parity) and automatic line-level delta-shrinking on failure.
+- **Verifier, Interpreter Provenance & Static Audit Upgrades (`xtask/src/verify_bin.rs`, `crates/billet_ir/src/interp.rs`, `xtask/src/audit.rs`)**: Hardened `verify_prolog_no_jumps` against truncated REX/opcode streams with negative unit tests; propagated `ptr_tag` pointer provenance across `Store`/`Load`/`Cast`/`Call`/`Jump`/`Branch`/`Ret` with a dedicated `PointerLeak` unit test; upgraded `xtask audit` to enforce zero `_ =>` wildcards in the 6 Sema AST functions, ban stale `v0.1.1`/`v0.1.2` version strings in active docs/Sema, and ban `0o755`/ignored `fs::set_permissions` on temp executables.
+
 ## [0.1.3] - 2026-12-14
 
 ### Added — 6-Layer Automated Verification & Bug-Hunting Engine

@@ -1,0 +1,9 @@
+// expect-error: E0207
+data Big {
+    buf: byte[300]
+}
+
+proc main() : i32 {
+    val s: u8 = @size_of(Big);
+    ret i32(s);
+}

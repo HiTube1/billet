@@ -1,0 +1,9 @@
+// expect-error: E0217
+proc mutate_param(s: byte[]) : i32 {
+    s[0] = byte(65);
+    ret i32(0);
+}
+
+proc main() : i32 {
+    ret mutate_param("ro");
+}

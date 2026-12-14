@@ -180,6 +180,9 @@ impl<'a> Sema<'a> {
 
             for &(pname, pty) in &sig.params {
                 if let Some(lid) = self.alloc_local(pname, pty, false, true) {
+                    if self.type_contains_slice(pty) {
+                        self.cur_local_ro_slice.insert(lid);
+                    }
                     self.scopes.define(
                         pname,
                         LocalBinding {
@@ -243,6 +246,50 @@ impl<'a> Sema<'a> {
             is_param,
         });
         Some(id)
+    }
+
+    pub(crate) fn expr_ty(&self, id: ExprId) -> TyId {
+        self.expr_types
+            .get(id.index())
+            .copied()
+            .unwrap_or(self.types.ty_error)
+    }
+
+    pub(crate) fn require_value_type(&mut self, ty: TyId, span: Span, context: &str) {
+        if ty == self.types.ty_void {
+            self.error("E0207", span, format!("`void` is not allowed in {context}"));
+        }
+    }
+
+    pub(crate) fn type_contains_slice(&self, ty: TyId) -> bool {
+        self.type_contains_slice_depth(ty, 0)
+    }
+
+    fn type_contains_slice_depth(&self, ty: TyId, depth: usize) -> bool {
+        if depth >= MAX_TYPE_DEPTH {
+            return true;
+        }
+        match self.types.get(ty) {
+            ty::Ty::Slice(_) => true,
+            ty::Ty::Array { elem, .. } => self.type_contains_slice_depth(elem, depth + 1),
+            ty::Ty::Optional(inner) => self.type_contains_slice_depth(inner, depth + 1),
+            ty::Ty::ErrorUnion { ok, err } => {
+                self.type_contains_slice_depth(ok, depth + 1)
+                    || self.type_contains_slice_depth(err, depth + 1)
+            }
+            ty::Ty::Data(did) => self.types.data(did).is_some_and(|info| {
+                info.fields
+                    .iter()
+                    .any(|f| self.type_contains_slice_depth(f.ty, depth + 1))
+            }),
+            ty::Ty::Void
+            | ty::Ty::Bool
+            | ty::Ty::Int(_)
+            | ty::Ty::Float(_)
+            | ty::Ty::Ptr(_)
+            | ty::Ty::Flag(_)
+            | ty::Ty::Error => false,
+        }
     }
 }
 

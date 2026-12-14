@@ -28,7 +28,7 @@ impl<'a> Sema<'a> {
                 } else {
                     self.types.ty_i64
                 };
-                self.check_int_range(i128::from(v), ty, span);
+                self.check_const_fits(i128::from(v), ty, span);
                 ty
             }
             Expr::FloatLit(_) => {
@@ -39,8 +39,8 @@ impl<'a> Sema<'a> {
                 }
             }
             Expr::BoolLit(_) => self.types.ty_bool,
-            Expr::CharLit(_) => {
-                if let Some(exp) = expected {
+            Expr::CharLit(c) => {
+                let ty = if let Some(exp) = expected {
                     if self.types.is_int(exp) {
                         exp
                     } else {
@@ -48,7 +48,9 @@ impl<'a> Sema<'a> {
                     }
                 } else {
                     self.types.ty_u8
-                }
+                };
+                self.check_const_fits(i128::from(c), ty, span);
+                ty
             }
             Expr::StrLit(_) => self.types.ty_byte_slice,
             Expr::Zero => expected.unwrap_or(self.types.ty_i64),
@@ -94,6 +96,9 @@ impl<'a> Sema<'a> {
                     Ty::ErrorUnion { ok, err } => {
                         self.scopes.push_scope();
                         if let Some(lid) = self.alloc_local(err_binding, err, false, false) {
+                            if self.type_contains_slice(err) {
+                                self.cur_local_ro_slice.insert(lid);
+                            }
                             self.cur_expr_locals.insert(expr_id, lid);
                             self.scopes.define(
                                 err_binding,
@@ -221,17 +226,21 @@ impl<'a> Sema<'a> {
                 let t = self.resolve_type(tid);
                 let sz = self.types.abi_of(t).size();
                 self.const_eval.insert(expr_id, sz);
-                expected
+                let ty = expected
                     .filter(|&e| self.types.is_int(e))
-                    .unwrap_or(self.types.ty_u64)
+                    .unwrap_or(self.types.ty_u64);
+                self.check_const_fits(i128::from(sz), ty, span);
+                ty
             }
             Expr::AlignOf(tid) => {
                 let t = self.resolve_type(tid);
                 let al = self.types.abi_of(t).align();
                 self.const_eval.insert(expr_id, al);
-                expected
+                let ty = expected
                     .filter(|&e| self.types.is_int(e))
-                    .unwrap_or(self.types.ty_u64)
+                    .unwrap_or(self.types.ty_u64);
+                self.check_const_fits(i128::from(al), ty, span);
+                ty
             }
         };
         self.set_expr_ty(expr_id, ty)
@@ -283,7 +292,7 @@ impl<'a> Sema<'a> {
                         Some(exp) if self.types.is_signed_int(exp) => exp,
                         _ => self.types.ty_i64,
                     };
-                    self.check_int_range(-i128::from(v), ty, span);
+                    self.check_const_fits(-i128::from(v), ty, span);
                     self.set_expr_ty(operand, ty);
                     return ty;
                 }
@@ -851,14 +860,14 @@ impl<'a> Sema<'a> {
         self.check_lvalue_mutable(arg, span);
     }
 
-    pub(super) fn check_int_range(&mut self, val: i128, ty: TyId, span: Span) {
+    pub(super) fn check_const_fits(&mut self, val: i128, ty: TyId, span: Span) {
         if let Ty::Int(w) = self.types.get(ty) {
             if val < w.min_val() || val > w.max_val() {
                 self.error(
                     "E0207",
                     span,
                     format!(
-                        "integer literal `{val}` is out of range ({}..={})",
+                        "constant value `{val}` is out of range ({}..={})",
                         w.min_val(),
                         w.max_val()
                     ),
@@ -878,12 +887,30 @@ impl<'a> Sema<'a> {
         let Some(expr) = self.ast.expr(expr_id) else {
             return false;
         };
+        let ty = self.expr_ty(expr_id);
         match expr {
             Expr::StrLit(_) => true,
+            Expr::Zero => self.type_contains_slice(ty),
             Expr::Ident(_) => match self.resolutions.get(&expr_id) {
                 Some(Resolution::Local(lid)) => self.cur_local_ro_slice.contains(lid),
-                _ => false,
+                Some(
+                    Resolution::Proc(_)
+                    | Resolution::FlagVariant { .. }
+                    | Resolution::Cast(_)
+                    | Resolution::Intrinsic(_)
+                    | Resolution::ModuleNamespace(_)
+                    | Resolution::FlagNamespace(_),
+                )
+                | None => false,
             },
+            Expr::Call { .. } | Expr::LdVol(_) => self.type_contains_slice(ty),
+            Expr::Unary { op, operand } => {
+                self.expr_is_ro_slice(*operand)
+                    || (matches!(op, UnaryOp::Deref) && self.type_contains_slice(ty))
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_is_ro_slice(*lhs) || self.expr_is_ro_slice(*rhs)
+            }
             Expr::StructLit { fields, .. } => {
                 fields.iter().any(|&(_, fe, _)| self.expr_is_ro_slice(fe))
             }
@@ -901,7 +928,13 @@ impl<'a> Sema<'a> {
                     .block_tail_expr(b)
                     .is_some_and(|e| self.expr_is_ro_slice(e)),
             }),
-            _ => false,
+            Expr::IntLit(_)
+            | Expr::FloatLit(_)
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StVol { .. }
+            | Expr::SizeOf(_)
+            | Expr::AlignOf(_) => false,
         }
     }
 
@@ -915,12 +948,25 @@ impl<'a> Sema<'a> {
         match expr {
             Expr::Ident(_) => match self.resolutions.get(&expr_id) {
                 Some(Resolution::Local(lid)) => self.cur_local_stack_derived.contains(lid),
-                _ => false,
+                Some(
+                    Resolution::Proc(_)
+                    | Resolution::FlagVariant { .. }
+                    | Resolution::Cast(_)
+                    | Resolution::Intrinsic(_)
+                    | Resolution::ModuleNamespace(_)
+                    | Resolution::FlagNamespace(_),
+                )
+                | None => false,
             },
-            Expr::Unary {
-                op: UnaryOp::AddrOf,
-                operand,
-            } => self.expr_roots_in_local(*operand),
+            Expr::Unary { op, operand } => match op {
+                UnaryOp::AddrOf => self.expr_roots_in_local(*operand),
+                UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot | UnaryOp::Deref => {
+                    self.expr_is_stack_derived(*operand)
+                }
+            },
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_is_stack_derived(*lhs) || self.expr_is_stack_derived(*rhs)
+            }
             Expr::StructLit { fields, .. } => fields
                 .iter()
                 .any(|&(_, fe, _)| self.expr_is_stack_derived(fe)),
@@ -940,7 +986,17 @@ impl<'a> Sema<'a> {
                     .block_tail_expr(b)
                     .is_some_and(|e| self.expr_is_stack_derived(e)),
             }),
-            _ => false,
+            Expr::IntLit(_)
+            | Expr::FloatLit(_)
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StrLit(_)
+            | Expr::Zero
+            | Expr::Call { .. }
+            | Expr::LdVol(_)
+            | Expr::StVol { .. }
+            | Expr::SizeOf(_)
+            | Expr::AlignOf(_) => false,
         }
     }
 

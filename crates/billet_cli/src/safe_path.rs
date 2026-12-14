@@ -34,7 +34,8 @@ impl SafeRelPath {
         if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b':') {
             return Err(PathError::IllegalChars);
         }
-        if raw.starts_with("\\\\") || raw.starts_with("//") {
+        let norm = raw.replace('/', "\\");
+        if norm.starts_with("\\\\") || norm.starts_with("\\?") || norm.starts_with("\\.") {
             return Err(PathError::TraversalOrAbsolute);
         }
         let mut clean = PathBuf::new();
@@ -61,18 +62,17 @@ impl SafeRelPath {
 
 #[must_use]
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub fn read_source_capped(path: &Path) -> Result<Vec<u8>, String> {
@@ -170,7 +170,13 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to set executable permissions on `{}`: {e}",
+                tmp_path.display()
+            ));
+        }
     }
 
     if let Err(e) = fs::rename(&tmp_path, path) {
@@ -237,7 +243,15 @@ pub fn write_unique_temp_exe(prefix: &str, ext: &str, bytes: &[u8]) -> Result<Pa
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755));
+                    if let Err(e) =
+                        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
+                    {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(format!(
+                            "failed to set owner-only permissions on temporary executable `{}`: {e}",
+                            candidate.display()
+                        ));
+                    }
                 }
                 return Ok(candidate);
             }

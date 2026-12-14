@@ -177,9 +177,9 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
     let a_u = normalize_int_width(a, width, false);
     let b_u = normalize_int_width(b, width, false);
     match op {
-        IrBinOp::Add => Some(normalize_int_width(a.wrapping_add(b), width, false)),
-        IrBinOp::Sub => Some(normalize_int_width(a.wrapping_sub(b), width, false)),
-        IrBinOp::Mul => Some(normalize_int_width(a.wrapping_mul(b), width, false)),
+        IrBinOp::Add => Some(a.wrapping_add(b)),
+        IrBinOp::Sub => Some(a.wrapping_sub(b)),
+        IrBinOp::Mul => Some(a.wrapping_mul(b)),
         IrBinOp::SDiv => {
             if b_s == 0 || (a_s == smin && b_s == -1) || (a_s == i64::MIN && b_s == -1) {
                 None
@@ -220,12 +220,12 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
                 ))
             }
         }
-        IrBinOp::BitAnd => Some(normalize_int_width(a & b, width, false)),
-        IrBinOp::BitOr => Some(normalize_int_width(a | b, width, false)),
-        IrBinOp::BitXor => Some(normalize_int_width(a ^ b, width, false)),
+        IrBinOp::BitAnd => Some(a & b),
+        IrBinOp::BitOr => Some(a | b),
+        IrBinOp::BitXor => Some(a ^ b),
         IrBinOp::Shl => {
             let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
-            Some(normalize_int_width(a.wrapping_shl(sh), width, false))
+            Some(a.wrapping_shl(sh))
         }
         IrBinOp::LShr => {
             let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;

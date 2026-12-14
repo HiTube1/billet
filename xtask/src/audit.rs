@@ -217,6 +217,126 @@ pub fn run_audit() -> ExitCode {
                     path.display()
                 ));
             }
+            if code.contains("let _ = fs::set_permissions")
+                || code.contains("let _ = std::fs::set_permissions")
+            {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden ignored `fs::set_permissions` error (propagate instead)",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    // Check that temp-executable helpers (`write_unique_temp_exe`, `run_native`) never use `0o755`.
+    for temp_exe_path in [
+        Path::new("crates/billet_cli/src/safe_path.rs"),
+        Path::new("xtask/src/fuzz.rs"),
+    ] {
+        if let Ok(text) = fs::read_to_string(temp_exe_path) {
+            let mut in_temp_fn = false;
+            let mut brace_depth: usize = 0;
+            let mut seen_open = false;
+            for (idx, raw_line) in text.lines().enumerate() {
+                let line_no = idx + 1;
+                let (code, _) = strip_comments_and_strings(raw_line);
+                if !in_temp_fn
+                    && (code.contains("fn write_unique_temp_exe(")
+                        || code.contains("let run_native =")
+                        || code.contains("fn run_native("))
+                {
+                    in_temp_fn = true;
+                    brace_depth = 0;
+                    seen_open = false;
+                }
+                if in_temp_fn {
+                    let opens = code.chars().filter(|&c| c == '{').count();
+                    let closes = code.chars().filter(|&c| c == '}').count();
+                    if opens > 0 {
+                        seen_open = true;
+                    }
+                    if code.contains("0o755") {
+                        violations.push(format!(
+                            "{}:{line_no}: forbidden `0o755` on temporary executable (use `0o700`)",
+                            temp_exe_path.display()
+                        ));
+                    }
+                    brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+                    if seen_open && brace_depth == 0 {
+                        in_temp_fn = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // Architectural check: the 6 Sema AST-analysis functions must be 100% exhaustive (0 `_ =>` wildcards).
+    let exhaustive_sema_fns = [
+        "fn stmt_contains_break(",
+        "fn expr_contains_break(",
+        "fn expr_is_stack_derived(",
+        "fn expr_is_ro_slice(",
+        "fn stmt_always_returns(",
+        "fn stmt_always_diverges(",
+    ];
+    let mut sema_files = Vec::new();
+    collect_rs_files(Path::new("crates/billet_sema/src"), &mut sema_files);
+    sema_files.sort();
+    for sp in &sema_files {
+        let Ok(text) = fs::read_to_string(sp) else {
+            continue;
+        };
+        let mut active_fn: Option<&str> = None;
+        let mut brace_depth: usize = 0;
+        let mut seen_open = false;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let (code, _) = strip_comments_and_strings(raw_line);
+            if active_fn.is_none() {
+                for &sig in &exhaustive_sema_fns {
+                    if code.contains(sig) {
+                        active_fn = Some(sig);
+                        brace_depth = 0;
+                        seen_open = false;
+                        break;
+                    }
+                }
+            }
+            if let Some(sig) = active_fn {
+                let opens = code.chars().filter(|&c| c == '{').count();
+                let closes = code.chars().filter(|&c| c == '}').count();
+                if opens > 0 {
+                    seen_open = true;
+                }
+                if code.contains("_ =>") {
+                    violations.push(format!(
+                        "{}:{line_no}: forbidden `_ =>` wildcard inside exhaustive Sema AST function `{sig}`",
+                        sp.display()
+                    ));
+                }
+                brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+                if seen_open && brace_depth == 0 {
+                    active_fn = None;
+                }
+            }
+        }
+    }
+
+    // Documentation & diagnostic freshness check: ban stale hardcoded older release versions in active docs & sema.
+    let mut stale_check_paths: Vec<PathBuf> =
+        vec![PathBuf::from("README.md"), PathBuf::from("docs/SPEC.md")];
+    stale_check_paths.extend(sema_files);
+    for p in &stale_check_paths {
+        if let Ok(text) = fs::read_to_string(p) {
+            for (idx, line) in text.lines().enumerate() {
+                if line.contains("v0.1.1") || line.contains("v0.1.2") {
+                    violations.push(format!(
+                        "{}:{}: stale hardcoded version (`v0.1.1`/`v0.1.2`) found — update to current release or version-neutral wording",
+                        p.display(),
+                        idx + 1
+                    ));
+                }
+            }
         }
     }
 

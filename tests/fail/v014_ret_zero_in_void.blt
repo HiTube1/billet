@@ -1,0 +1,9 @@
+// expect-error: E0207
+proc noop() : void {
+    ret zero;
+}
+
+proc main() : i32 {
+    noop();
+    ret i32(0);
+}

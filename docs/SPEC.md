@@ -26,7 +26,7 @@ Every type has an explicit bit width and deterministic layout:
 | `T*` | 8 | 8 | Raw 64-bit pointer |
 | `T[N]` | `N * size(T)` | `align(T)` | Fixed inline array |
 | `T[]` | 16 | 8 | Fat slice `{ ptr: T*, len: u64 }`, bounds-checked |
-| `T?` | — | — | Planned for v0.2 (rejected in v0.1.1 with `E0215`) |
+| `T?` | — | — | Planned for v0.2 (rejected in v0.1 with `E0215`) |
 | `T!E` | `align_up(1, A) + max(S, E)` | `A` | Tagged error union `{ tag: u8, payload }` |
 | `flag` | 1 or 2 | 1 or 2 | `u8` (`<= 256` variants) or `u16` |
 | `data` | C-compatible layout | max field align | Explicit field offsets |

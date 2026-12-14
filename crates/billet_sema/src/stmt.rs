@@ -47,9 +47,7 @@ impl<'a> Sema<'a> {
                     }
                     None => init_ty,
                 };
-                if final_ty == self.types.ty_void {
-                    self.error("E0207", span, "cannot bind a `val` variable of type `void`");
-                }
+                self.require_value_type(final_ty, span, "`val` binding");
                 if let Some(lid) = self.alloc_local(name, final_ty, false, false) {
                     if self.expr_is_stack_derived(init) {
                         self.cur_local_stack_derived.insert(lid);
@@ -79,9 +77,7 @@ impl<'a> Sema<'a> {
                     }
                     None => init_ty,
                 };
-                if final_ty == self.types.ty_void {
-                    self.error("E0207", span, "cannot bind a `var` variable of type `void`");
-                }
+                self.require_value_type(final_ty, span, "`var` binding");
                 if let Some(lid) = self.alloc_local(name, final_ty, true, false) {
                     if self.expr_is_stack_derived(init) {
                         self.cur_local_stack_derived.insert(lid);
@@ -200,14 +196,23 @@ impl<'a> Sema<'a> {
                 };
                 match expr_opt {
                     Some(e) => {
-                        let ety = self.check_expr(e, Some(ok_expected));
-                        self.check_assignable(ok_expected, ety, e, span);
-                        if self.expr_is_stack_derived(e) {
+                        if ok_expected == self.types.ty_void {
+                            let _ = self.check_expr(e, None);
                             self.error(
-                                "E0216",
+                                "E0207",
                                 span,
-                                "cannot return slice or pointer referencing local stack memory (use-after-return)",
+                                "cannot return a value from a `void` procedure",
                             );
+                        } else {
+                            let ety = self.check_expr(e, Some(ok_expected));
+                            self.check_assignable(ok_expected, ety, e, span);
+                            if self.expr_is_stack_derived(e) {
+                                self.error(
+                                    "E0216",
+                                    span,
+                                    "cannot return slice or pointer referencing local stack memory (use-after-return)",
+                                );
+                            }
                         }
                     }
                     None => {
@@ -415,9 +420,9 @@ impl<'a> Sema<'a> {
             Stmt::Ret(_) | Stmt::Trap(_) => true,
             Stmt::Expr(e) => self.expr_always_diverges(*e),
             Stmt::If {
+                cond: _,
                 then_blk,
                 else_branch: Some(eb),
-                ..
             } => {
                 let then_r = self.block_always_returns(*then_blk);
                 let else_r = match eb {
@@ -426,6 +431,11 @@ impl<'a> Sema<'a> {
                 };
                 then_r && else_r
             }
+            Stmt::If {
+                cond: _,
+                then_blk: _,
+                else_branch: None,
+            } => false,
             Stmt::Cmp { scrutinee, arms } => {
                 self.cmp_is_exhaustive(*scrutinee, arms)
                     && !arms.is_empty()
@@ -439,7 +449,16 @@ impl<'a> Sema<'a> {
                 kind: RepKind::Forever,
                 body,
             } => !self.block_contains_break(*body),
-            _ => false,
+            Stmt::Rep {
+                kind: RepKind::Cond(_) | RepKind::ForIn { .. },
+                body: _,
+            }
+            | Stmt::Val { .. }
+            | Stmt::Var { .. }
+            | Stmt::AtRet(_)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Assign { .. } => false,
         }
     }
 
@@ -458,9 +477,9 @@ impl<'a> Sema<'a> {
             Stmt::Ret(_) | Stmt::Trap(_) | Stmt::Break | Stmt::Continue => true,
             Stmt::Expr(e) => self.expr_always_diverges(*e),
             Stmt::If {
+                cond: _,
                 then_blk,
                 else_branch: Some(eb),
-                ..
             } => {
                 let then_d = self.block_always_diverges(*then_blk);
                 let else_d = match eb {
@@ -469,6 +488,11 @@ impl<'a> Sema<'a> {
                 };
                 then_d && else_d
             }
+            Stmt::If {
+                cond: _,
+                then_blk: _,
+                else_branch: None,
+            } => false,
             Stmt::Cmp { scrutinee, arms } => {
                 self.cmp_is_exhaustive(*scrutinee, arms)
                     && !arms.is_empty()
@@ -482,7 +506,14 @@ impl<'a> Sema<'a> {
                 kind: RepKind::Forever,
                 body,
             } => !self.block_contains_break(*body),
-            _ => false,
+            Stmt::Rep {
+                kind: RepKind::Cond(_) | RepKind::ForIn { .. },
+                body: _,
+            }
+            | Stmt::Val { .. }
+            | Stmt::Var { .. }
+            | Stmt::AtRet(_)
+            | Stmt::Assign { .. } => false,
         }
     }
 
@@ -580,14 +611,46 @@ impl<'a> Sema<'a> {
             return false;
         };
         match expr {
-            Expr::CmpExpr { arms, .. } => arms.iter().any(|arm| match arm.body {
-                CmpArmBody::Block(b) => self.block_contains_break(b),
-                CmpArmBody::Expr(e) => self.expr_contains_break(e),
-            }),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_contains_break(*lhs) || self.expr_contains_break(*rhs)
+            }
+            Expr::Unary { operand, .. } | Expr::LdVol(operand) => {
+                self.expr_contains_break(*operand)
+            }
+            Expr::Call { callee, args } => {
+                self.expr_contains_break(*callee)
+                    || args.iter().any(|&a| self.expr_contains_break(a))
+            }
+            Expr::Index { base, index } => {
+                self.expr_contains_break(*base) || self.expr_contains_break(*index)
+            }
+            Expr::Field { base, .. } => self.expr_contains_break(*base),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .any(|&(_, fe, _)| self.expr_contains_break(fe)),
+            Expr::ArrayLit(elems) => elems.iter().any(|&e| self.expr_contains_break(e)),
+            Expr::StVol { ptr, val } => {
+                self.expr_contains_break(*ptr) || self.expr_contains_break(*val)
+            }
+            Expr::CmpExpr { scrutinee, arms } => {
+                self.expr_contains_break(*scrutinee)
+                    || arms.iter().any(|arm| match arm.body {
+                        CmpArmBody::Block(b) => self.block_contains_break(b),
+                        CmpArmBody::Expr(e) => self.expr_contains_break(e),
+                    })
+            }
             Expr::Catch { expr, handler, .. } => {
                 self.expr_contains_break(*expr) || self.block_contains_break(*handler)
             }
-            _ => false,
+            Expr::IntLit(_)
+            | Expr::FloatLit(_)
+            | Expr::BoolLit(_)
+            | Expr::CharLit(_)
+            | Expr::StrLit(_)
+            | Expr::Zero
+            | Expr::Ident(_)
+            | Expr::SizeOf(_)
+            | Expr::AlignOf(_) => false,
         }
     }
 
@@ -597,26 +660,42 @@ impl<'a> Sema<'a> {
         };
         match stmt {
             Stmt::Break => true,
-            Stmt::Expr(e) => self.expr_contains_break(*e),
+            Stmt::Continue | Stmt::AtRet(_) => false,
+            Stmt::Expr(e) | Stmt::Trap(e) => self.expr_contains_break(*e),
+            Stmt::Ret(Some(e)) => self.expr_contains_break(*e),
+            Stmt::Ret(None) => false,
+            Stmt::Val { init, .. } | Stmt::Var { init, .. } => self.expr_contains_break(*init),
+            Stmt::Assign { target, value, .. } => {
+                self.expr_contains_break(*target) || self.expr_contains_break(*value)
+            }
             Stmt::If {
+                cond,
                 then_blk,
                 else_branch,
-                ..
             } => {
-                self.block_contains_break(*then_blk)
+                self.expr_contains_break(*cond)
+                    || self.block_contains_break(*then_blk)
                     || match else_branch {
                         Some(ElseBranch::Block(b)) => self.block_contains_break(*b),
                         Some(ElseBranch::If(nested)) => self.stmt_contains_break(*nested),
                         None => false,
                     }
             }
-            Stmt::Cmp { arms, .. } => arms.iter().any(|arm| match arm.body {
-                CmpArmBody::Block(b) => self.block_contains_break(b),
-                CmpArmBody::Expr(e) => self.expr_contains_break(e),
-            }),
+            Stmt::Cmp { scrutinee, arms } => {
+                self.expr_contains_break(*scrutinee)
+                    || arms.iter().any(|arm| match arm.body {
+                        CmpArmBody::Block(b) => self.block_contains_break(b),
+                        CmpArmBody::Expr(e) => self.expr_contains_break(e),
+                    })
+            }
             Stmt::Zone { body, .. } | Stmt::Raw(body) => self.block_contains_break(*body),
-            // Breaks inside nested loops target the inner loop, not the outer one.
-            _ => false,
+            // Breaks inside nested loops target the inner loop, not the outer one;
+            // however, expressions evaluated in the loop header execute in the outer loop!
+            Stmt::Rep { kind, body: _ } => match kind {
+                RepKind::Forever => false,
+                RepKind::Cond(c) => self.expr_contains_break(*c),
+                RepKind::ForIn { iter, .. } => self.expr_contains_break(*iter),
+            },
         }
     }
 
@@ -672,7 +751,7 @@ impl<'a> Sema<'a> {
                             "integer/char pattern does not match scrutinee type",
                         );
                     } else {
-                        self.check_int_range(*v, sty, *pspan);
+                        self.check_const_fits(*v, sty, *pspan);
                         if !seen_ints.insert(*v) {
                             self.error("E0208", *pspan, "duplicate integer pattern in `cmp`");
                         }
@@ -687,7 +766,7 @@ impl<'a> Sema<'a> {
                         );
                     } else {
                         let v = i128::from(*ch);
-                        self.check_int_range(v, sty, *pspan);
+                        self.check_const_fits(v, sty, *pspan);
                         if !seen_ints.insert(v) {
                             self.error("E0208", *pspan, "duplicate char pattern in `cmp`");
                         }

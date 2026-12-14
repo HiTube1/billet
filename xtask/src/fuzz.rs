@@ -471,13 +471,27 @@ fn run_differential_source_outcome(name: &str, src: &[u8]) -> Result<InterpOutco
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_file(&path);
+                return Err(format!("chmod temp bin {tag}: {e}"));
+            }
         }
         let out = Command::new(&path).output();
         let _ = fs::remove_file(&path);
         let out = out.map_err(|e| format!("run native {tag}: {e}"))?;
+        let Some(code) = out.status.code() else {
+            return Err(format!(
+                "{name}: HARD SAFETY ORACLE VIOLATION — native {tag} terminated by OS signal (e.g. SIGSEGV/SIGILL)"
+            ));
+        };
+        if code < 0 {
+            return Err(format!(
+                "{name}: HARD SAFETY ORACLE VIOLATION — native {tag} crashed with NTSTATUS/negative exit 0x{:08X} ({code})",
+                u32::from_ne_bytes(code.to_ne_bytes())
+            ));
+        }
         Ok(InterpOutcome {
-            exit_code: out.status.code().unwrap_or(-1),
+            exit_code: code,
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
@@ -630,6 +644,179 @@ fn run_negative_security_fuzz() -> Result<usize, String> {
     Ok(adversarial_cases.len())
 }
 
+fn delta_shrink_source(name: &str, src: &str) -> String {
+    let mut lines: Vec<&str> = src.lines().collect();
+    let mut improved = true;
+    while improved && lines.len() > 2 {
+        improved = false;
+        let mut i = 0usize;
+        while i < lines.len() {
+            let mut candidate_lines = Vec::with_capacity(lines.len().saturating_sub(1));
+            for (idx, &l) in lines.iter().enumerate() {
+                if idx != i {
+                    candidate_lines.push(l);
+                }
+            }
+            let candidate = candidate_lines.join("\n");
+            let still_fails = matches!(
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    run_differential_source(name, candidate.as_bytes())
+                })),
+                Ok(Err(_)) | Err(_)
+            );
+            if still_fails {
+                lines = candidate_lines;
+                improved = true;
+                break;
+            }
+            i += 1;
+        }
+    }
+    lines.join("\n")
+}
+
+/// Checks a generated non-`raw` program against the Hard Safety Oracle:
+/// - Must never panic in any compiler stage.
+/// - If Sema rejects it, returns `Ok(false)` (safely rejected).
+/// - If Sema accepts it, MUST pass `verify_ir`, `Interp(O0) == Interp(O2) == Native -O0 == Native -O2`
+///   with zero native crashes, zero `UninitRead`, and zero `PointerLeak`.
+fn check_matrix_program(name: &str, src: &str) -> Result<bool, String> {
+    let bytes = src.as_bytes();
+    let accepted = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut sources = SourceMap::new();
+        let Some(fid) = sources.add_file(name.to_owned(), bytes.to_vec()) else {
+            return false;
+        };
+        let mut interner = StringInterner::new();
+        let mut diags = DiagBag::new();
+        let tokens = lex(fid, bytes, &mut interner, &mut diags);
+        if diags.has_errors() {
+            return false;
+        }
+        let ast = parse(&tokens, &interner, &mut diags);
+        if diags.has_errors() {
+            return false;
+        }
+        let _sema = check(&ast, &interner, &mut diags);
+        !diags.has_errors()
+    }))
+    .map_err(|_| format!("{name}: PANIC in frontend/sema"))?;
+
+    if !accepted {
+        return Ok(false);
+    }
+    match run_differential_source(name, bytes) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let shrunk = delta_shrink_source(name, src);
+            Err(format!(
+                "{e}\n--- MINIMIZED REPRODUCER ({name}) ---\n{shrunk}\n--- END MINIMIZED REPRODUCER ---"
+            ))
+        }
+    }
+}
+
+fn run_cartesian_matrix_fuzz() -> Result<(usize, usize), String> {
+    let prelude = concat!(
+        "data Empty {}\n",
+        "data S3 { a: u8, b: u8, c: u8 }\n",
+        "data S8 { a: i64 }\n",
+        "data S16 { a: i64, b: i64 }\n",
+        "flag F { A, B }\n",
+    );
+    let types: [&str; 17] = [
+        "void", "bool", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64",
+        "byte[]", "Empty", "S3", "S8", "S16",
+    ];
+
+    let mut total = 0usize;
+    let mut executed = 0usize;
+
+    // 1. Type x Context matrix: local `zero`, `data` field, `T[2]` array, `proc` param + return.
+    for ty in types {
+        let cases = [
+            (
+                format!("mat_local_{ty}.blt"),
+                format!("{prelude}proc main() : i32 {{ val x: {ty} = zero; ret i32(0); }}\n"),
+            ),
+            (
+                format!("mat_field_{ty}.blt"),
+                format!("{prelude}data Wrap {{ f: {ty} }}\nproc main() : i32 {{ val w: Wrap = zero; ret i32(0); }}\n"),
+            ),
+            (
+                format!("mat_arr_{ty}.blt"),
+                format!("{prelude}proc main() : i32 {{ var a: {ty}[2] = zero; ret i32(0); }}\n"),
+            ),
+            (
+                format!("mat_proc_{ty}.blt"),
+                format!("{prelude}proc id(x: {ty}) : {ty} {{ ret x; }}\nproc main() : i32 {{ var v: {ty} = zero; val r: {ty} = id(v); ret i32(0); }}\n"),
+            ),
+            (
+                format!("mat_sizeof_{ty}.blt"),
+                format!("{prelude}proc main() : i32 {{ val s: u64 = @size_of({ty}); ret i32(s & 0x7F); }}\n"),
+            ),
+        ];
+        for (name, src) in cases {
+            total += 1;
+            if check_matrix_program(&name, &src)? {
+                executed += 1;
+            }
+        }
+    }
+
+    // 2. Narrow-width signedness & folding matrix (`i8`/`u8`/`i16`/`u16` arithmetic + casts + cmp).
+    let narrow_cases: [(&str, &str); 10] = [
+        (
+            "mat_narrow_i8_add.blt",
+            "inc sys.io\nproc main() : i32 {\n    val a: i8 = i8(100);\n    val b: i8 = i8(50);\n    val c: i8 = a + b;\n    io.out(i64(c));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_narrow_u8_sub.blt",
+            "inc sys.io\nproc main() : i32 {\n    val a: u8 = u8(10);\n    val b: u8 = u8(20);\n    val c: u8 = a - b;\n    io.out(u64(c));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_narrow_i16_mul.blt",
+            "inc sys.io\nproc main() : i32 {\n    val a: i16 = i16(200);\n    val b: i16 = i16(200);\n    val c: i16 = a * b;\n    io.out(i64(c));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_narrow_u16_shl.blt",
+            "inc sys.io\nproc main() : i32 {\n    val a: u16 = u16(1);\n    val c: u16 = a << u16(15);\n    io.out(u64(c));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_narrow_const_i8_neg.blt",
+            "inc sys.io\nproc main() : i32 {\n    val x: i8 = i8(-120) + i8(-20);\n    io.out(i64(x));\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_catch_ro_slice_reject.blt",
+            "inc sys.mem\nproc fail_str() : i32!byte[] { trap \"immutable\"; }\nproc main() : i32 {\n    val r: i32 = fail_str() catch e { var m: byte[] = e; mem.copy(m, \"XXXXX\"); i32(0) };\n    ret r;\n}\n",
+        ),
+        (
+            "mat_param_ro_slice_reject.blt",
+            "proc bad(s: byte[]) : i32 { s[0] = byte(65); ret i32(0); }\nproc main() : i32 { ret bad(\"ro\"); }\n",
+        ),
+        (
+            "mat_rep_catch_break_ret_reject.blt",
+            "proc fail() : i32!i32 { trap i32(1); }\nproc f() : i32 { rep { val x: i32 = fail() catch _e { break }; } }\nproc main() : i32 { ret f(); }\n",
+        ),
+        (
+            "mat_flag_cmp.blt",
+            "inc sys.io\nflag F { A, B }\nproc main() : i32 {\n    val f: F = F.B;\n    val r: i32 = cmp f { F.A : { i32(1) } F.B : { i32(2) } };\n    io.out(r);\n    ret i32(0);\n}\n",
+        ),
+        (
+            "mat_charlit_u8_ok.blt",
+            "inc sys.io\nproc main() : i32 {\n    val c: u8 = 'Z';\n    io.out(u64(c));\n    ret i32(0);\n}\n",
+        ),
+    ];
+    for (name, src) in narrow_cases {
+        total += 1;
+        if check_matrix_program(name, src)? {
+            executed += 1;
+        }
+    }
+
+    Ok((total, executed))
+}
+
 pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     let mut rng = Rng::new(seed);
     let seeds = collect_seeds();
@@ -658,7 +845,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
         }
     }
 
-    // 2. Run metamorphic equivalence checks & negative security fuzzer.
+    // 2. Run metamorphic equivalence checks, negative security fuzzer & Cartesian Grammar-Matrix.
     let meta_count = match run_metamorphic_checks() {
         Ok(n) => n,
         Err(e) => {
@@ -673,6 +860,13 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let (matrix_total, matrix_exec) = match run_cartesian_matrix_fuzz() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fuzz cartesian-matrix FAIL: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // 3. Run mutation fuzzing + Mini-Csmith differential oracle.
     let csmith_every = (iters / 60).max(20);
@@ -684,8 +878,11 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
             let prog = generate_mini_csmith(&mut rng);
             let name = format!("csmith_{seed}_{i}.blt");
             if let Err(e) = run_differential_source(&name, prog.as_bytes()) {
+                let shrunk = delta_shrink_source(&name, &prog);
                 eprintln!("fuzz Mini-Csmith FAIL at seed={seed} iter={i}:\n{e}");
-                eprintln!("--- REPRODUCER ({name}) ---\n{prog}\n--- END REPRODUCER ---");
+                eprintln!(
+                    "--- MINIMIZED REPRODUCER ({name}) ---\n{shrunk}\n--- END REPRODUCER ---"
+                );
                 return ExitCode::FAILURE;
             }
             csmith_count += 1;
@@ -706,7 +903,7 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     }
 
     println!(
-        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
+        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, matrix={matrix_total}/{matrix_exec} exec, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
     );
     ExitCode::SUCCESS
 }

@@ -1,0 +1,14 @@
+// expect-error: E0219
+proc fail() : i32!i32 {
+    trap i32(1);
+}
+
+proc bad() : i32 {
+    rep {
+        val x: i32 = fail() catch _e { break };
+    }
+}
+
+proc main() : i32 {
+    ret bad();
+}

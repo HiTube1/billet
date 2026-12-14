@@ -33,12 +33,13 @@ pub enum InterpError {
 struct Alloc {
     bytes: Vec<u8>,
     init: Vec<bool>,
+    ptr_tag: Vec<bool>,
     readonly: bool,
     freed: bool,
 }
 
 enum StepResult {
-    Returned(Option<i64>),
+    Returned(Option<(i64, bool)>),
     Exited(i32),
 }
 
@@ -72,6 +73,7 @@ pub fn interpret_with_limit(
     allocs.push(Alloc {
         bytes: Vec::new(),
         init: Vec::new(),
+        ptr_tag: Vec::new(),
         readonly: true,
         freed: true,
     });
@@ -79,6 +81,7 @@ pub fn interpret_with_limit(
         allocs.push(Alloc {
             bytes: blob.clone(),
             init: vec![true; blob.len()],
+            ptr_tag: vec![false; blob.len()],
             readonly: true,
             freed: false,
         });
@@ -95,9 +98,9 @@ pub fn interpret_with_limit(
         call_depth: 0,
     };
 
-    let exit_code = match m.exec_func(entry_idx, &[])? {
+    let exit_code = match m.exec_func(entry_idx, &[], &[])? {
         StepResult::Exited(code) => code,
-        StepResult::Returned(Some(v)) => i32::try_from(v & 0xFF).unwrap_or(0),
+        StepResult::Returned(Some((v, _))) => i32::try_from(v & 0xFF).unwrap_or(0),
         StepResult::Returned(None) => 0,
     };
 
@@ -220,6 +223,7 @@ impl<'a> Machine<'a> {
         self.allocs.push(Alloc {
             bytes: vec![0xAAu8; sz],
             init: vec![false; sz],
+            ptr_tag: vec![false; sz],
             readonly: false,
             freed: false,
         });
@@ -227,8 +231,12 @@ impl<'a> Machine<'a> {
     }
 
     fn read_bytes(&self, ptr: u64, len: usize) -> Result<Vec<u8>, InterpError> {
+        Ok(self.read_bytes_with_ptr(ptr, len)?.0)
+    }
+
+    fn read_bytes_with_ptr(&self, ptr: u64, len: usize) -> Result<(Vec<u8>, bool), InterpError> {
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let (id, off) = split_ptr(ptr);
         let Some(alloc) = self.allocs.get(id) else {
@@ -254,14 +262,27 @@ impl<'a> Machine<'a> {
                 size: len,
             });
         }
+        let has_ptr = alloc
+            .ptr_tag
+            .get(off..end)
+            .is_some_and(|s| s.iter().any(|&p| p));
         let slice = alloc.bytes.get(off..end).ok_or(InterpError::OutOfBounds {
             addr: ptr,
             size: len,
         })?;
-        Ok(slice.to_vec())
+        Ok((slice.to_vec(), has_ptr))
     }
 
     fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Result<(), InterpError> {
+        self.write_bytes_with_ptr(ptr, data, false)
+    }
+
+    fn write_bytes_with_ptr(
+        &mut self,
+        ptr: u64,
+        data: &[u8],
+        is_ptr: bool,
+    ) -> Result<(), InterpError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -294,6 +315,9 @@ impl<'a> Machine<'a> {
         dst.copy_from_slice(data);
         if let Some(init_dst) = alloc.init.get_mut(off..end) {
             init_dst.fill(true);
+        }
+        if let Some(ptr_dst) = alloc.ptr_tag.get_mut(off..end) {
+            ptr_dst.fill(is_ptr);
         }
         Ok(())
     }
@@ -340,6 +364,14 @@ impl<'a> Machine<'a> {
             })?
             .to_vec();
 
+        let ptr_flags = salloc
+            .ptr_tag
+            .get(soff..send)
+            .ok_or(InterpError::OutOfBounds {
+                addr: src_ptr,
+                size: len,
+            })?
+            .to_vec();
         let (did, doff) = split_ptr(dst_ptr);
         let Some(dalloc) = self.allocs.get_mut(did) else {
             return Err(InterpError::InvalidPointer(dst_ptr));
@@ -368,6 +400,9 @@ impl<'a> Machine<'a> {
         if let Some(dst_init) = dalloc.init.get_mut(doff..dend) {
             dst_init.copy_from_slice(&init_flags);
         }
+        if let Some(dst_ptr_tag) = dalloc.ptr_tag.get_mut(doff..dend) {
+            dst_ptr_tag.copy_from_slice(&ptr_flags);
+        }
         Ok(())
     }
 
@@ -383,7 +418,12 @@ impl<'a> Machine<'a> {
         StepResult::Exited(101)
     }
 
-    fn exec_func(&mut self, func_idx: usize, args: &[i64]) -> Result<StepResult, InterpError> {
+    fn exec_func(
+        &mut self,
+        func_idx: usize,
+        args: &[i64],
+        arg_is_ptr: &[bool],
+    ) -> Result<StepResult, InterpError> {
         self.call_depth += 1;
         if self.call_depth > 256 {
             return Err(InterpError::StackOverflow);
@@ -401,8 +441,11 @@ impl<'a> Machine<'a> {
 
         let mut regs: HashMap<VReg, i64> = HashMap::new();
         let mut ptr_vregs: HashSet<VReg> = HashSet::new();
-        for (p, &val) in func.params.iter().zip(args.iter()) {
+        for (idx, (p, &val)) in func.params.iter().zip(args.iter()).enumerate() {
             regs.insert(p.vreg, val);
+            if arg_is_ptr.get(idx).copied().unwrap_or(false) {
+                ptr_vregs.insert(p.vreg);
+            }
         }
 
         let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
@@ -435,6 +478,8 @@ impl<'a> Machine<'a> {
                         .ok_or_else(|| InterpError::Internal(format!("undef vreg {v:?}")))
                 };
 
+                let mut loaded_is_ptr = false;
+                let mut call_ret_is_ptr = false;
                 let val_opt: Option<i64> = match inst.op {
                     IrOp::ConstInt(c) => Some(c),
                     IrOp::ConstRodata(rid) => Some(i64::from_ne_bytes(
@@ -459,7 +504,8 @@ impl<'a> Machine<'a> {
                         signed,
                     } => {
                         let ptr = u64::from_ne_bytes(get(&regs, addr)?.to_ne_bytes());
-                        let bytes = self.read_bytes(ptr, usize::from(width))?;
+                        let (bytes, has_ptr) = self.read_bytes_with_ptr(ptr, usize::from(width))?;
+                        loaded_is_ptr = has_ptr;
                         let mut buf = [0u8; 8];
                         if let Some(dst) = buf.get_mut(..bytes.len()) {
                             dst.copy_from_slice(&bytes);
@@ -472,7 +518,8 @@ impl<'a> Machine<'a> {
                         let v = get(&regs, val)?;
                         let le = v.to_le_bytes();
                         let slice = le.get(..usize::from(width)).unwrap_or(&[]);
-                        self.write_bytes(ptr, slice)?;
+                        let is_p = ptr_vregs.contains(&val);
+                        self.write_bytes_with_ptr(ptr, slice, is_p)?;
                         None
                     }
                     IrOp::Memcpy { dst, src, size } => {
@@ -553,12 +600,18 @@ impl<'a> Machine<'a> {
                     } => {
                         let arg_vregs = func.args_slice(args_start, args_len);
                         let mut call_vals = Vec::with_capacity(arg_vregs.len());
+                        let mut call_ptrs = Vec::with_capacity(arg_vregs.len());
                         for &av in arg_vregs {
                             call_vals.push(get(&regs, av)?);
+                            call_ptrs.push(ptr_vregs.contains(&av));
                         }
                         let pidx = usize::try_from(proc_idx).unwrap_or(usize::MAX);
-                        match self.exec_func(pidx, &call_vals)? {
-                            StepResult::Returned(rv) => rv,
+                        match self.exec_func(pidx, &call_vals, &call_ptrs)? {
+                            StepResult::Returned(Some((rv, is_p))) => {
+                                call_ret_is_ptr = is_p;
+                                Some(rv)
+                            }
+                            StepResult::Returned(None) => None,
                             StepResult::Exited(code) => {
                                 early_exit = Some(StepResult::Exited(code));
                                 break;
@@ -597,7 +650,9 @@ impl<'a> Machine<'a> {
                     regs.insert(d, v);
                     let is_ptr = match inst.op {
                         IrOp::StackAddr(_) | IrOp::ConstRodata(_) => true,
-                        IrOp::Copy(s) => ptr_vregs.contains(&s),
+                        IrOp::Copy(s) | IrOp::Cast { src: s, .. } => ptr_vregs.contains(&s),
+                        IrOp::Load { .. } | IrOp::LoadVol { .. } => loaded_is_ptr,
+                        IrOp::Call { .. } => call_ret_is_ptr,
                         IrOp::BinOp {
                             op: IrBinOp::Add | IrBinOp::Sub,
                             lhs,
@@ -624,16 +679,23 @@ impl<'a> Machine<'a> {
                         break Err(InterpError::Internal("bad jump target".into()));
                     };
                     let mut vals = Vec::with_capacity(args.len());
+                    let mut pflags = Vec::with_capacity(args.len());
                     for &a in args {
                         vals.push(
                             regs.get(&a)
                                 .copied()
                                 .ok_or_else(|| InterpError::Internal("undef jump arg".into()))?,
                         );
+                        pflags.push(ptr_vregs.contains(&a));
                     }
                     if let Some(tbb) = func.blocks.get(next_idx) {
-                        for (&bp, v) in tbb.params.iter().zip(vals) {
+                        for ((&bp, v), is_p) in tbb.params.iter().zip(vals).zip(pflags) {
                             regs.insert(bp, v);
+                            if is_p {
+                                ptr_vregs.insert(bp);
+                            } else {
+                                ptr_vregs.remove(&bp);
+                            }
                         }
                     }
                     cur_bb = next_idx;
@@ -658,27 +720,35 @@ impl<'a> Machine<'a> {
                         break Err(InterpError::Internal("bad branch target".into()));
                     };
                     let mut vals = Vec::with_capacity(bargs.len());
+                    let mut pflags = Vec::with_capacity(bargs.len());
                     for &a in bargs {
                         vals.push(
                             regs.get(&a)
                                 .copied()
                                 .ok_or_else(|| InterpError::Internal("undef branch arg".into()))?,
                         );
+                        pflags.push(ptr_vregs.contains(&a));
                     }
                     if let Some(tbb) = func.blocks.get(next_idx) {
-                        for (&bp, v) in tbb.params.iter().zip(vals) {
+                        for ((&bp, v), is_p) in tbb.params.iter().zip(vals).zip(pflags) {
                             regs.insert(bp, v);
+                            if is_p {
+                                ptr_vregs.insert(bp);
+                            } else {
+                                ptr_vregs.remove(&bp);
+                            }
                         }
                     }
                     cur_bb = next_idx;
                 }
                 Terminator::Ret(vopt) => {
                     let rv = match vopt {
-                        Some(v) => Some(
+                        Some(v) => Some((
                             regs.get(v)
                                 .copied()
                                 .ok_or_else(|| InterpError::Internal("undef ret".into()))?,
-                        ),
+                            ptr_vregs.contains(v),
+                        )),
                         None => None,
                     };
                     break Ok(StepResult::Returned(rv));
@@ -981,5 +1051,129 @@ fn eval_float_cast(a: i64, kind: FloatCastKind) -> i64 {
             let f = f64::from_bits(ua);
             i64::from((f as f32).to_bits())
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::verify::verify_ir;
+    use crate::{IrBlock, IrFunc, IrInst, IrModule, SlotId, StackSlot};
+    use billet_sema::ty::{PassMode, ProcId};
+
+    #[test]
+    fn pointer_leak_detected_across_store_load_cast() {
+        let s0 = SlotId::from_index(0).expect("slot 0");
+        let s1 = SlotId::from_index(1).expect("slot 1");
+        let v_addr0 = VReg::from_index(0).expect("v0");
+        let v_addr1 = VReg::from_index(1).expect("v1");
+        let v_loaded = VReg::from_index(2).expect("v2");
+        let v_casted = VReg::from_index(3).expect("v3");
+        let v_zero = VReg::from_index(4).expect("v4");
+        let bb0 = BlockId::from_index(0).expect("bb0");
+        let pid = ProcId::from_index(0).expect("proc 0");
+
+        let func = IrFunc {
+            id: pid,
+            name: "main".to_owned(),
+            params: Vec::new(),
+            has_sret: false,
+            ret_mode: PassMode::DirectReg {
+                width: 4,
+                signed: true,
+                is_float: false,
+            },
+            slots: vec![
+                StackSlot {
+                    id: s0,
+                    size: 8,
+                    align: 8,
+                },
+                StackSlot {
+                    id: s1,
+                    size: 8,
+                    align: 8,
+                },
+            ],
+            blocks: vec![IrBlock {
+                id: bb0,
+                params: Vec::new(),
+                insts: vec![
+                    IrInst {
+                        dst: Some(v_addr0),
+                        op: IrOp::StackAddr(s0),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_addr1),
+                        op: IrOp::StackAddr(s1),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Store {
+                            addr: v_addr1,
+                            val: v_addr0,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_loaded),
+                        op: IrOp::Load {
+                            addr: v_addr1,
+                            width: 8,
+                            signed: false,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_casted),
+                        op: IrOp::Cast {
+                            src: v_loaded,
+                            from_width: 8,
+                            from_signed: false,
+                            to_width: 8,
+                            to_signed: true,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::SysCall {
+                            kind: SysCallKind::IoWriteInt {
+                                stderr: false,
+                                signed: true,
+                            },
+                            args_start: 0,
+                            args_len: 1,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_zero),
+                        op: IrOp::ConstInt(0),
+                        trap_loc: None,
+                    },
+                ],
+                term: Terminator::Ret(Some(v_zero)),
+            }],
+            call_args: vec![v_casted],
+            next_vreg: 5,
+        };
+
+        let module = IrModule {
+            funcs: vec![func],
+            rodata: Vec::new(),
+            entry_proc: Some(pid),
+        };
+        let verified = verify_ir(module).expect("valid IR");
+        let err = interpret_with_limit(&verified, 10_000)
+            .expect_err("must detect pointer leak through Store -> Load -> Cast -> IoWriteInt");
+        assert!(
+            matches!(err, InterpError::PointerLeak(_)),
+            "expected InterpError::PointerLeak, got {err:?}"
+        );
     }
 }

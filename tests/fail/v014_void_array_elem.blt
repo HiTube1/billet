@@ -1,0 +1,5 @@
+// expect-error: E0207
+proc main() : i32 {
+    var a: void[2] = zero;
+    ret i32(0);
+}

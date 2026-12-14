@@ -221,7 +221,9 @@ fn verify_prolog_no_jumps(prolog: &[u8], label: &str, func_rva: u32) -> Result<(
             rex = prolog[pc];
             pc += 1;
             if pc >= prolog.len() {
-                break;
+                return Err(format!(
+                    "{label}: truncated REX prefix 0x{rex:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
+                ));
             }
         }
         let op = prolog[pc];
@@ -288,6 +290,11 @@ fn verify_prolog_no_jumps(prolog: &[u8], label: &str, func_rva: u32) -> Result<(
                     "{label}: unknown/unsupported prolog opcode 0x{op:02x} at prolog+0x{start:x} in func 0x{func_rva:x}"
                 ));
             }
+        }
+        if pc > prolog.len() {
+            return Err(format!(
+                "{label}: truncated instruction (opcode 0x{op:02x}) at prolog+0x{start:x} in func 0x{func_rva:x}"
+            ));
         }
     }
     Ok(())
@@ -719,5 +726,51 @@ pub fn run_verify_bin() -> ExitCode {
         }
         eprintln!("verify-bin: FAILED ({} violations)", failures.len());
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_prolog_rejects_truncated_unknown_and_branch_opcodes() {
+        // Canonical prolog: push rbp; mov rbp, rsp; sub rsp, 0x20
+        assert!(verify_prolog_no_jumps(
+            &[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20],
+            "ok",
+            0x1000
+        )
+        .is_ok());
+        // Truncated REX
+        assert!(verify_prolog_no_jumps(&[0x48], "trunc_rex", 0x1000).is_err());
+        // Truncated mov rax, imm64
+        assert!(verify_prolog_no_jumps(&[0x48, 0xB8, 0x01, 0x02], "trunc_mov64", 0x1000).is_err());
+        // Truncated sub rsp, imm8 (missing imm8)
+        assert!(verify_prolog_no_jumps(&[0x48, 0x83, 0xEC], "trunc_sub", 0x1000).is_err());
+        // Truncated call rel32
+        assert!(verify_prolog_no_jumps(&[0xE8, 0x00, 0x00], "trunc_call", 0x1000).is_err());
+        // Unknown opcode (int3)
+        assert!(verify_prolog_no_jumps(&[0xCC], "unknown_op", 0x1000).is_err());
+        // Forbidden short jmp
+        assert!(verify_prolog_no_jumps(&[0xEB, 0x02], "jmp", 0x1000).is_err());
+        // Forbidden two-byte Jcc
+        assert!(
+            verify_prolog_no_jumps(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00], "jcc", 0x1000).is_err()
+        );
+    }
+
+    #[test]
+    fn verify_pe_and_elf_reject_malformed_headers() {
+        assert!(verify_pe32_plus(&[0u8; 64], "tiny_pe").is_err());
+        assert!(verify_elf64(&[0u8; 64], "zero_elf").is_err());
+        // Valid magic, wrong e_type (ET_EXEC = 2 instead of ET_DYN = 3)
+        let mut bad_elf = vec![0u8; 128];
+        bad_elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        bad_elf[4] = 2;
+        bad_elf[5] = 1;
+        bad_elf[16] = 2; // ET_EXEC
+        bad_elf[18] = 62; // EM_X86_64
+        assert!(verify_elf64(&bad_elf, "et_exec_elf").is_err());
     }
 }

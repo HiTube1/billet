@@ -1,0 +1,11 @@
+// expect-error: E0216
+proc bad() : i32* {
+    var x: i32 = 1;
+    raw {
+        ret (&x) + 0;
+    }
+}
+
+proc main() : i32 {
+    ret i32(0);
+}

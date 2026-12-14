@@ -1,0 +1,15 @@
+// expect-error: E0217
+inc sys.mem
+
+proc fail_str() : i32!byte[] {
+    trap "immutable";
+}
+
+proc main() : i32 {
+    val r: i32 = fail_str() catch e {
+        var m: byte[] = e;
+        mem.copy(m, "XXXXX");
+        i32(0)
+    };
+    ret r;
+}

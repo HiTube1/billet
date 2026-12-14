@@ -45,12 +45,10 @@ fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(format!("illegal control character in path `{raw}`"));
     }
-    // Reject UNC (`\\server\share`, `//server/share`) and Windows Device Namespace (`\\.\`, `\\?\`)
-    if raw.starts_with("\\\\")
-        || raw.starts_with("//")
-        || raw.starts_with("\\?")
-        || raw.starts_with("\\.")
-    {
+    // Normalize `/` -> `\` before checking UNC (`\\server\share`, `\/server\share`, `/\server\share`)
+    // and Windows Device Namespace (`\\.\`, `\\?\`, `/./`, `/?/`).
+    let norm = raw.replace('/', "\\");
+    if norm.starts_with("\\\\") || norm.starts_with("\\?") || norm.starts_with("\\.") {
         return Err(format!(
             "UNC or Windows device namespace path is forbidden: `{raw}`"
         ));
@@ -465,6 +463,10 @@ mod tests {
         for bad in [
             "\\\\127.0.0.1\\c$\\evil.blt",
             "//server/share/evil.blt",
+            "\\/server\\share\\x.blt",
+            "/\\server\\share\\x.blt",
+            "/./NUL",
+            "/?/UNC/a/b",
             "\\\\?\\UNC\\server\\share\\evil.blt",
             "\\\\.\\NUL",
             "\\\\?\\C:\\evil.blt",

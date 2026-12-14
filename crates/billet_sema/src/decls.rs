@@ -128,6 +128,7 @@ impl<'a> Sema<'a> {
                     );
                 }
                 let pty = self.resolve_type(param.ty);
+                self.require_value_type(pty, param.span, "procedure parameter");
                 params.push((param.name, pty));
             }
             let ret_ty = match p.ret_ty {
@@ -191,6 +192,7 @@ impl<'a> Sema<'a> {
             TypeNode::Array { elem, len } => {
                 const MAX_ARRAY_ELEMS: u64 = 1u64 << 24;
                 let t = self.resolve_type(elem);
+                self.require_value_type(t, span, "array element type");
                 if len > MAX_ARRAY_ELEMS {
                     self.error(
                         "E0203",
@@ -220,7 +222,7 @@ impl<'a> Sema<'a> {
                 self.error(
                     "E0215",
                     span,
-                    "optional type `T?` is planned for v0.2 and not yet constructible in v0.1.1",
+                    "optional type `T?` is planned for v0.2 and not yet constructible in v0.1",
                 );
                 self.types.ty_error
             }

@@ -25,6 +25,7 @@ impl<'a> Sema<'a> {
                     );
                 }
                 let fty = self.resolve_type(f.ty);
+                self.require_value_type(fty, f.span, "data struct field");
                 self.collect_value_data_deps(fty, did, &mut deps);
                 list.push((f.name, fty, f.span));
             }

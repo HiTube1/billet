@@ -1,0 +1,5 @@
+// expect-error: E0207
+proc main() : i32 {
+    val c: i8 = '\xFF';
+    ret i32(c);
+}

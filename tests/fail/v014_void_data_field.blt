@@ -1,0 +1,8 @@
+// expect-error: E0207
+data Bad {
+    x: void
+}
+
+proc main() : i32 {
+    ret i32(0);
+}

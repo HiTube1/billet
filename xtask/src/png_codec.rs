@@ -396,7 +396,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 saw_ihdr = true;
             }
             b"PLTE" => {
-                for chunk in cdata.chunks_exact(3) {
+                for chunk in cdata.as_chunks::<3>().0 {
                     palette.push([chunk[0], chunk[1], chunk[2]]);
                 }
             }
@@ -480,7 +480,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 }
             }
             2 => {
-                for px in cur_row.chunks_exact(3) {
+                for px in cur_row.as_chunks::<3>().0 {
                     pixels.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
             }
@@ -505,7 +505,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 }
             }
             4 => {
-                for px in cur_row.chunks_exact(2) {
+                for px in cur_row.as_chunks::<2>().0 {
                     pixels.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
             }

@@ -1,0 +1,9 @@
+lib vec2
+
+export data Vec2 {
+    x: i64,
+    y: i64,
+}
+
+export proc dot(a: Vec2, b: Vec2) -> i64
+export proc add(a: Vec2, b: Vec2) -> Vec2

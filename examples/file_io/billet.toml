@@ -1,0 +1,10 @@
+[package]
+name = "file_io_demo"
+version = "0.1.0"
+kind = "bin"
+entry = "src/main.blt"
+
+[build]
+opt = "O2"
+
+[dependencies]

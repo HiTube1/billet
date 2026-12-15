@@ -1,95 +1,94 @@
-# Billet
+<p align="center">
+  <img src="assets/billet-banner.png" alt="Billet Systems Programming Language" width="100%" />
+</p>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/HiTube1/billet/ci.yml?label=CI)](https://github.com/HiTube1/billet/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.97%2B%20std--only-orange.svg)](Cargo.toml)
-[![Targets](https://img.shields.io/badge/Targets-Win64%20PE32%2B%20%7C%20Linux%20ELF64-green.svg)](docs/SPEC.md)
+<p align="center">
+  <img src="assets/billet-icon.png" alt="Billet Mascot" width="96" />
+  <img src="assets/bltl-icon.png" alt="bltL Library Interface" width="96" />
+  <img src="assets/anvil-icon.png" alt="Anvil Package Manager" width="96" />
+</p>
 
-**Billet** (`.blt`) is a standalone, zero-dependency systems programming language and native x86-64 compiler written in pure Rust (`std` only — zero `crates.io` dependencies, zero LLVM, zero `clang`/`gcc`/`link.exe`).
+# Billet v0.2.0
 
-Billet pairs **memory-safe high-level ergonomics** (`val`/`var`, exact-width integers, SSE2 `f32`/`f64`, bounds-checked fat slices `T[]`, explicit error unions `T!E` with `trap`/`catch`, LIFO `at_ret`) with **explicit low-level hardware control** (`raw { ... }`, pointer arithmetic, `ld.vol`/`st.vol` volatile MMIO, `@size_of`/`@align_of`) in one clean block-structured syntax.
+**Billet** is a cleanroom, zero-dependency, memory-safe-by-default systems programming language written in pure Rust (`std`-only, `#![forbid(unsafe_code)]`) that compiles directly to native x86-64 **PE32+** (Windows `.exe` & `.dll`) and **ELF64** (Linux static-PIE, dynamic executables, and `.so` shared libraries) without LLVM, GCC, or external linkers.
 
-## Implementation Status
+---
 
-### Implemented in v0.1.5+848
-- **Total Memory Safety & Interprocedural Escape Analysis (`E0212`, `E0216`)**: Read-only `.len` enforcement in Sema and fail-closed IR lvalue lowering (eliminating slice pointer overwrite and array stack buffer overflow); interprocedural use-after-return protection across `mut T[]` out-parameters (direct `out[0].s = buf` and indirect `store(out, buf)`) and function-call returns (`ret id(buf)`, `ret wrap(id(buf))`); type-aware `ty_can_contain_ref` eliminating false-positive `E0216` on scalar value returns (`ret s.len`, `ret s[0]`, `ret buf[0]`, `ret s[0].count`).
-- **Type-level `.rdata` & slice mutability (`T[]` vs `mut T[]`)**: Read-only slices `T[]` (string literals, immutable views, `val T[N]` coercions) and mutable slices `mut T[]` (only constructible from mutable `var T[N]` or another `mut T[]`) are distinct types. `mut T[]` implicitly coerces to `T[]`, while `T[]` and `val T[N]` never coerce to `mut T[]` (`E0217`). Mutating slice elements (`s[i] = ...`) and mutating intrinsics (`mem.copy` dst, `mem.zero`, `io.read`, `io.clear`) require `mut T[]`.
-- **Core language & semantics**: `val`/`var`, `bool` (canonical `0`/`1`), `byte`/`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`, hardware SSE2 `f32`/`f64` with saturating float-to-unsigned casts, `data` structs, non-empty `flag` enums (`E0221`), fixed arrays `T[N]`, error unions `T!E` (`trap`/`catch`), nested LIFO `at_ret` (depth-bounded frames with pre-defer aggregate tail snapshotting), strict `cmp` scalar scrutinee (`E0207`) and unreachable-arm (`E0208`) checks, exact zero-byte ZST pointer stride (`p + n == p`, `&p[n] == p`), single-gate `void`/const checks, and exhaustive definite-return & `break` control-flow analysis (`E0219`).
-- **Native x86-64 backend, linkers & hardened CLI**: Linear Scan register allocation with loop-backedge liveness, cycle-safe SSA block-parameter moves, native XMM float calling convention (`XMM0..XMM3` Win64 / `XMM0..XMM7` SysV), `memmove`-safe `mem.copy`, deterministic Windows PE32+ `.exe` (`kernel32.dll` only, jump-free prologs, out-of-line `__billet_chkstk`, SEH-verified `.pdata`/`.xdata` `UNWIND_INFO` v1, ASLR + NX), static-PIE Linux ELF64 (`ET_DYN`, `PT_GNU_STACK`, strict `W^X`, zero `libc`), directory-safe & source-overwrite-safe `billet build`, regular-file-checked source reading, Windows reserved device name checks across relative and absolute paths, symlink/reparse-checked `billet test` with RAII temp cleanup, Unix signal propagation (`128 + sig`) in `billet run`, and single-error UTF-8 char literal recovery (`E0007` with zero cascading `E0111`).
-- **Verification engine & diagnostics**: Source-location runtime traps (`billet runtime trap at file.blt:line: reason`), poisoned IR interpreter with per-byte `init` & pointer-provenance tracking (`Interp == -O0 == -O2` differential oracle), Cartesian grammar-matrix & adversarial aliasing/ABI/UTF-8 fuzzers with automatic delta-shrinking, `cargo xtask audit` (including `[build-dependencies]` & `[target.*.dependencies]` enforcement), `cargo xtask verify-bin`, `cargo xtask fuzz`, and `--emit-tokens`/`--emit-ast`/`--emit-ir`/`--emit-asm`.
+## Ecosystem Highlights (v0.2.0)
 
-### Planned for v0.2
-- Optional types (`T?` with `some`/`none` constructors and `?` unwrapping) — currently rejected with `E0215`.
-- User-defined multi-file module imports and package manager (`billet.toml`).
-- Arena `zone` allocators with lexical escape analysis.
-- DWARF / PDB debug symbols and ARM64 backend.
+| Component | Description | Documentation |
+| --- | --- | --- |
+| **`billet` Compiler** | Native x86-64 compiler + PE32+/ELF64 linker with bounds checks, escape analysis, Win64 SEH `.pdata`/`.xdata`, ASLR, DEP/W^X, and `sys.fs`/`sys.os` primitives | [Getting Started](docs/GETTING_STARTED.md) |
+| **`bltL` (`.bltl`)** | Typed, preprocessor-free library interface format with strict 1-to-1 `.bltl` ↔ `.blt` verification (`E0222`), cycle detection (`E0220`), and a 6-module standard library (`std.io`, `std.fs`, `std.mem`, `std.str`, `std.math`, `std.os`) | [`bltL` Specification](docs/bltL.md) |
+| **C FFI & `.dll`/`.so`** | Real `extern "C"` multi-DLL / ELF64 `.plt`/`.got.plt` dynamic linking + `--emit shared` to produce native `.dll` and `.so` libraries (`billet_rt.dll` / `libbillet_rt.so`) | [FFI Guide](docs/FFI.md) |
+| **`Anvil` (`anvil`)** | Zero-dependency package manager & build tool with strict `billet.toml` security (zero shell hooks), deterministic `anvil.lock`, SHA-256 verification, and safe TAR/ZIP extraction | [Anvil Manual](docs/ANVIL.md) |
 
-## Quick Example
+---
 
-```text
-inc sys.io
+## Quick Start
 
-flag ParseErr { Overflow, BadToken }
+```bash
+# Build the toolchain (pure Rust std, zero crates.io dependencies)
+cargo build --release --bin billet --bin anvil -j 2
 
-proc parse_port(text: byte[]) : u16!ParseErr {
-    var acc: u32 = 0
-    rep b in text {
-        if b < '0' || b > '9' { trap ParseErr.BadToken }
-        acc = acc * 10 + u32(b - '0')
-        if acc > 65535 { trap ParseErr.Overflow }
-    }
-    ret u16(acc)
-}
+# Create and run a new Billet project with Anvil
+anvil new hello_billet
+cd hello_billet
+anvil run
+anvil test
+```
+
+### Example: Using `bltL` Standard Library & Safe Sub-Slicing
+
+```billet
+use std.io
+use std.math
+use std.str
 
 proc main() : i32 {
-    var buf: byte[64] = zero
-    at_ret io.clear(buf)
-
-    val port = parse_port("8080") catch e {
-        cmp e {
-            ParseErr.Overflow : 80
-            ParseErr.BadToken : 0
-        }
+    val clamped: i64 = math.clamp(120, 0, 100)
+    var buf: byte[32] = zero
+    val n: u64 = str.format_i64(clamped, buf) catch e {
+        ret 1
     }
-
-    io.out("port = ", port)
+    io.println(buf[0..n])
     ret 0
 }
 ```
 
-## Cross-Platform Native Targets
+### Example: Native C FFI (`extern "C"`) & Building a Shared Library
 
-Any host (Windows, Ubuntu, Arch Linux) compiles `.blt` directly to both targets with deterministic byte-for-byte output:
-
-| Target Flag | Binary Format | Runtime Dependencies | Calling Convention |
-|---|---|---|---|
-| `--target win64` | Windows x86-64 PE32+ `.exe` | `kernel32.dll` only | Microsoft x64 (`RCX, RDX, R8, R9` + 32B shadow + `.pdata`/`.xdata`) |
-| `--target linux-x64` | Static Linux x86-64 ELF64 (`ET_EXEC`) | None (direct `syscall`, zero `glibc`/`libc`) | System V AMD64 (`RDI, RSI, RDX, RCX, R8, R9`) |
-
-## Quickstart
-
-```sh
-# Build the compiler (pure Rust std, zero external crates)
-cargo build --release -j 2
-
-# Check syntax and types (with optional compiler debugger dumps)
-billet check examples/port_parser.blt
-billet check --emit-ir --emit-asm examples/float_sse2.blt
-
-# Compile and run natively
-billet run examples/port_parser.blt
-
-# Cross-compile to standalone Windows PE32+ and static Linux ELF64
-billet build --target win64 -O2 -o port_parser.exe examples/port_parser.blt
-billet build --target linux-x64 -O2 -o port_parser examples/port_parser.blt
-
-# Run full CI suite and cleanroom policy audit
-cargo xtask ci
-cargo xtask audit
+```bash
+# Compile Billet runtime library into a native DLL (Windows) or .so (Linux)
+billet build --target win64 --emit shared -O2 lib/runtime/billet_rt.blt -o billet_rt.dll
+billet build --target linux-x64 --emit shared -O2 lib/runtime/billet_rt.blt -o libbillet_rt.so
 ```
+
+---
+
+## Security & Cleanroom Guarantees
+
+- **Zero `unsafe` in Toolchain**: `#![forbid(unsafe_code)]` across every crate in the workspace.
+- **Zero External Dependencies**: 100% pure Rust `std` — zero `crates.io` supply-chain surface.
+- **Zero Panics**: Enforced via `cargo xtask audit` and Clippy `-D warnings` (`unwrap_used`, `expect_used`, `indexing_slicing`).
+- **Binary Hardening**: Win64 `DYNAMIC_BASE | HIGH_ENTROPY_VA | NX_COMPAT | TERMINAL_SERVER_AWARE` + valid SEH `.pdata`/`.xdata`; Linux `ET_DYN` PIE + non-executable `PT_GNU_STACK` + strict W^X.
+- **Supply-Chain Hardening**: `anvil` rejects `post_install`/shell hooks, path traversal, symlinks/hardlinks in archives, zip-slip/tar-slip, and verifies SHA-256 digests.
+
+See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) and [SECURITY.md](SECURITY.md) for full details.
+
+---
 
 ## Documentation
 
-- [Language & ABI Specification](docs/SPEC.md)
+- [Getting Started](docs/GETTING_STARTED.md)
+- [`bltL` Interface Format](docs/bltL.md)
+- [`Anvil` Package Manager](docs/ANVIL.md)
+- [Standard Library (`lib/std/`)](docs/STDLIB.md)
+- [C FFI & Shared Libraries](docs/FFI.md)
+- [Security Model](docs/SECURITY_MODEL.md)
 - [Compiler Architecture](docs/ARCHITECTURE.md)
-- [Changelog](CHANGELOG.md)
+- [Language Specification](docs/SPEC.md)
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

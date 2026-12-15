@@ -69,11 +69,12 @@ fn compile_source_with_obj(
 }
 
 fn verify_win64_pdata_coverage(obj: &ObjModule, label: &str) -> Result<(), String> {
-    const LEAF_RUNTIME_SYMS: [&str; 4] = [
+    const LEAF_RUNTIME_SYMS: [&str; 5] = [
         "__billet_chkstk",
         "__billet_write_bool",
         "__billet_write_newline",
         "__billet_mem_eq",
+        "__billet_copy_cstr_4096",
     ];
     for (sym, &off) in &obj.symbols {
         if LEAF_RUNTIME_SYMS.contains(&sym.as_str()) {
@@ -638,6 +639,11 @@ fn collect_blt_files(dir: &Path, out: &mut Vec<PathBuf>) {
     items.sort();
     for p in items {
         if p.is_dir() {
+            if p.join("billet.toml").is_file()
+                || p.file_name().and_then(|s| s.to_str()) == Some("ffi_demo")
+            {
+                continue;
+            }
             collect_blt_files(&p, out);
         } else if p.extension().and_then(|s| s.to_str()) == Some("blt") {
             out.push(p);

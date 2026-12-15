@@ -6,8 +6,9 @@ use crate::{
     BlockId, FloatCastKind, IrBinOp, IrFunc, IrModule, IrOp, IrUnaryOp, RodataId, SysCallKind,
     Terminator, VReg, VerifiedIr,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterpOutcome {
@@ -52,6 +53,8 @@ struct Machine<'a> {
     steps: usize,
     max_steps: usize,
     call_depth: usize,
+    open_files: BTreeMap<u64, std::fs::File>,
+    next_fd: u64,
 }
 
 pub fn interpret(verified: &VerifiedIr) -> Result<InterpOutcome, InterpError> {
@@ -96,6 +99,8 @@ pub fn interpret_with_limit(
         steps: 0,
         max_steps,
         call_depth: 0,
+        open_files: BTreeMap::new(),
+        next_fd: 3,
     };
 
     let exit_code = match m.exec_func(entry_idx, &[], &[])? {
@@ -999,7 +1004,237 @@ impl<'a> Machine<'a> {
                 let code = i32::try_from(arg_i64(0) & 0xFF).unwrap_or(0);
                 Ok(Err(StepResult::Exited(code)))
             }
+            SysCallKind::FsOpenRead | SysCallKind::FsOpenWrite => {
+                let ptr = arg_u64(0);
+                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                let out_ptr = arg_u64(2);
+                if len >= 4096 {
+                    return Ok(Ok(Some(4))); // 1 + InvalidPath(3)
+                }
+                let raw = self.read_bytes(ptr, len)?;
+                if raw.contains(&0) {
+                    return Ok(Ok(Some(4)));
+                }
+                let Ok(path_str) = std::str::from_utf8(&raw) else {
+                    return Ok(Ok(Some(4)));
+                };
+                let res = if matches!(kind, SysCallKind::FsOpenRead) {
+                    std::fs::File::open(path_str)
+                } else {
+                    std::fs::File::create(path_str)
+                };
+                match res {
+                    Ok(file) => {
+                        let fd = self.next_fd;
+                        self.next_fd = self.next_fd.saturating_add(1);
+                        self.open_files.insert(fd, file);
+                        self.write_bytes(out_ptr, &fd.to_le_bytes())?;
+                        Ok(Ok(Some(0)))
+                    }
+                    Err(e) => Ok(Ok(Some(map_io_err(&e)))),
+                }
+            }
+            SysCallKind::FsRead => {
+                let fd = arg_u64(0);
+                let buf_ptr = arg_u64(1);
+                let buf_len = usize::try_from(arg_u64(2)).unwrap_or(usize::MAX);
+                let out_n_ptr = arg_u64(3);
+                let Some(file) = self.open_files.get_mut(&fd) else {
+                    return Ok(Ok(Some(5))); // 1 + IoError(4)
+                };
+                let capped = buf_len.min(16 * 1024 * 1024);
+                let mut tmp = vec![0u8; capped];
+                match file.read(&mut tmp) {
+                    Ok(n) => {
+                        if let Some(slice) = tmp.get(..n) {
+                            self.write_bytes(buf_ptr, slice)?;
+                        }
+                        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+                        self.write_bytes(out_n_ptr, &n_u64.to_le_bytes())?;
+                        Ok(Ok(Some(0)))
+                    }
+                    Err(e) => Ok(Ok(Some(map_io_err(&e)))),
+                }
+            }
+            SysCallKind::FsWrite => {
+                let fd = arg_u64(0);
+                let data_ptr = arg_u64(1);
+                let data_len = usize::try_from(arg_u64(2)).unwrap_or(0);
+                let out_n_ptr = arg_u64(3);
+                let data = self.read_bytes(data_ptr, data_len)?;
+                let Some(file) = self.open_files.get_mut(&fd) else {
+                    return Ok(Ok(Some(5)));
+                };
+                match file.write(&data) {
+                    Ok(n) => {
+                        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+                        self.write_bytes(out_n_ptr, &n_u64.to_le_bytes())?;
+                        Ok(Ok(Some(0)))
+                    }
+                    Err(e) => Ok(Ok(Some(map_io_err(&e)))),
+                }
+            }
+            SysCallKind::FsClose => {
+                let fd = arg_u64(0);
+                if self.open_files.remove(&fd).is_some() {
+                    Ok(Ok(Some(0)))
+                } else {
+                    Ok(Ok(Some(5)))
+                }
+            }
+            SysCallKind::FsExists => {
+                let ptr = arg_u64(0);
+                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                if len >= 4096 {
+                    return Ok(Ok(Some(0)));
+                }
+                let raw = self.read_bytes(ptr, len)?;
+                if raw.contains(&0) {
+                    return Ok(Ok(Some(0)));
+                }
+                let Ok(path_str) = std::str::from_utf8(&raw) else {
+                    return Ok(Ok(Some(0)));
+                };
+                Ok(Ok(Some(i64::from(std::path::Path::new(path_str).exists()))))
+            }
+            SysCallKind::FsRemove => {
+                let ptr = arg_u64(0);
+                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                if len >= 4096 {
+                    return Ok(Ok(Some(4)));
+                }
+                let raw = self.read_bytes(ptr, len)?;
+                if raw.contains(&0) {
+                    return Ok(Ok(Some(4)));
+                }
+                let Ok(path_str) = std::str::from_utf8(&raw) else {
+                    return Ok(Ok(Some(4)));
+                };
+                match std::fs::remove_file(path_str) {
+                    Ok(()) => Ok(Ok(Some(0))),
+                    Err(e) => Ok(Ok(Some(map_io_err(&e)))),
+                }
+            }
+            SysCallKind::FsMkdir => {
+                let ptr = arg_u64(0);
+                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                if len >= 4096 {
+                    return Ok(Ok(Some(4)));
+                }
+                let raw = self.read_bytes(ptr, len)?;
+                if raw.contains(&0) {
+                    return Ok(Ok(Some(4)));
+                }
+                let Ok(path_str) = std::str::from_utf8(&raw) else {
+                    return Ok(Ok(Some(4)));
+                };
+                match std::fs::create_dir(path_str) {
+                    Ok(()) => Ok(Ok(Some(0))),
+                    Err(e) => Ok(Ok(Some(map_io_err(&e)))),
+                }
+            }
+            SysCallKind::OsArgsCount => {
+                let cnt = i64::try_from(std::env::args_os().count()).unwrap_or(i64::MAX);
+                Ok(Ok(Some(cnt)))
+            }
+            SysCallKind::OsArg => {
+                let idx = usize::try_from(arg_u64(0)).unwrap_or(usize::MAX);
+                let out_ptr = arg_u64(1);
+                let out_len = usize::try_from(arg_u64(2)).unwrap_or(0);
+                let out_n_ptr = arg_u64(3);
+                let Some(arg) = std::env::args_os().nth(idx) else {
+                    return Ok(Ok(Some(2))); // 1 + OutOfRange(1)
+                };
+                let bytes = arg.to_string_lossy().into_owned().into_bytes();
+                if bytes.len() > out_len {
+                    return Ok(Ok(Some(1))); // 1 + BufferTooSmall(0)
+                }
+                self.write_bytes(out_ptr, &bytes)?;
+                let n_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                self.write_bytes(out_n_ptr, &n_u64.to_le_bytes())?;
+                Ok(Ok(Some(0)))
+            }
+            SysCallKind::OsEnv => {
+                let k_slice = arg_u64(0);
+                let o_slice = arg_u64(1);
+                let out_n_ptr = arg_u64(2);
+                let k_meta = self.read_bytes(k_slice, 16)?;
+                let o_meta = self.read_bytes(o_slice, 16)?;
+                let k_ptr = u64::from_le_bytes(
+                    k_meta
+                        .get(0..8)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 8]),
+                );
+                let k_len = usize::try_from(u64::from_le_bytes(
+                    k_meta
+                        .get(8..16)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 8]),
+                ))
+                .unwrap_or(usize::MAX);
+                let o_ptr = u64::from_le_bytes(
+                    o_meta
+                        .get(0..8)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 8]),
+                );
+                let o_len = usize::try_from(u64::from_le_bytes(
+                    o_meta
+                        .get(8..16)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 8]),
+                ))
+                .unwrap_or(0);
+                if k_len >= 4096 {
+                    return Ok(Ok(Some(3))); // 1 + NotFound(2)
+                }
+                let k_raw = self.read_bytes(k_ptr, k_len)?;
+                if k_raw.contains(&0) {
+                    return Ok(Ok(Some(3)));
+                }
+                let Ok(k_str) = std::str::from_utf8(&k_raw) else {
+                    return Ok(Ok(Some(3)));
+                };
+                let Some(val) = std::env::var_os(k_str) else {
+                    return Ok(Ok(Some(3)));
+                };
+                let bytes = val.to_string_lossy().into_owned().into_bytes();
+                if bytes.len() > o_len {
+                    return Ok(Ok(Some(1))); // 1 + BufferTooSmall(0)
+                }
+                self.write_bytes(o_ptr, &bytes)?;
+                let n_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                self.write_bytes(out_n_ptr, &n_u64.to_le_bytes())?;
+                Ok(Ok(Some(0)))
+            }
+            SysCallKind::OsCwd => {
+                let out_ptr = arg_u64(0);
+                let out_len = usize::try_from(arg_u64(1)).unwrap_or(0);
+                let out_n_ptr = arg_u64(2);
+                let Ok(cwd) = std::env::current_dir() else {
+                    return Ok(Ok(Some(4))); // 1 + IoError(3)
+                };
+                let bytes = cwd.to_string_lossy().into_owned().into_bytes();
+                if bytes.len() > out_len {
+                    return Ok(Ok(Some(1))); // 1 + BufferTooSmall(0)
+                }
+                self.write_bytes(out_ptr, &bytes)?;
+                let n_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                self.write_bytes(out_n_ptr, &n_u64.to_le_bytes())?;
+                Ok(Ok(Some(0)))
+            }
         }
+    }
+}
+
+fn map_io_err(e: &std::io::Error) -> i64 {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => 1,
+        std::io::ErrorKind::PermissionDenied => 2,
+        std::io::ErrorKind::AlreadyExists => 3,
+        std::io::ErrorKind::InvalidInput => 4,
+        _ => 5,
     }
 }
 
@@ -1077,6 +1312,7 @@ mod tests {
         let func = IrFunc {
             id: pid,
             name: "main".to_owned(),
+            is_export: false,
             params: Vec::new(),
             has_sret: false,
             ret_mode: PassMode::DirectReg {
@@ -1165,6 +1401,7 @@ mod tests {
 
         let module = IrModule {
             funcs: vec![func],
+            extern_funcs: Vec::new(),
             rodata: Vec::new(),
             entry_proc: Some(pid),
         };

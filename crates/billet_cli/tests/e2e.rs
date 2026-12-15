@@ -765,3 +765,635 @@ snap=1 cf=31
 
     let _ = fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn v020_phase1_fs_os_and_subslice() {
+    let scratch = std::env::temp_dir().join(format!("billet_v020_phase1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    if let Err(err) = fs::create_dir_all(&scratch) {
+        panic!("create_dir_all failed: {err}");
+    }
+
+    // 1. Sub-slicing + sys.fs + sys.os native execution (O0 and O2)
+    let prog_path = scratch.join("phase1.blt");
+    let data_file = scratch.join("hello.txt");
+    let data_file_str = data_file.to_string_lossy().replace('\\', "/");
+    let sub_dir = scratch.join("sub");
+    let sub_dir_str = sub_dir.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"inc sys.io
+inc sys.fs
+inc sys.os
+inc sys.mem
+
+proc main() : i32 {{
+    // Sub-slicing on byte[] and mut byte[N]
+    val msg: byte[] = "hello world!"
+    val sub: byte[] = msg[6..11]
+    io.out(sub)
+
+    var arr: byte[8] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    val ms: mut byte[] = arr[2..5]
+    ms[0] = 'X'
+    io.out(arr[0..6])
+
+    // sys.fs: mkdir, open_write, write, close, exists, open_read, read, remove
+    fs.mkdir("{sub_dir_str}") catch e {{
+        io.err("mkdir_err")
+        ret 10
+    }}
+    val wh: u64 = fs.open_write("{data_file_str}") catch e {{
+        io.err("open_w_err")
+        ret 11
+    }}
+    val wn: u64 = fs.write(wh, "billet-fs-ok") catch e {{
+        io.err("write_err")
+        ret 12
+    }}
+    fs.close(wh) catch e {{
+        ret 13
+    }}
+    if !fs.exists("{data_file_str}") {{
+        ret 14
+    }}
+    val rh: u64 = fs.open_read("{data_file_str}") catch e {{
+        ret 15
+    }}
+    at_ret fs.close(rh) catch e {{}}
+    var rbuf: byte[32] = zero
+    val rn: u64 = fs.read(rh, rbuf) catch e {{
+        ret 16
+    }}
+    io.out(rbuf[0..rn], wn)
+
+    // InvalidPath on embedded NUL
+    val _bad: u64 = fs.open_read("bad\0path") catch e {{
+        cmp e {{
+            FsErr.InvalidPath : io.out("nul-rejected")
+            _ : {{ ret 17 }}
+        }}
+        0
+    }}
+
+    // Missing file -> NotFound
+    val _nf: u64 = fs.open_read("{sub_dir_str}/does_not_exist.txt") catch e {{
+        cmp e {{
+            FsErr.NotFound : io.out("not-found-ok")
+            _ : {{ ret 18 }}
+        }}
+        0
+    }}
+
+    // sys.os: args_count, arg, env, cwd
+    val argc: u64 = os.args_count()
+    if argc < 2 {{
+        ret 19
+    }}
+    var abuf: byte[64] = zero
+    val alen: u64 = os.arg(1, abuf) catch e {{
+        ret 20
+    }}
+    io.out(abuf[0..alen])
+
+    var ebuf: byte[64] = zero
+    val elen: u64 = os.env("BILLET_PHASE1_ENV", ebuf) catch e {{
+        ret 21
+    }}
+    io.out(ebuf[0..elen])
+
+    var cbuf: byte[512] = zero
+    val clen: u64 = os.cwd(cbuf) catch e {{
+        ret 22
+    }}
+    if clen == 0 {{
+        ret 23
+    }}
+
+    ret 0
+}}
+"#
+    );
+    if let Err(err) = fs::write(&prog_path, src) {
+        panic!("write prog failed: {err}");
+    }
+
+    for opt in ["-O0", "-O2"] {
+        let exe_path = scratch.join(format!("phase1_{opt}.exe"));
+        let build = match Command::new(billet_bin())
+            .args(["build", opt])
+            .arg(&prog_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => panic!("build {opt} spawn failed: {err}"),
+        };
+        assert!(
+            build.status.success(),
+            "build {opt} failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let _ = fs::remove_dir(&sub_dir);
+        let _ = fs::remove_file(&data_file);
+
+        let run = match Command::new(&exe_path)
+            .arg("arg with spaces")
+            .env("BILLET_PHASE1_ENV", "env_ok_123")
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => panic!("run {opt} spawn failed: {err}"),
+        };
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "run {opt} failed (code {:?}):\nstdout: {}\nstderr: {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.contains("world"), "missing subslice: {stdout}");
+        assert!(stdout.contains("abXdef"), "missing mut subslice: {stdout}");
+        assert!(
+            stdout.contains("billet-fs-ok12"),
+            "missing fs read/write: {stdout}"
+        );
+        assert!(
+            stdout.contains("nul-rejected"),
+            "missing InvalidPath: {stdout}"
+        );
+        assert!(
+            stdout.contains("not-found-ok"),
+            "missing NotFound: {stdout}"
+        );
+        assert!(
+            stdout.contains("arg with spaces"),
+            "missing os.arg: {stdout}"
+        );
+        assert!(stdout.contains("env_ok_123"), "missing os.env: {stdout}");
+
+        // Remove file using fs.remove test? Already verified exists/read/write; clean up for next opt:
+        let _ = fs::remove_file(&data_file);
+        let _ = fs::remove_dir(&sub_dir);
+    }
+
+    // 2. Escape analysis E0216 on returning local_arr[0..2]
+    let esc_path = scratch.join("esc_slice.blt");
+    if let Err(err) = fs::write(
+        &esc_path,
+        "proc bad() : byte[] {\n    var a: byte[8] = zero\n    ret a[0..2]\n}\nproc main() : i32 { ret 0 }\n",
+    ) {
+        panic!("write esc failed: {err}");
+    }
+    let esc = match Command::new(billet_bin())
+        .arg("check")
+        .arg(&esc_path)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("check esc failed: {err}"),
+    };
+    assert!(!esc.status.success());
+    let esc_err = String::from_utf8_lossy(&esc.stderr);
+    assert!(esc_err.contains("E0216"), "expected E0216, got:\n{esc_err}");
+
+    // 3. Bounds trap on start > end
+    let oob_path = scratch.join("oob_slice.blt");
+    if let Err(err) = fs::write(
+        &oob_path,
+        "proc main() : i32 {\n    val s: byte[] = \"abcd\"\n    val bad: byte[] = s[3..1]\n    ret i32(bad.len)\n}\n",
+    ) {
+        panic!("write oob failed: {err}");
+    }
+    let oob_exe = scratch.join("oob_slice.exe");
+    let oob_build = match Command::new(billet_bin())
+        .arg("build")
+        .arg(&oob_path)
+        .arg("-o")
+        .arg(&oob_exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("build oob failed: {err}"),
+    };
+    assert!(oob_build.status.success());
+    let oob_run = match Command::new(&oob_exe).output() {
+        Ok(out) => out,
+        Err(err) => panic!("run oob failed: {err}"),
+    };
+    assert!(!oob_run.status.success(), "oob sub-slice must trap");
+
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn v020_phase2_bltl_and_stdlib() {
+    let scratch = std::env::temp_dir().join(format!("billet_v020_phase2_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    if let Err(e) = fs::create_dir_all(&scratch) {
+        panic!("create_dir_all failed: {e}");
+    }
+
+    // 1. Custom .bltl + .blt library via `-I`
+    let inc_dir = scratch.join("inc");
+    if let Err(e) = fs::create_dir_all(&inc_dir) {
+        panic!("mkdir inc: {e}");
+    }
+    let _ = fs::write(
+        inc_dir.join("mylib.bltl"),
+        "lib mylib\n\nexport const SCALE: i64 = 10\n\nexport proc scale_add(a: i64, b: i64) -> i64\n",
+    );
+    let _ = fs::write(
+        inc_dir.join("mylib.blt"),
+        "export proc scale_add(a: i64, b: i64) -> i64 {\n    ret a * SCALE + b\n}\n",
+    );
+
+    let src_file = scratch.join("src.txt");
+    let dst_file = scratch.join("dst.txt");
+    let src_str = src_file.to_string_lossy().replace('\\', "/");
+    let dst_str = dst_file.to_string_lossy().replace('\\', "/");
+
+    let main_path = scratch.join("main.blt");
+    let main_src = format!(
+        r#"use std.io
+use std.fs
+use std.mem
+use std.str
+use std.math
+use std.os
+use mylib
+
+proc main() : i32 {{
+    // std.math + Vec2 + const
+    val c: i64 = math.clamp(42, 0, 10)
+    val g: i64 = math.gcd(48, 18)
+    val p: i64 = math.pow_i64(2, 10)
+    val v1: Vec2 = Vec2 {{ x: 3.0, y: 4.0 }}
+    val v2: Vec2 = Vec2 {{ x: 2.0, y: 5.0 }}
+    val dot: f64 = math.vec2_dot(v1, v2)
+    if c != 10 || g != 6 || p != 1024 || math.PI_MILLIS != 3141 || dot != 26.0 {{
+        ret 1
+    }}
+
+    // custom mylib
+    if mylib.scale_add(7, 3) != 73 || mylib.SCALE != 10 {{
+        ret 2
+    }}
+
+    // std.mem
+    if mem.find_byte("abcdef", 'd') != 3 || !mem.starts_with("billet", "bil") || !mem.ends_with("billet", "let") {{
+        ret 3
+    }}
+    if mem.cmp("abc", "abd") != -1 || mem.cmp("abc", "abc") != 0 {{
+        ret 4
+    }}
+    var mbuf: byte[4] = zero
+    mem.fill(mbuf, 'Z')
+    if mbuf[0] != 'Z' || mbuf[3] != 'Z' {{
+        ret 5
+    }}
+
+    // std.str
+    val trimmed: byte[] = str.trim("  -12345 \t\n")
+    val parsed: i64 = str.parse_i64(trimmed) catch e {{
+        ret 6
+    }}
+    if parsed != -12345 {{
+        ret 7
+    }}
+    var fbuf: byte[32] = zero
+    val flen: u64 = str.format_i64(parsed, fbuf) catch e {{
+        ret 8
+    }}
+    if !str.eq_ignore_ascii_case("HeLLo", "hello") || mem.cmp(fbuf[0..flen], "-12345") != 0 {{
+        ret 9
+    }}
+
+    // std.fs: write_all, copy_file, read_all
+    val wn: u64 = fs.write_all("{src_str}", "stdlib-fs-ok") catch e {{
+        ret 10
+    }}
+    val cn: u64 = fs.copy_file("{src_str}", "{dst_str}") catch e {{
+        ret 11
+    }}
+    var rbuf: byte[64] = zero
+    val rn: u64 = fs.read_all("{dst_str}", rbuf) catch e {{
+        ret 12
+    }}
+    if wn != 12 || cn != 12 || rn != 12 || mem.cmp(rbuf[0..rn], "stdlib-fs-ok") != 0 {{
+        ret 13
+    }}
+
+    // std.os + std.io
+    if os.argc() < 1 || !os.has_env("BILLET_STD_TEST") {{
+        ret 14
+    }}
+    io.println("phase2-ok")
+    ret 0
+}}
+"#
+    );
+    let _ = fs::write(&main_path, main_src);
+
+    let exe_path = scratch.join("phase2.exe");
+    let build = match Command::new(billet_bin())
+        .args(["build", "-O2", "-I"])
+        .arg(&inc_dir)
+        .arg(&main_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("build failed: {e}"),
+    };
+    assert!(
+        build.status.success(),
+        "phase2 build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = match Command::new(&exe_path).env("BILLET_STD_TEST", "1").output() {
+        Ok(o) => o,
+        Err(e) => panic!("run failed: {e}"),
+    };
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "phase2 run failed: code={:?}\nstdout={}\nstderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("phase2-ok"));
+
+    // 2. Signature mismatch -> E0222
+    let bad_dir = scratch.join("bad_pair");
+    let _ = fs::create_dir_all(&bad_dir);
+    let _ = fs::write(
+        bad_dir.join("mismatch.bltl"),
+        "lib mismatch\nexport proc f(x: i64) -> i64\n",
+    );
+    let _ = fs::write(
+        bad_dir.join("mismatch.blt"),
+        "export proc f(x: i32) -> i64 { ret i64(x) }\n",
+    );
+    let use_bad = scratch.join("use_bad.blt");
+    let _ = fs::write(&use_bad, "use mismatch\nproc main() : i32 { ret 0 }\n");
+    let chk_bad = match Command::new(billet_bin())
+        .args(["check", "-I"])
+        .arg(&bad_dir)
+        .arg(&use_bad)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("check bad: {e}"),
+    };
+    assert!(!chk_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_bad.stderr).contains("E0222"),
+        "expected E0222, got:\n{}",
+        String::from_utf8_lossy(&chk_bad.stderr)
+    );
+
+    // 3. Circular import -> E0220
+    let cyc_dir = scratch.join("cyc");
+    let _ = fs::create_dir_all(&cyc_dir);
+    let _ = fs::write(
+        cyc_dir.join("a.bltl"),
+        "lib a\nuse b\nexport const A: i64 = 1\n",
+    );
+    let _ = fs::write(
+        cyc_dir.join("b.bltl"),
+        "lib b\nuse a\nexport const B: i64 = 2\n",
+    );
+    let use_cyc = scratch.join("use_cyc.blt");
+    let _ = fs::write(&use_cyc, "use a\nproc main() : i32 { ret 0 }\n");
+    let chk_cyc = match Command::new(billet_bin())
+        .args(["check", "-I"])
+        .arg(&cyc_dir)
+        .arg(&use_cyc)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("check cyc: {e}"),
+    };
+    assert!(!chk_cyc.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_cyc.stderr).contains("E0220"),
+        "expected E0220, got:\n{}",
+        String::from_utf8_lossy(&chk_cyc.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn v020_phase3_ffi_and_shared_libs() {
+    let root = workspace_root();
+    let rt_dir = root.join("lib").join("runtime");
+    let rt_blt = rt_dir.join("billet_rt.blt");
+    let scratch = env::temp_dir().join(format!("billet_phase3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    if let Err(e) = fs::create_dir_all(&scratch) {
+        panic!("mkdir scratch: {e}");
+    }
+
+    // 1. Build real native Win64 DLL (`billet_rt.dll`) and Linux ELF64 `.so` (`libbillet_rt.so`)
+    let dll_path = scratch.join("billet_rt.dll");
+    let build_dll = match Command::new(billet_bin())
+        .args(["build", "--target", "win64", "--emit", "shared", "-O2"])
+        .arg(&rt_blt)
+        .arg("-o")
+        .arg(&dll_path)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("build dll: {e}"),
+    };
+    assert!(
+        build_dll.status.success(),
+        "billet_rt.dll build failed:\n{}",
+        String::from_utf8_lossy(&build_dll.stderr)
+    );
+    let so_path = scratch.join("libbillet_rt.so");
+    let build_so = match Command::new(billet_bin())
+        .args(["build", "--target", "linux-x64", "--emit", "shared", "-O2"])
+        .arg(&rt_blt)
+        .arg("-o")
+        .arg(&so_path)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("build so: {e}"),
+    };
+    assert!(
+        build_so.status.success(),
+        "libbillet_rt.so build failed:\n{}",
+        String::from_utf8_lossy(&build_so.stderr)
+    );
+    let so_bytes = match fs::read(&so_path) {
+        Ok(b) => b,
+        Err(e) => panic!("read so: {e}"),
+    };
+    assert_eq!(so_bytes.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
+    assert!(so_bytes
+        .windows(b"libbillet_rt.so".len())
+        .any(|w| w == b"libbillet_rt.so"));
+    assert!(so_bytes
+        .windows(b"billet_rt_version".len())
+        .any(|w| w == b"billet_rt_version"));
+
+    // 2. Compile & execute a real program calling BOTH kernel32.dll AND billet_rt.dll via extern "C"
+    let caller_src = r#"inc sys.io
+use billet_rt
+
+extern "C" ("kernel32.dll", "libc.so.6") {
+    export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "time"
+}
+
+proc main() : i32 {
+    var msg: byte[6] = [98, 105, 108, 108, 101, 116]
+    var ver: u32 = 0
+    var sum: i64 = 0
+    var mac: i64 = 0
+    var h: u64 = 0
+    var tick: u64 = 0
+    raw {
+        ver = billet_rt.billet_rt_version()
+        sum = billet_rt.billet_rt_add_i64(19, 23)
+        mac = billet_rt.billet_rt_mul_add_i64(6, 7, 1)
+        h = billet_rt.billet_rt_hash_fnv1a64(&msg[0], 6)
+        tick = get_tick_ms()
+    }
+    if ver != 200 || sum != 42 || mac != 43 {
+        ret 1
+    }
+    if h == 0 || tick == 0 {
+        ret 2
+    }
+    io.out("ffi-ok ver=", ver, " sum=", sum, " mac=", mac, " hash=", h, "\n")
+    ret 0
+}
+"#;
+    let caller_blt = scratch.join("caller.blt");
+    let _ = fs::write(&caller_blt, caller_src);
+
+    // Cross-compile caller to Linux dynamic ELF64 importing libbillet_rt.so & libc.so.6
+    let linux_caller = scratch.join("caller_linux");
+    let build_linux = match Command::new(billet_bin())
+        .args(["build", "--target", "linux-x64", "-O2", "-I"])
+        .arg(&rt_dir)
+        .arg(&caller_blt)
+        .arg("-o")
+        .arg(&linux_caller)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("build linux caller: {e}"),
+    };
+    assert!(
+        build_linux.status.success(),
+        "linux dynamic caller build failed:\n{}",
+        String::from_utf8_lossy(&build_linux.stderr)
+    );
+    let linux_bytes = match fs::read(&linux_caller) {
+        Ok(b) => b,
+        Err(e) => panic!("read linux caller: {e}"),
+    };
+    assert!(linux_bytes
+        .windows(b"/lib64/ld-linux-x86-64.so.2".len())
+        .any(|w| w == b"/lib64/ld-linux-x86-64.so.2"));
+    assert!(linux_bytes
+        .windows(b"libbillet_rt.so".len())
+        .any(|w| w == b"libbillet_rt.so"));
+
+    // Native Windows execution at both -O0 and -O2
+    let mut expected_fnv: u64 = 14_695_981_039_346_656_037;
+    for &b in b"billet" {
+        expected_fnv ^= u64::from(b);
+        expected_fnv = expected_fnv.wrapping_mul(1_099_511_628_211);
+    }
+    for opt_flag in ["-O0", "-O2"] {
+        let exe_path = scratch.join(format!("caller_{}.exe", opt_flag.trim_start_matches('-')));
+        let build = match Command::new(billet_bin())
+            .args(["build", opt_flag, "-I"])
+            .arg(&rt_dir)
+            .arg(&caller_blt)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => panic!("build win64 caller: {e}"),
+        };
+        assert!(
+            build.status.success(),
+            "caller build ({opt_flag}) failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = match Command::new(&exe_path).current_dir(&scratch).output() {
+            Ok(o) => o,
+            Err(e) => panic!("run caller: {e}"),
+        };
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "caller ({opt_flag}) failed: code={:?}\nstdout={}\nstderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let want = format!("ffi-ok ver=200 sum=42 mac=43 hash={expected_fnv}");
+        assert!(
+            stdout.contains(&want),
+            "unexpected stdout ({opt_flag}): `{stdout}`, want `{want}`"
+        );
+    }
+
+    // 3. Negative FFI checks: slice in extern "C" -> E0221; call outside raw -> E0215
+    let bad_abi = scratch.join("bad_abi.blt");
+    let _ = fs::write(
+        &bad_abi,
+        "extern \"C\" (\"kernel32.dll\", \"libc.so.6\") {\n    export raw proc bad(s: byte[]) -> void\n}\nproc main() : i32 { ret 0 }\n",
+    );
+    let chk_abi = match Command::new(billet_bin())
+        .args(["check"])
+        .arg(&bad_abi)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("check bad_abi: {e}"),
+    };
+    assert!(!chk_abi.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_abi.stderr).contains("E0221"),
+        "expected E0221, got:\n{}",
+        String::from_utf8_lossy(&chk_abi.stderr)
+    );
+
+    let bad_raw = scratch.join("bad_raw.blt");
+    let _ = fs::write(
+        &bad_raw,
+        "extern \"C\" (\"kernel32.dll\", \"libc.so.6\") {\n    export raw proc get_tick() -> u64 as \"GetTickCount64\" / \"time\"\n}\nproc main() : i32 {\n    val t: u64 = get_tick()\n    ret 0\n}\n",
+    );
+    let chk_raw = match Command::new(billet_bin())
+        .args(["check"])
+        .arg(&bad_raw)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => panic!("check bad_raw: {e}"),
+    };
+    assert!(!chk_raw.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk_raw.stderr).contains("E0205"),
+        "expected E0205, got:\n{}",
+        String::from_utf8_lossy(&chk_raw.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&scratch);
+}

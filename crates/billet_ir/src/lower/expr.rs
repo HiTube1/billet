@@ -270,24 +270,32 @@ impl<'a> FnLowerer<'a> {
                 }
             },
             Expr::Ident(_) => {
-                if let Some(&Resolution::Local(lid)) = self.typed.resolutions.get(&expr_id) {
-                    if let Some(&(slot, _)) = self.local_slots.get(&lid) {
-                        let addr = self.emit_stack_addr(slot);
-                        return match abi {
-                            AbiClass::Scalar { width, signed, .. } => {
-                                let d = self.new_vreg();
-                                self.emit(
-                                    Some(d),
-                                    IrOp::Load {
-                                        addr,
-                                        width,
-                                        signed,
-                                    },
-                                );
-                                d
+                if let Some(&res) = self.typed.resolutions.get(&expr_id) {
+                    match res {
+                        Resolution::Local(lid) => {
+                            if let Some(&(slot, _)) = self.local_slots.get(&lid) {
+                                let addr = self.emit_stack_addr(slot);
+                                return match abi {
+                                    AbiClass::Scalar { width, signed, .. } => {
+                                        let d = self.new_vreg();
+                                        self.emit(
+                                            Some(d),
+                                            IrOp::Load {
+                                                addr,
+                                                width,
+                                                signed,
+                                            },
+                                        );
+                                        d
+                                    }
+                                    AbiClass::Aggregate { .. } | AbiClass::Void => addr,
+                                };
                             }
-                            AbiClass::Aggregate { .. } | AbiClass::Void => addr,
-                        };
+                        }
+                        Resolution::Const(cval) => {
+                            return self.emit_const_val(cval, ty);
+                        }
+                        _ => {}
                     }
                 }
                 self.emit_const(0)
@@ -411,11 +419,111 @@ impl<'a> FnLowerer<'a> {
                     AbiClass::Aggregate { .. } | AbiClass::Void => addr,
                 }
             }
+            Expr::Slice { base, start, end } => {
+                let bty = self.expr_ty(base);
+                let (base_ptr, base_len, elem) = match self.typed.types.get(bty) {
+                    Ty::Slice { elem, .. } => {
+                        let saddr = self.lower_expr(base);
+                        let ptr = self.new_vreg();
+                        self.emit(
+                            Some(ptr),
+                            IrOp::Load {
+                                addr: saddr,
+                                width: 8,
+                                signed: false,
+                            },
+                        );
+                        let len_addr = self.emit_add_const(saddr, 8);
+                        let len = self.new_vreg();
+                        self.emit(
+                            Some(len),
+                            IrOp::Load {
+                                addr: len_addr,
+                                width: 8,
+                                signed: false,
+                            },
+                        );
+                        (ptr, len, elem)
+                    }
+                    Ty::Array { elem, len } => {
+                        let ptr = self.lower_lvalue(base);
+                        let Ok(len_i64) = i64::try_from(len) else {
+                            self.terminate(Terminator::TrapAbort);
+                            return self.emit_const(0);
+                        };
+                        let len_v = self.emit_const(len_i64);
+                        (ptr, len_v, elem)
+                    }
+                    _ => {
+                        self.terminate(Terminator::TrapAbort);
+                        return self.emit_const(0);
+                    }
+                };
+                let start_v = self.lower_expr(start);
+                let end_v = self.lower_expr(end);
+                let ok1 = self.emit_binop(IrBinOp::ULe, start_v, end_v);
+                let ok2 = self.emit_binop(IrBinOp::ULe, end_v, base_len);
+                let ok = self.emit_binop(IrBinOp::BitAnd, ok1, ok2);
+                let ok_bb = self.new_block();
+                let trap_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: ok,
+                    then_bb: ok_bb,
+                    then_args: Vec::new(),
+                    else_bb: trap_bb,
+                    else_args: Vec::new(),
+                });
+                self.switch_block(trap_bb);
+                self.terminate(Terminator::TrapAbort);
+                self.switch_block(ok_bb);
+
+                let new_len = self.emit_binop(IrBinOp::Sub, end_v, start_v);
+                let esz = self.typed.types.abi_of(elem).size();
+                let new_ptr = if esz == 0 {
+                    base_ptr
+                } else if esz == 1 {
+                    self.emit_binop(IrBinOp::Add, base_ptr, start_v)
+                } else {
+                    let Ok(esz_i64) = i64::try_from(esz) else {
+                        self.terminate(Terminator::TrapAbort);
+                        return self.emit_const(0);
+                    };
+                    let c = self.emit_const(esz_i64);
+                    let off = self.emit_binop(IrBinOp::Mul, start_v, c);
+                    self.emit_binop(IrBinOp::Add, base_ptr, off)
+                };
+                let slot = self.alloc_slot(16, 8);
+                let saddr = self.emit_stack_addr(slot);
+                self.emit(
+                    None,
+                    IrOp::Store {
+                        addr: saddr,
+                        val: new_ptr,
+                        width: 8,
+                    },
+                );
+                let len_addr = self.emit_add_const(saddr, 8);
+                self.emit(
+                    None,
+                    IrOp::Store {
+                        addr: len_addr,
+                        val: new_len,
+                        width: 8,
+                    },
+                );
+                saddr
+            }
             Expr::Field { base, field } => {
-                if let Some(&Resolution::FlagVariant { tag, .. }) =
-                    self.typed.resolutions.get(&expr_id)
-                {
-                    return self.emit_const(i64::from(tag));
+                if let Some(&res) = self.typed.resolutions.get(&expr_id) {
+                    match res {
+                        Resolution::FlagVariant { tag, .. } => {
+                            return self.emit_const(i64::from(tag));
+                        }
+                        Resolution::Const(cval) => {
+                            return self.emit_const_val(cval, ty);
+                        }
+                        _ => {}
+                    }
                 }
                 let bty = self.expr_ty(base);
                 match self.typed.types.get(bty) {

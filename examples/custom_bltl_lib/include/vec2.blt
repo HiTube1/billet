@@ -1,0 +1,7 @@
+export proc dot(a: Vec2, b: Vec2) -> i64 {
+    ret (a.x * b.x) + (a.y * b.y)
+}
+
+export proc add(a: Vec2, b: Vec2) -> Vec2 {
+    ret Vec2 { x: a.x + b.x, y: a.y + b.y }
+}

@@ -1,0 +1,25 @@
+inc sys.io
+
+export proc println(msg: byte[]) -> void {
+    io.out(msg, "\n")
+}
+
+export proc eprintln(msg: byte[]) -> void {
+    io.err(msg, "\n")
+}
+
+export proc read_line(buf: mut byte[]) -> u64 {
+    val n: u64 = io.read(buf)
+    var end: u64 = n
+    if end > 0 {
+        if buf[end - 1] == '\n' {
+            end = end - 1
+        }
+    }
+    if end > 0 {
+        if buf[end - 1] == '\r' {
+            end = end - 1
+        }
+    }
+    ret end
+}

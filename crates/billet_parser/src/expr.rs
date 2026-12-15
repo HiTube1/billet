@@ -58,20 +58,21 @@ impl<'a> Parser<'a> {
                     TokenKind::Dot => {
                         self.bump();
                         self.skip_newlines();
-                        let (field, fspan) = if self.cur_kind() == TokenKind::Zero {
-                            let tok = self.bump();
-                            let Some(sym) = self.stream.sym(tok) else {
-                                self.error(
-                                    "E0101",
-                                    self.stream.span_of(tok),
-                                    "expected field or variant name after `.`",
-                                );
-                                return None;
+                        let (field, fspan) =
+                            if matches!(self.cur_kind(), TokenKind::Zero | TokenKind::Cmp) {
+                                let tok = self.bump();
+                                let Some(sym) = self.stream.sym(tok) else {
+                                    self.error(
+                                        "E0101",
+                                        self.stream.span_of(tok),
+                                        "expected field or variant name after `.`",
+                                    );
+                                    return None;
+                                };
+                                (sym, self.stream.span_of(tok))
+                            } else {
+                                self.expect_ident("expected field or variant name after `.`")?
                             };
-                            (sym, self.stream.span_of(tok))
-                        } else {
-                            self.expect_ident("expected field or variant name after `.`")?
-                        };
                         let span = self.ast.expr_span(lhs).unwrap_or(fspan).merge(fspan);
                         lhs = self
                             .ast
@@ -375,12 +376,27 @@ impl<'a> Parser<'a> {
         let start = self.ast.expr_span(base).unwrap_or(self.cur_span());
         self.expect(TokenKind::LBracket, "expected `[`")?;
         self.skip_newlines();
-        let index = self.parse_expr(0, true)?;
+        let first = self.parse_expr(0, true)?;
         self.skip_newlines();
-        let close = self.expect(TokenKind::RBracket, "expected `]` after index")?;
-        self.ast.alloc_expr(
-            Expr::Index { base, index },
-            start.merge(self.stream.span_of(close)),
-        )
+        if self.eat(TokenKind::DotDot) {
+            self.skip_newlines();
+            let end = self.parse_expr(0, true)?;
+            self.skip_newlines();
+            let close = self.expect(TokenKind::RBracket, "expected `]` after slice range")?;
+            self.ast.alloc_expr(
+                Expr::Slice {
+                    base,
+                    start: first,
+                    end,
+                },
+                start.merge(self.stream.span_of(close)),
+            )
+        } else {
+            let close = self.expect(TokenKind::RBracket, "expected `]` after index")?;
+            self.ast.alloc_expr(
+                Expr::Index { base, index: first },
+                start.merge(self.stream.span_of(close)),
+            )
+        }
     }
 }

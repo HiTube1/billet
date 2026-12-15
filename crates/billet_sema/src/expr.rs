@@ -83,6 +83,29 @@ impl<'a> Sema<'a> {
                     }
                 }
             }
+            Expr::Slice { base, start, end } => {
+                let bty = self.check_expr(base, None);
+                let sty = self.check_expr(start, Some(self.types.ty_u64));
+                if !self.types.is_int(sty) && sty != self.types.ty_error {
+                    self.error("E0207", span, "slice start index must be an integer");
+                }
+                let ety = self.check_expr(end, Some(self.types.ty_u64));
+                if !self.types.is_int(ety) && ety != self.types.ty_error {
+                    self.error("E0207", span, "slice end index must be an integer");
+                }
+                match self.types.get(bty) {
+                    Ty::Slice { is_mut, elem } => self.types.intern(Ty::Slice { is_mut, elem }),
+                    Ty::Array { elem, .. } => {
+                        let is_mut = self.expr_is_mutable_lvalue(base);
+                        self.types.intern(Ty::Slice { is_mut, elem })
+                    }
+                    Ty::Error => self.types.ty_error,
+                    _ => {
+                        self.error("E0207", span, "cannot sub-slice non-slice/array value");
+                        self.types.ty_error
+                    }
+                }
+            }
             Expr::Field { base, field } => self.check_field(expr_id, base, field, span),
             Expr::StructLit { name, fields } => self.check_struct_lit(name, &fields, span),
             Expr::ArrayLit(elems) => self.check_array_lit(&elems, expected, span),
@@ -253,6 +276,10 @@ impl<'a> Sema<'a> {
             self.resolutions.insert(expr_id, Resolution::Proc(pid));
             return self.types.ty_void;
         }
+        if let Some(&(cty, cval)) = self.const_by_name.get(&sym) {
+            self.resolutions.insert(expr_id, Resolution::Const(cval));
+            return cty;
+        }
         if let Some(&fid) = self.flag_by_name.get(&sym) {
             self.resolutions
                 .insert(expr_id, Resolution::FlagNamespace(fid));
@@ -262,8 +289,13 @@ impl<'a> Sema<'a> {
             self.resolutions.insert(expr_id, Resolution::Cast(prim));
             return self.types.ty_void;
         }
+        if self.mod_alias_names.contains(&sym) {
+            self.resolutions
+                .insert(expr_id, Resolution::ModuleNamespace(sym));
+            return self.types.ty_void;
+        }
         let name = self.interner.resolve(sym);
-        if matches!(name, "io" | "mem" | "os") {
+        if matches!(name, "io" | "mem" | "os" | "fs") {
             let full = format!("sys.{name}");
             if self.imported_modules.contains(&full) {
                 self.resolutions
@@ -498,6 +530,21 @@ impl<'a> Sema<'a> {
                     return self.types.ty_error;
                 }
                 Resolution::ModuleNamespace(mod_sym) => {
+                    if let Some(&target_sym) = self.mod_alias_map.get(&(mod_sym, field)) {
+                        if let Some(&pid) = self.proc_by_name.get(&target_sym) {
+                            self.resolutions.insert(expr_id, Resolution::Proc(pid));
+                            return self.types.ty_void;
+                        }
+                        if let Some(&(cty, cval)) = self.const_by_name.get(&target_sym) {
+                            self.resolutions.insert(expr_id, Resolution::Const(cval));
+                            return cty;
+                        }
+                        if let Some(&fid) = self.flag_by_name.get(&target_sym) {
+                            self.resolutions
+                                .insert(expr_id, Resolution::FlagNamespace(fid));
+                            return self.types.ty_void;
+                        }
+                    }
                     let m = self.interner.resolve(mod_sym);
                     let f = self.interner.resolve(field);
                     let intr = match (m, f) {
@@ -509,6 +556,18 @@ impl<'a> Sema<'a> {
                         ("mem", "zero") => Some(SysIntrinsic::MemZero),
                         ("mem", "eq") => Some(SysIntrinsic::MemEq),
                         ("os", "exit") => Some(SysIntrinsic::OsExit),
+                        ("os", "args_count") => Some(SysIntrinsic::OsArgsCount),
+                        ("os", "arg") => Some(SysIntrinsic::OsArg),
+                        ("os", "env") => Some(SysIntrinsic::OsEnv),
+                        ("os", "cwd") => Some(SysIntrinsic::OsCwd),
+                        ("fs", "open_read") => Some(SysIntrinsic::FsOpenRead),
+                        ("fs", "open_write") => Some(SysIntrinsic::FsOpenWrite),
+                        ("fs", "read") => Some(SysIntrinsic::FsRead),
+                        ("fs", "write") => Some(SysIntrinsic::FsWrite),
+                        ("fs", "close") => Some(SysIntrinsic::FsClose),
+                        ("fs", "exists") => Some(SysIntrinsic::FsExists),
+                        ("fs", "remove") => Some(SysIntrinsic::FsRemove),
+                        ("fs", "mkdir") => Some(SysIntrinsic::FsMkdir),
                         _ => None,
                     };
                     if let Some(i) = intr {
@@ -714,6 +773,154 @@ impl<'a> Sema<'a> {
                     self.check_assignable(self.types.ty_i32, aty, arg, span);
                 }
                 self.types.ty_void
+            }
+            SysIntrinsic::FsOpenRead | SysIntrinsic::FsOpenWrite => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "expected 1 `byte[]` path argument");
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.fs_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::FsRead => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0207",
+                        span,
+                        "`fs.read` expects `(u64, mut byte[])` arguments",
+                    );
+                }
+                if let Some(&h) = args.first() {
+                    let hty = self.check_expr(h, Some(self.types.ty_u64));
+                    self.check_assignable(self.types.ty_u64, hty, h, span);
+                }
+                if let Some(&b) = args.get(1) {
+                    let bty = self.check_expr(b, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, bty, b, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.fs_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::FsWrite => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0207",
+                        span,
+                        "`fs.write` expects `(u64, byte[])` arguments",
+                    );
+                }
+                if let Some(&h) = args.first() {
+                    let hty = self.check_expr(h, Some(self.types.ty_u64));
+                    self.check_assignable(self.types.ty_u64, hty, h, span);
+                }
+                if let Some(&b) = args.get(1) {
+                    let bty = self.check_expr(b, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, bty, b, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.fs_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::FsClose => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "`fs.close` expects 1 `u64` handle argument");
+                }
+                if let Some(&h) = args.first() {
+                    let hty = self.check_expr(h, Some(self.types.ty_u64));
+                    self.check_assignable(self.types.ty_u64, hty, h, span);
+                }
+                let ok = self.types.ty_void;
+                let err = self.fs_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::FsExists => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0207",
+                        span,
+                        "`fs.exists` expects 1 `byte[]` path argument",
+                    );
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                self.types.ty_bool
+            }
+            SysIntrinsic::FsRemove | SysIntrinsic::FsMkdir => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "expected 1 `byte[]` path argument");
+                }
+                if let Some(&arg) = args.first() {
+                    let aty = self.check_expr(arg, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, aty, arg, span);
+                }
+                let ok = self.types.ty_void;
+                let err = self.fs_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::OsArgsCount => {
+                if !args.is_empty() {
+                    self.error("E0207", span, "`os.args_count` expects 0 arguments");
+                }
+                self.types.ty_u64
+            }
+            SysIntrinsic::OsArg => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0207",
+                        span,
+                        "`os.arg` expects `(u64, mut byte[])` arguments",
+                    );
+                }
+                if let Some(&idx) = args.first() {
+                    let ity = self.check_expr(idx, Some(self.types.ty_u64));
+                    self.check_assignable(self.types.ty_u64, ity, idx, span);
+                }
+                if let Some(&out) = args.get(1) {
+                    let oty = self.check_expr(out, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, oty, out, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.os_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::OsEnv => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0207",
+                        span,
+                        "`os.env` expects `(byte[], mut byte[])` arguments",
+                    );
+                }
+                if let Some(&k) = args.first() {
+                    let kty = self.check_expr(k, Some(self.types.ty_byte_slice));
+                    self.check_assignable(self.types.ty_byte_slice, kty, k, span);
+                }
+                if let Some(&out) = args.get(1) {
+                    let oty = self.check_expr(out, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, oty, out, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.os_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
+            }
+            SysIntrinsic::OsCwd => {
+                if args.len() != 1 {
+                    self.error("E0207", span, "`os.cwd` expects 1 `mut byte[]` argument");
+                }
+                if let Some(&out) = args.first() {
+                    let oty = self.check_expr(out, Some(self.types.ty_mut_byte_slice));
+                    self.check_assignable(self.types.ty_mut_byte_slice, oty, out, span);
+                }
+                let ok = self.types.ty_u64;
+                let err = self.os_err_ty;
+                self.types.intern(Ty::ErrorUnion { ok, err })
             }
         }
     }

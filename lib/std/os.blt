@@ -1,0 +1,39 @@
+inc sys.os
+
+export proc argc() -> u64 {
+    ret os.args_count()
+}
+
+export proc arg_at(index: u64, out: mut byte[]) -> u64!OsErr {
+    ret os.arg(index, out) catch e {
+        trap e
+    }
+}
+
+export proc get_env(key: byte[], out: mut byte[]) -> u64!OsErr {
+    ret os.env(key, out) catch e {
+        trap e
+    }
+}
+
+export proc get_cwd(out: mut byte[]) -> u64!OsErr {
+    ret os.cwd(out) catch e {
+        trap e
+    }
+}
+
+export proc has_env(key: byte[]) -> bool {
+    var probe: byte[64] = zero
+    val _n: u64 = os.env(key, probe) catch e {
+        cmp e {
+            OsErr.BufferTooSmall : { ret true }
+            _ : { ret false }
+        }
+        0
+    }
+    ret true
+}
+
+export proc exit_now(code: i32) -> void {
+    os.exit(code)
+}

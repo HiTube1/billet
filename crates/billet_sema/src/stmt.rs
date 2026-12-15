@@ -545,7 +545,9 @@ impl<'a> Sema<'a> {
                 Some(Resolution::Local(lid)) => Some(*lid),
                 _ => None,
             },
-            Expr::Field { base, .. } | Expr::Index { base, .. } => self.expr_root_local(*base),
+            Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Slice { base, .. } => {
+                self.expr_root_local(*base)
+            }
             _ => None,
         }
     }
@@ -594,6 +596,11 @@ impl<'a> Sema<'a> {
             }
             Expr::Index { base, index } => {
                 self.expr_contains_break(*base) || self.expr_contains_break(*index)
+            }
+            Expr::Slice { base, start, end } => {
+                self.expr_contains_break(*base)
+                    || self.expr_contains_break(*start)
+                    || self.expr_contains_break(*end)
             }
             Expr::Field { base, .. } => self.expr_contains_break(*base),
             Expr::StructLit { fields, .. } => fields

@@ -6,6 +6,8 @@ use std::num::NonZeroU32;
 pub struct FileId(NonZeroU32);
 
 impl FileId {
+    pub const DUMMY: Self = Self(NonZeroU32::MIN);
+
     #[must_use]
     pub fn from_index(idx: usize) -> Option<Self> {
         u32::try_from(idx)
@@ -187,19 +189,44 @@ impl SourceMap {
 }
 
 /// Append-only string interner producing 4-byte `SymId` handles.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct StringInterner {
     map: HashMap<String, SymId>,
     strings: Vec<String>,
 }
 
+impl Default for StringInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StringInterner {
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut this = Self {
             map: HashMap::new(),
             strings: Vec::new(),
+        };
+        for builtin in [
+            "FsErr",
+            "NotFound",
+            "PermissionDenied",
+            "AlreadyExists",
+            "InvalidPath",
+            "IoError",
+            "OsErr",
+            "BufferTooSmall",
+            "OutOfRange",
+        ] {
+            let _ = this.intern(builtin);
         }
+        this
+    }
+
+    #[must_use]
+    pub fn find(&self, text: &str) -> Option<SymId> {
+        self.map.get(text).copied()
     }
 
     pub fn intern(&mut self, text: &str) -> Option<SymId> {

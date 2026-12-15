@@ -421,6 +421,49 @@ pub fn run_audit() -> ExitCode {
         }
     }
 
+    // Verify all 6 official visual assets exist and every Markdown image link resolves on disk
+    for asset in [
+        "assets/billet-icon.png",
+        "assets/billet-banner.png",
+        "assets/bltl-icon.png",
+        "assets/bltl-banner.png",
+        "assets/anvil-icon.png",
+        "assets/anvil-banner.png",
+    ] {
+        if !Path::new(asset).is_file() {
+            violations.push(format!("missing required visual asset `{asset}`"));
+        }
+    }
+    let mut md_files = vec![PathBuf::from("README.md")];
+    if let Ok(entries) = fs::read_dir("docs") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                md_files.push(p);
+            }
+        }
+    }
+    for md in &md_files {
+        let Ok(text) = fs::read_to_string(md) else {
+            continue;
+        };
+        let base_dir = md.parent().unwrap_or_else(|| Path::new("."));
+        for token in text.split('"') {
+            if (token.starts_with("assets/") || token.starts_with("../assets/"))
+                && token.ends_with(".png")
+            {
+                let resolved = base_dir.join(token);
+                if !resolved.is_file() {
+                    violations.push(format!(
+                        "{}: broken relative image link `{token}` (resolved `{}` does not exist)",
+                        md.display(),
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+    }
+
     if violations.is_empty() {
         println!(
             "xtask audit: PASS ({} source files, {} manifests, {}/{} active error codes covered — 0 unsafe, 0 todo!, 0 .unwrap(), 0 fail-open unwrap_or, 0 external deps)",

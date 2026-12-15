@@ -1,0 +1,14 @@
+use std.io
+use vec2
+
+proc main() : i32 {
+    val a: Vec2 = Vec2 { x: 3, y: 4 }
+    val b: Vec2 = Vec2 { x: 5, y: 6 }
+    val c: Vec2 = vec2.add(a, b)
+    val d: i64 = vec2.dot(a, b)
+    if c.x != 8 || c.y != 10 || d != 39 {
+        ret 1
+    }
+    io.println("vec2 custom bltL ok!")
+    ret 0
+}

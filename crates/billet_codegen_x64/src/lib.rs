@@ -34,11 +34,36 @@ impl Target {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EmitKind {
+    Executable,
+    SharedLib,
+}
+
+pub trait CodegenBackend {
+    fn target(&self) -> Target;
+    fn compile_module(&self, verified: &VerifiedIr, emit: EmitKind) -> Result<ObjModule, String>;
+}
+
+pub struct X64Backend(pub Target);
+
+impl CodegenBackend for X64Backend {
+    fn target(&self) -> Target {
+        self.0
+    }
+
+    fn compile_module(&self, verified: &VerifiedIr, emit: EmitKind) -> Result<ObjModule, String> {
+        compile_with_kind(verified, self.0, emit)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RelocKind {
     TextRel32 { target_sym: String },
     RodataRipRel32 { rodata_off: u32 },
+    BssRipRel32 { bss_off: u32 },
     Win64ImportRipRel32 { dll: String, func: String },
+    LinuxPltRel32 { lib: String, func: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,15 +92,27 @@ pub struct UnwindRecord {
 #[derive(Clone, Debug)]
 pub struct ObjModule {
     pub target: Target,
+    pub emit_kind: EmitKind,
     pub text: Vec<u8>,
     pub rodata: Vec<u8>,
+    pub bss_size: u64,
     pub symbols: BTreeMap<String, u32>,
+    pub exports: Vec<String>,
+    pub soname: Option<String>,
     pub relocs: Vec<Reloc>,
     pub entry_sym: String,
     pub pdata: Vec<UnwindRecord>,
 }
 
 pub fn compile(verified: &VerifiedIr, target: Target) -> Result<ObjModule, String> {
+    compile_with_kind(verified, target, EmitKind::Executable)
+}
+
+pub fn compile_with_kind(
+    verified: &VerifiedIr,
+    target: Target,
+    emit_kind: EmitKind,
+) -> Result<ObjModule, String> {
     let module = verified.module();
     let mut enc = Encoder::new();
     let mut rodata = Vec::new();
@@ -101,6 +138,7 @@ pub fn compile(verified: &VerifiedIr, target: Target) -> Result<ObjModule, Strin
 
     runtime::emit_runtime_helpers(
         target,
+        emit_kind,
         &mut enc,
         &mut symbols,
         &mut relocs,
@@ -109,10 +147,15 @@ pub fn compile(verified: &VerifiedIr, target: Target) -> Result<ObjModule, Strin
         &entry_fn_name,
     )?;
 
+    let mut exports = Vec::new();
     for f in &module.funcs {
+        if f.is_export {
+            exports.push(f.name.clone());
+        }
         func::compile_func(
             f,
             &module.funcs,
+            &module.extern_funcs,
             &rodata_offsets,
             &rodata_lens,
             target,
@@ -122,14 +165,31 @@ pub fn compile(verified: &VerifiedIr, target: Target) -> Result<ObjModule, Strin
             &mut pdata,
         )?;
     }
+    exports.sort();
+    exports.dedup();
+
+    let bss_size = match target {
+        Target::LinuxX64 => 24,
+        Target::Win64 => 0,
+    };
+
+    let entry_sym = match (emit_kind, target) {
+        (EmitKind::Executable, _) => "_start".into(),
+        (EmitKind::SharedLib, Target::Win64) => "DllMain".into(),
+        (EmitKind::SharedLib, Target::LinuxX64) => String::new(),
+    };
 
     Ok(ObjModule {
         target,
+        emit_kind,
         text: enc.buf,
         rodata,
+        bss_size,
         symbols,
+        exports,
+        soname: None,
         relocs,
-        entry_sym: "_start".into(),
+        entry_sym,
         pdata,
     })
 }

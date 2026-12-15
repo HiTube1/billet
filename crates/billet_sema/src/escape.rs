@@ -171,6 +171,7 @@ impl<'a> Sema<'a> {
                 }
                 Some(
                     Resolution::Proc(_)
+                    | Resolution::Const(_)
                     | Resolution::FlagVariant { .. }
                     | Resolution::Cast(_)
                     | Resolution::Intrinsic(_)
@@ -215,6 +216,7 @@ impl<'a> Sema<'a> {
                     || self.ty_can_contain_ref(self.expr_ty_of(expr_id)))
                     && self.expr_is_caller_escaping(*base, state)
             }
+            Expr::Slice { base, .. } => self.expr_is_caller_escaping(*base, state),
             Expr::Catch { expr, handler, .. } => {
                 self.expr_is_caller_escaping(*expr, state)
                     || self
@@ -434,6 +436,11 @@ impl<'a> Sema<'a> {
                 self.propagate_escape_expr(*base, state, changed);
                 self.propagate_escape_expr(*index, state, changed);
             }
+            Expr::Slice { base, start, end } => {
+                self.propagate_escape_expr(*base, state, changed);
+                self.propagate_escape_expr(*start, state, changed);
+                self.propagate_escape_expr(*end, state, changed);
+            }
             Expr::Field { base, .. } => {
                 self.propagate_escape_expr(*base, state, changed);
             }
@@ -511,6 +518,7 @@ impl<'a> Sema<'a> {
                 }
                 Some(
                     Resolution::Proc(_)
+                    | Resolution::Const(_)
                     | Resolution::FlagVariant { .. }
                     | Resolution::Cast(_)
                     | Resolution::Intrinsic(_)
@@ -553,6 +561,14 @@ impl<'a> Sema<'a> {
                 {
                     out.extend(self.expr_backing_locals(*base, backing_locals));
                 }
+            }
+            Expr::Slice { base, .. } => {
+                if matches!(self.types.get(self.expr_ty_of(*base)), Ty::Array { .. }) {
+                    if let Some(lid) = self.expr_root_local(*base) {
+                        out.insert(lid);
+                    }
+                }
+                out.extend(self.expr_backing_locals(*base, backing_locals));
             }
             Expr::StructLit { fields, .. } => {
                 for &(_, fe, _) in fields {
@@ -614,6 +630,7 @@ impl<'a> Sema<'a> {
                 Some(Resolution::Local(lid)) => stack_derived.contains(lid),
                 Some(
                     Resolution::Proc(_)
+                    | Resolution::Const(_)
                     | Resolution::FlagVariant { .. }
                     | Resolution::Cast(_)
                     | Resolution::Intrinsic(_)
@@ -659,6 +676,11 @@ impl<'a> Sema<'a> {
             Expr::Field { base, .. } | Expr::Index { base, .. } => {
                 self.ty_can_contain_ref(self.expr_ty_of(expr_id))
                     && self.expr_is_stack_derived(*base, stack_derived)
+            }
+            Expr::Slice { base, .. } => {
+                (matches!(self.types.get(self.expr_ty_of(*base)), Ty::Array { .. })
+                    && self.expr_root_local(*base).is_some())
+                    || self.expr_is_stack_derived(*base, stack_derived)
             }
             Expr::Catch { expr, handler, .. } => {
                 self.expr_is_stack_derived(*expr, stack_derived)
@@ -841,6 +863,11 @@ impl<'a> Sema<'a> {
             Expr::Index { base, index } => {
                 self.verify_no_escape_expr(base, state);
                 self.verify_no_escape_expr(index, state);
+            }
+            Expr::Slice { base, start, end } => {
+                self.verify_no_escape_expr(base, state);
+                self.verify_no_escape_expr(start, state);
+                self.verify_no_escape_expr(end, state);
             }
             Expr::Field { base, .. } => self.verify_no_escape_expr(base, state),
             Expr::StructLit { fields, .. } => {

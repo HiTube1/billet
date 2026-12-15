@@ -126,9 +126,13 @@ mod tests {
         };
         ObjModule {
             target,
+            emit_kind: billet_codegen_x64::EmitKind::Executable,
             text: vec![0xFF, 0x15, 0, 0, 0, 0, 0xC3],
             rodata: b"hello".to_vec(),
+            bss_size: 0,
             symbols,
+            exports: vec![],
+            soname: None,
             relocs,
             entry_sym: "_start".into(),
             pdata: vec![],
@@ -268,5 +272,123 @@ mod tests {
         assert_eq!(read_u8(&pe, u + 10), 1);
         assert_eq!(read_u8(&pe, u + 11) & 0x0F, 0);
         assert_eq!(read_u8(&pe, u + 11) >> 4, 5);
+    }
+
+    #[test]
+    fn emits_pe32_plus_dll_with_sorted_export_directory_and_multi_dll_imports() {
+        let mut symbols = BTreeMap::new();
+        symbols.insert("DllMain".into(), 0);
+        symbols.insert("zeta_fn".into(), 16);
+        symbols.insert("alpha_fn".into(), 24);
+        let obj = ObjModule {
+            target: Target::Win64,
+            emit_kind: billet_codegen_x64::EmitKind::SharedLib,
+            text: vec![0x90; 32],
+            rodata: b"rt".to_vec(),
+            bss_size: 0,
+            symbols,
+            exports: vec!["zeta_fn".into(), "alpha_fn".into()],
+            soname: Some("billet_rt.dll".into()),
+            relocs: vec![
+                Reloc {
+                    patch_off: 2,
+                    kind: RelocKind::Win64ImportRipRel32 {
+                        dll: "kernel32.dll".into(),
+                        func: "GetTickCount64".into(),
+                    },
+                },
+                Reloc {
+                    patch_off: 8,
+                    kind: RelocKind::Win64ImportRipRel32 {
+                        dll: "user32.dll".into(),
+                        func: "MessageBeep".into(),
+                    },
+                },
+            ],
+            entry_sym: "DllMain".into(),
+            pdata: vec![],
+        };
+        let Ok(bin) = link(&obj) else {
+            panic!("pe dll link failed");
+        };
+        let chars = read_u16(&bin, 0x96);
+        assert_ne!(chars & 0x2000, 0, "IMAGE_FILE_DLL must be set");
+        let dd = 0x98 + 112;
+        let exp_rva = read_u32(&bin, dd);
+        let exp_size = read_u32(&bin, dd + 4);
+        assert!(exp_rva >= 0x2000 && exp_size >= 40);
+        let imp_size = read_u32(&bin, dd + 12);
+        assert_eq!(imp_size, 60);
+    }
+
+    #[test]
+    fn emits_dynamic_elf64_exec_and_shared_so_with_wx_enforced() {
+        let mut symbols = BTreeMap::new();
+        symbols.insert("_start".into(), 0);
+        let exec_obj = ObjModule {
+            target: Target::LinuxX64,
+            emit_kind: billet_codegen_x64::EmitKind::Executable,
+            text: vec![0xE8, 0, 0, 0, 0, 0xC3],
+            rodata: b"dyn".to_vec(),
+            bss_size: 24,
+            symbols,
+            exports: vec![],
+            soname: None,
+            relocs: vec![Reloc {
+                patch_off: 1,
+                kind: RelocKind::LinuxPltRel32 {
+                    lib: "libc.so.6".into(),
+                    func: "usleep".into(),
+                },
+            }],
+            entry_sym: "_start".into(),
+            pdata: vec![],
+        };
+        let Ok(exec_bin) = link(&exec_obj) else {
+            panic!("dynamic elf exec link failed");
+        };
+        let phnum = read_u16(&exec_bin, 56);
+        assert_eq!(phnum, 6);
+        let mut saw_interp = false;
+        let mut saw_dynamic = false;
+        for i in 0..usize::from(phnum) {
+            let ph_off = 64 + i * 56;
+            let p_type = read_u32(&exec_bin, ph_off);
+            let p_flags = read_u32(&exec_bin, ph_off + 4);
+            assert_ne!(p_flags & 3, 3, "W^X violated in dynamic ELF");
+            if p_type == 3 {
+                saw_interp = true;
+            } else if p_type == 2 {
+                saw_dynamic = true;
+            }
+        }
+        assert!(saw_interp && saw_dynamic);
+
+        let mut so_syms = BTreeMap::new();
+        so_syms.insert("add_pair".into(), 0);
+        let so_obj = ObjModule {
+            target: Target::LinuxX64,
+            emit_kind: billet_codegen_x64::EmitKind::SharedLib,
+            text: vec![0x48, 0x01, 0xF8, 0xC3],
+            rodata: vec![],
+            bss_size: 0,
+            symbols: so_syms,
+            exports: vec!["add_pair".into()],
+            soname: Some("libbillet_rt.so".into()),
+            relocs: vec![],
+            entry_sym: String::new(),
+            pdata: vec![],
+        };
+        let Ok(so_bin) = link(&so_obj) else {
+            panic!("shared elf .so link failed");
+        };
+        assert_eq!(read_u16(&so_bin, 16), 3);
+        assert_eq!(read_u64(&so_bin, 24), 0);
+        let so_phnum = read_u16(&so_bin, 56);
+        assert_eq!(so_phnum, 5);
+        assert!(so_bin
+            .windows(b"libbillet_rt.so".len())
+            .any(|w| w == b"libbillet_rt.so"));
+        assert!(so_bin.windows(b"add_pair".len()).any(|w| w == b"add_pair"));
     }
 }

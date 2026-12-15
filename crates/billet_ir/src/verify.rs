@@ -9,7 +9,12 @@ pub struct VerifyError {
 
 pub fn verify_ir(module: IrModule) -> Result<VerifiedIr, VerifyError> {
     for func in &module.funcs {
-        verify_func(func, &module.funcs, module.rodata.len())?;
+        verify_func(
+            func,
+            &module.funcs,
+            &module.extern_funcs,
+            module.rodata.len(),
+        )?;
     }
     Ok(VerifiedIr(module))
 }
@@ -143,6 +148,7 @@ fn compute_rpo(num_blocks: usize, succs: &[Vec<usize>]) -> (Vec<usize>, Vec<usiz
 fn verify_func(
     func: &IrFunc,
     all_funcs: &[IrFunc],
+    extern_funcs: &[crate::IrExternFunc],
     rodata_count: usize,
 ) -> Result<(), VerifyError> {
     let err = |msg: String| VerifyError {
@@ -321,16 +327,26 @@ fn verify_func(
                     args_len,
                 } => {
                     let pidx = usize::try_from(proc_idx).unwrap_or(usize::MAX);
-                    let Some(callee) = all_funcs.get(pidx) else {
+                    if let Some(callee) = all_funcs.get(pidx) {
+                        if usize::from(args_len) != callee.params.len() {
+                            return Err(err(format!(
+                                "call to `{}` arg count {} != param count {}",
+                                callee.name,
+                                args_len,
+                                callee.params.len()
+                            )));
+                        }
+                    } else if let Some(ext) = extern_funcs.iter().find(|e| e.id.index() == pidx) {
+                        if usize::from(args_len) != ext.param_modes.len() {
+                            return Err(err(format!(
+                                "extern call to `{}` arg count {} != param count {}",
+                                ext.name,
+                                args_len,
+                                ext.param_modes.len()
+                            )));
+                        }
+                    } else {
                         return Err(err(format!("call target proc {proc_idx} out of bounds")));
-                    };
-                    if usize::from(args_len) != callee.params.len() {
-                        return Err(err(format!(
-                            "call to `{}` arg count {} != param count {}",
-                            callee.name,
-                            args_len,
-                            callee.params.len()
-                        )));
                     }
                     check_args(func, args_start, args_len, |v| check_use(v, use_pos), &err)?;
                 }

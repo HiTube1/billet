@@ -1,4 +1,5 @@
-use billet_codegen_x64::Target;
+use crate::module_loader::ModuleLoader;
+use billet_codegen_x64::{EmitKind, Target};
 use billet_diag::DiagBag;
 use billet_ir::{lower, opt, verify, OptLevel};
 use billet_lexer::{lex, TokenKind, TokenStream};
@@ -7,6 +8,7 @@ use billet_parser::parse;
 use billet_sema::check;
 use billet_span::{SourceMap, StringInterner};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct EmitFlags {
@@ -59,6 +61,8 @@ pub fn check_bytes_with_emit(
     target: Target,
     opt_level: OptLevel,
     emit: EmitFlags,
+    entry_path: Option<&Path>,
+    include_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let mut sm = SourceMap::new();
     let fid = sm
@@ -73,7 +77,12 @@ pub fn check_bytes_with_emit(
             format_tokens(&ts, &interner)
         ));
     }
-    let ast = parse(&ts, &interner, &mut diags);
+    let mut ast = parse(&ts, &interner, &mut diags);
+    if diags.has_errors() {
+        return Err(diags.render(&sm));
+    }
+    let mut loader = ModuleLoader::new(entry_path, include_dirs);
+    loader.resolve_and_merge(&mut ast, &mut sm, &mut interner, &mut diags);
     if emit.ast {
         write_stdout_safe(&format!("=== AST ===\n{ast:#?}\n"));
     }
@@ -115,12 +124,17 @@ pub fn check_bytes_with_emit(
     Ok(())
 }
 
-pub fn compile_bytes_with_emit(
+#[allow(clippy::too_many_arguments)]
+pub fn compile_bytes_with_options(
     file_name: &str,
     src: &[u8],
     target: Target,
     opt_level: OptLevel,
     emit: EmitFlags,
+    emit_kind: EmitKind,
+    soname: Option<String>,
+    entry_path: Option<&Path>,
+    include_dirs: &[PathBuf],
 ) -> Result<Vec<u8>, String> {
     let mut sm = SourceMap::new();
     let fid = sm
@@ -136,7 +150,12 @@ pub fn compile_bytes_with_emit(
             format_tokens(&ts, &interner)
         ));
     }
-    let ast = parse(&ts, &interner, &mut diags);
+    let mut ast = parse(&ts, &interner, &mut diags);
+    if diags.has_errors() {
+        return Err(diags.render(&sm));
+    }
+    let mut loader = ModuleLoader::new(entry_path, include_dirs);
+    loader.resolve_and_merge(&mut ast, &mut sm, &mut interner, &mut diags);
     if emit.ast {
         write_stdout_safe(&format!("=== AST ===\n{ast:#?}\n"));
     }
@@ -168,7 +187,8 @@ pub fn compile_bytes_with_emit(
         ));
     }
 
-    let obj = billet_codegen_x64::compile(&opt_ir, target)?;
+    let mut obj = billet_codegen_x64::compile_with_kind(&opt_ir, target, emit_kind)?;
+    obj.soname = soname;
     if emit.asm {
         write_stdout_safe(&format!(
             "=== ASM ===\n{}",
@@ -178,11 +198,43 @@ pub fn compile_bytes_with_emit(
     link(&obj).map_err(|e| format!("linker error: {e}"))
 }
 
+pub fn compile_bytes_with_emit(
+    file_name: &str,
+    src: &[u8],
+    target: Target,
+    opt_level: OptLevel,
+    emit: EmitFlags,
+    entry_path: Option<&Path>,
+    include_dirs: &[PathBuf],
+) -> Result<Vec<u8>, String> {
+    compile_bytes_with_options(
+        file_name,
+        src,
+        target,
+        opt_level,
+        emit,
+        EmitKind::Executable,
+        None,
+        entry_path,
+        include_dirs,
+    )
+}
+
 pub fn compile_bytes(
     file_name: &str,
     src: &[u8],
     target: Target,
     opt_level: OptLevel,
+    entry_path: Option<&Path>,
+    include_dirs: &[PathBuf],
 ) -> Result<Vec<u8>, String> {
-    compile_bytes_with_emit(file_name, src, target, opt_level, EmitFlags::default())
+    compile_bytes_with_emit(
+        file_name,
+        src,
+        target,
+        opt_level,
+        EmitFlags::default(),
+        entry_path,
+        include_dirs,
+    )
 }

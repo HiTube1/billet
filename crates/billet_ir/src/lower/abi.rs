@@ -132,8 +132,16 @@ impl<'a> FnLowerer<'a> {
         let param_tys: Vec<TyId> = self
             .typed
             .procs
-            .get(pid.index())
+            .iter()
+            .find(|p| p.sig.id == pid)
             .map(|p| p.sig.params.iter().map(|&(_, t)| t).collect())
+            .or_else(|| {
+                self.typed
+                    .extern_procs
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.params.iter().map(|&(_, t)| t).collect())
+            })
             .unwrap_or_default();
 
         for (&arg, &pty) in args.iter().zip(param_tys.iter()) {

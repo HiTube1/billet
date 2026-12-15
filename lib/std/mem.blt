@@ -1,0 +1,71 @@
+export proc find_byte(haystack: byte[], needle: byte) -> i64 {
+    var i: u64 = 0
+    rep i < haystack.len {
+        if haystack[i] == needle {
+            ret i64(i)
+        }
+        i = i + 1
+    }
+    ret -1
+}
+
+export proc starts_with(haystack: byte[], prefix: byte[]) -> bool {
+    if prefix.len > haystack.len {
+        ret false
+    }
+    var i: u64 = 0
+    rep i < prefix.len {
+        if haystack[i] != prefix[i] {
+            ret false
+        }
+        i = i + 1
+    }
+    ret true
+}
+
+export proc ends_with(haystack: byte[], suffix: byte[]) -> bool {
+    if suffix.len > haystack.len {
+        ret false
+    }
+    val offset: u64 = haystack.len - suffix.len
+    var i: u64 = 0
+    rep i < suffix.len {
+        if haystack[offset + i] != suffix[i] {
+            ret false
+        }
+        i = i + 1
+    }
+    ret true
+}
+
+export proc cmp(a: byte[], b: byte[]) -> i32 {
+    var min_len: u64 = a.len
+    if b.len < min_len {
+        min_len = b.len
+    }
+    var i: u64 = 0
+    rep i < min_len {
+        if a[i] < b[i] {
+            ret -1
+        }
+        if a[i] > b[i] {
+            ret 1
+        }
+        i = i + 1
+    }
+    if a.len < b.len {
+        ret -1
+    }
+    if a.len > b.len {
+        ret 1
+    }
+    ret 0
+}
+
+export proc fill(dst: mut byte[], value: byte) -> void {
+    var i: u64 = 0
+    rep i < dst.len {
+        dst[i] = value
+        i = i + 1
+    }
+}

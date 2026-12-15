@@ -2,6 +2,15 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.2.0] - 2026-12-15
+
+### Full Ecosystem Release: `sys.fs`/`sys.os`, `bltL`, Real `.dll`/`.so` FFI, `Anvil` & Packaging
+- **Phase 1 — Native File I/O, OS APIs & Safe Sub-Slicing**: Added `sys.fs` (`open_read`, `open_write`, `read`, `write`, `close`, `exists`, `remove`, `mkdir`, `FsErr` with bounded stack NUL-buffer guards), `sys.os` (`args_count`, `arg`, `env`, `cwd`, `OsErr`, Linux `_start` `argc`/`argv`/`envp` capture in `.bss`), and bounds-checked `base[start..end]` range sub-slicing with full escape analysis.
+- **Phase 2 — `bltL` (`.bltl`) Library Interface Format & Real Standard Library**: Added `lib`, `use`, `export`, `const`, `extern`, `as`, and `->` return syntax; deterministic module loader (`crates/billet_cli/src/module_loader.rs`) with `safe_path` confinement, 3-color DFS cycle detection (`E0220`), strict 1-to-1 `.bltl` ↔ `.blt` signature verification (`E0222`), and 6 real standard library modules in `lib/std/` (`io`, `fs`, `mem`, `str`, `math`, `os`).
+- **Phase 3 — Real `.dll` / `.so` Dynamic Libraries & C FFI (`extern "C"`)**: Generalized Win64 PE32+ linker (`pe.rs`) for multi-DLL imports and DLL emission (`IMAGE_FILE_DLL` + sorted `.edata` export directory + `DllMain`); added dynamic ELF64 (`PT_INTERP`, `PT_DYNAMIC`, `.plt`, `.got.plt`, `.rela.plt`, `.dynsym`, `.dynstr`, `.hash`) and `ET_DYN` `.so` (`DT_SONAME`) emission in `elf.rs`; added `--emit shared` CLI flag and native `lib/runtime/billet_rt.{bltl,blt}`.
+- **Phase 4 — `Anvil` (`crates/anvil_cli`) Package Manager**: Pure `std`-only package manager with `new`, `init`, `add`, `remove`, `check`, `build`, `run`, `test`, `pkg`, strict `billet.toml` security policy (zero shell/install hooks), FIPS 180-4 SHA-256 verification, deterministic `anvil.lock`, and zip-slip/tar-slip-proof TAR/ZIP extraction.
+- **Phase 5 & 6 — Installers, CI/Release & Documentation**: Added WiX v4 MSI (`packaging/windows/billet.wxs`), Debian/RPM/POSIX installers (`packaging/linux/`), GitHub Actions CI & Release workflows, official visual assets, dual MIT/Apache-2.0 licensing, and full documentation (`docs/*.md`).
+
 ## [0.1.5+848] - 2026-12-14
 
 ### Complete `caller_escaping` Soundness Fix (Zero Compound-Expression UAR Bypasses)

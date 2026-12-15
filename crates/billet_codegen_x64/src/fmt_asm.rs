@@ -65,10 +65,24 @@ pub fn format_asm(obj: &ObjModule) -> String {
                             rel.patch_off
                         );
                     }
+                    RelocKind::BssRipRel32 { bss_off } => {
+                        let _ = writeln!(
+                            out,
+                            "  ; reloc @ 0x{:04X}: BssRipRel32 -> .bss+0x{bss_off:X}",
+                            rel.patch_off
+                        );
+                    }
                     RelocKind::Win64ImportRipRel32 { dll, func } => {
                         let _ = writeln!(
                             out,
                             "  ; reloc @ 0x{:04X}: Win64Import -> {dll}!{func}",
+                            rel.patch_off
+                        );
+                    }
+                    RelocKind::LinuxPltRel32 { lib, func } => {
+                        let _ = writeln!(
+                            out,
+                            "  ; reloc @ 0x{:04X}: LinuxPltRel32 -> {lib}!{func}",
                             rel.patch_off
                         );
                     }

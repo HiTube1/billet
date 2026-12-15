@@ -1,8 +1,9 @@
 use crate::{align_up_u32, patch_rel32, LinkError};
-use billet_codegen_x64::{ObjModule, RelocKind, Target, UnwindOp, UnwindRecord};
+use billet_codegen_x64::{EmitKind, ObjModule, RelocKind, Target, UnwindOp, UnwindRecord};
 use std::collections::{BTreeMap, BTreeSet};
 
-const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+const IMAGE_BASE_EXE: u64 = 0x0000_0001_4000_0000;
+const IMAGE_BASE_DLL: u64 = 0x0000_0001_8000_0000;
 const SECTION_ALIGN: u32 = 0x1000;
 const FILE_ALIGN: u32 = 0x200;
 const HEADERS_SIZE: u32 = 0x200;
@@ -203,6 +204,108 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         }
     }
 
+    // Build Export Directory (.edata) inside .rdata when emitting a Win64 DLL
+    let mut export_dir_rva = 0u32;
+    let mut export_dir_size = 0u32;
+    if obj.emit_kind == EmitKind::SharedLib && !obj.exports.is_empty() {
+        let mut sorted_exports: BTreeSet<&str> = BTreeSet::new();
+        for name in &obj.exports {
+            sorted_exports.insert(name.as_str());
+        }
+        let exp_names: Vec<&str> = sorted_exports.into_iter().collect();
+        let n_exp = u32::try_from(exp_names.len()).map_err(|_| LinkError::ImageOverflow)?;
+
+        while !rdata.len().is_multiple_of(4) {
+            rdata.push(0);
+        }
+        let exp_dir_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        export_dir_rva = rdata_rva
+            .checked_add(exp_dir_off)
+            .ok_or(LinkError::ImageOverflow)?;
+        let dir_end = usize::try_from(exp_dir_off)
+            .map_err(|_| LinkError::ImageOverflow)?
+            .checked_add(40)
+            .ok_or(LinkError::ImageOverflow)?;
+        rdata.resize(dir_end, 0);
+
+        let eat_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        let eat_rva = rdata_rva
+            .checked_add(eat_off)
+            .ok_or(LinkError::ImageOverflow)?;
+        for name in &exp_names {
+            let sym_off = *obj
+                .symbols
+                .get(*name)
+                .ok_or_else(|| LinkError::MissingSymbol((*name).to_owned()))?;
+            let func_rva = TEXT_RVA
+                .checked_add(sym_off)
+                .ok_or(LinkError::ImageOverflow)?;
+            rdata.extend_from_slice(&func_rva.to_le_bytes());
+        }
+
+        let enpt_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        let enpt_rva = rdata_rva
+            .checked_add(enpt_off)
+            .ok_or(LinkError::ImageOverflow)?;
+        let enpt_bytes = exp_names
+            .len()
+            .checked_mul(4)
+            .ok_or(LinkError::ImageOverflow)?;
+        let enpt_end = rdata
+            .len()
+            .checked_add(enpt_bytes)
+            .ok_or(LinkError::ImageOverflow)?;
+        rdata.resize(enpt_end, 0);
+
+        let eot_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        let eot_rva = rdata_rva
+            .checked_add(eot_off)
+            .ok_or(LinkError::ImageOverflow)?;
+        for idx in 0..exp_names.len() {
+            let ord = u16::try_from(idx).map_err(|_| LinkError::ImageOverflow)?;
+            rdata.extend_from_slice(&ord.to_le_bytes());
+        }
+
+        let dll_name_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        let dll_name_rva = rdata_rva
+            .checked_add(dll_name_off)
+            .ok_or(LinkError::ImageOverflow)?;
+        let dll_name = obj.soname.as_deref().unwrap_or("billet_mod.dll");
+        rdata.extend_from_slice(dll_name.as_bytes());
+        rdata.push(0);
+
+        for (idx, name) in exp_names.iter().enumerate() {
+            let str_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+            let str_rva = rdata_rva
+                .checked_add(str_off)
+                .ok_or(LinkError::ImageOverflow)?;
+            rdata.extend_from_slice(name.as_bytes());
+            rdata.push(0);
+
+            let slot = usize::try_from(enpt_off)
+                .map_err(|_| LinkError::ImageOverflow)?
+                .checked_add(idx.checked_mul(4).ok_or(LinkError::ImageOverflow)?)
+                .ok_or(LinkError::ImageOverflow)?;
+            write_u32_at(&mut rdata, slot, str_rva);
+        }
+
+        let exp_end_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
+        export_dir_size = exp_end_off.saturating_sub(exp_dir_off);
+
+        let d = usize::try_from(exp_dir_off).map_err(|_| LinkError::ImageOverflow)?;
+        write_u32_at(&mut rdata, d, 0); // Characteristics
+        write_u32_at(&mut rdata, d + 4, 0); // TimeDateStamp
+        write_u16_at(&mut rdata, d + 8, 0); // MajorVersion
+        write_u16_at(&mut rdata, d + 10, 0); // MinorVersion
+        write_u32_at(&mut rdata, d + 12, dll_name_rva); // Name
+        write_u32_at(&mut rdata, d + 16, 1); // Base (ordinal base = 1)
+        write_u32_at(&mut rdata, d + 20, n_exp); // NumberOfFunctions
+        write_u32_at(&mut rdata, d + 24, n_exp); // NumberOfNames
+        write_u32_at(&mut rdata, d + 28, eat_rva); // AddressOfFunctions
+        write_u32_at(&mut rdata, d + 32, enpt_rva); // AddressOfNames
+        write_u32_at(&mut rdata, d + 36, eot_rva); // AddressOfNameOrdinals
+    }
+
     // Build .xdata (UNWIND_INFO v1 + UNWIND_CODE[]) inside .rdata and sorted .pdata (RUNTIME_FUNCTION)
     let mut sorted_pdata: Vec<UnwindRecord> = obj.pdata.clone();
     sorted_pdata.sort_by_key(|u| u.start);
@@ -253,7 +356,13 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         match &reloc.kind {
             RelocKind::TextRel32 { .. }
             | RelocKind::RodataRipRel32 { .. }
+            | RelocKind::BssRipRel32 { .. }
             | RelocKind::Win64ImportRipRel32 { .. } => {}
+            RelocKind::LinuxPltRel32 { lib, func } => {
+                return Err(LinkError::UnsupportedReloc(format!(
+                    "Linux PLT import {lib}!{func} in PE32+ image"
+                )));
+            }
         }
     }
 
@@ -280,12 +389,22 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
                     .ok_or(LinkError::ImageOverflow)?;
                 patch_rel32(&mut text, reloc.patch_off, target_rva, next_ip_rva)?;
             }
+            RelocKind::BssRipRel32 { .. } => {
+                return Err(LinkError::UnsupportedReloc(
+                    "BssRipRel32 not supported in PE32+ image".into(),
+                ));
+            }
             RelocKind::Win64ImportRipRel32 { dll, func } => {
                 let key = (dll.to_ascii_lowercase(), func.clone());
                 let slot_rva = *iat_rva_map
                     .get(&key)
                     .ok_or_else(|| LinkError::MissingSymbol(format!("{dll}!{func}")))?;
                 patch_rel32(&mut text, reloc.patch_off, u64::from(slot_rva), next_ip_rva)?;
+            }
+            RelocKind::LinuxPltRel32 { lib, func } => {
+                return Err(LinkError::UnsupportedReloc(format!(
+                    "Linux PLT import {lib}!{func} in PE32+ image"
+                )));
             }
         }
     }
@@ -321,13 +440,15 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     write_u32_at(&mut image, 0x8C, 0); // PointerToSymbolTable
     write_u32_at(&mut image, 0x90, 0); // NumberOfSymbols
     write_u16_at(&mut image, 0x94, 240); // SizeOfOptionalHeader
-    write_u16_at(&mut image, 0x96, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    let is_dll = obj.emit_kind == EmitKind::SharedLib;
+    let coff_chars: u16 = if is_dll { 0x2022 } else { 0x0022 }; // IMAGE_FILE_DLL | LARGE_ADDRESS_AWARE | EXECUTABLE_IMAGE
+    write_u16_at(&mut image, 0x96, coff_chars);
 
     // Optional Header (PE32+) at 0x98
     let opt = 0x98usize;
     write_u16_at(&mut image, opt, 0x020B); // PE32+
     if let Some(ver) = image.get_mut(opt + 2..opt + 4) {
-        ver.copy_from_slice(&[0, 1]); // MajorLinkerVersion = 0, MinorLinkerVersion = 1
+        ver.copy_from_slice(&[0, 2]); // MajorLinkerVersion = 0, MinorLinkerVersion = 2
     }
     write_u32_at(&mut image, opt + 4, text_raw_size); // SizeOfCode
     write_u32_at(
@@ -346,7 +467,15 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
             .ok_or(LinkError::ImageOverflow)?,
     );
     write_u32_at(&mut image, opt + 20, TEXT_RVA); // BaseOfCode
-    write_u64_at(&mut image, opt + 24, IMAGE_BASE);
+    write_u64_at(
+        &mut image,
+        opt + 24,
+        if is_dll {
+            IMAGE_BASE_DLL
+        } else {
+            IMAGE_BASE_EXE
+        },
+    );
     write_u32_at(&mut image, opt + 32, SECTION_ALIGN);
     write_u32_at(&mut image, opt + 36, FILE_ALIGN);
     write_u16_at(&mut image, opt + 40, 6); // MajorOSVersion
@@ -366,6 +495,11 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
 
     // Data Directories at opt + 112
     let dd = opt + 112;
+    // [0] Export Table (.edata)
+    if export_dir_size > 0 {
+        write_u32_at(&mut image, dd, export_dir_rva);
+        write_u32_at(&mut image, dd + 4, export_dir_size);
+    }
     // [1] Import Table
     write_u32_at(&mut image, dd + 8, import_dir_rva);
     write_u32_at(&mut image, dd + 12, import_dir_size);

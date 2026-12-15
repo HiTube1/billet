@@ -1,0 +1,7 @@
+lib std.fs
+
+inc sys.fs
+
+export proc read_all(path: byte[], buf: mut byte[]) -> u64!FsErr
+export proc write_all(path: byte[], bytes: byte[]) -> u64!FsErr
+export proc copy_file(src_path: byte[], dst_path: byte[]) -> u64!FsErr

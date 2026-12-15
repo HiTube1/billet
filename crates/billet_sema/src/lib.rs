@@ -25,12 +25,40 @@ pub enum SysIntrinsic {
     MemZero,
     MemEq,
     OsExit,
+    FsOpenRead,
+    FsOpenWrite,
+    FsRead,
+    FsWrite,
+    FsClose,
+    FsExists,
+    FsRemove,
+    FsMkdir,
+    OsArgsCount,
+    OsArg,
+    OsEnv,
+    OsCwd,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ConstVal {
+    Int(u64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExternSym {
+    pub win_lib: String,
+    pub linux_lib: String,
+    pub win_sym: String,
+    pub linux_sym: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Resolution {
     Local(LocalId),
     Proc(ProcId),
+    Const(ConstVal),
     FlagVariant { flag: FlagId, tag: u16 },
     Cast(TyId),
     Intrinsic(SysIntrinsic),
@@ -51,9 +79,11 @@ pub struct LocalDecl {
 pub struct ProcSig {
     pub id: ProcId,
     pub name: SymId,
+    pub is_export: bool,
     pub is_raw: bool,
     pub params: Vec<(SymId, TyId)>,
     pub ret_ty: TyId,
+    pub extern_sym: Option<ExternSym>,
     pub span: Span,
 }
 
@@ -71,6 +101,7 @@ pub struct TypedProc {
 pub struct TypedModule {
     pub types: TypeArena,
     pub procs: Vec<TypedProc>,
+    pub extern_procs: Vec<ProcSig>,
     pub expr_types: Vec<TyId>,
     pub resolutions: HashMap<ExprId, Resolution>,
     pub cast_targets: HashMap<ExprId, TyId>,
@@ -79,14 +110,19 @@ pub struct TypedModule {
 }
 
 pub fn check(ast: &AstModule, interner: &StringInterner, diags: &mut DiagBag) -> TypedModule {
+    let types = TypeArena::new();
+    let ty_err = types.ty_error;
     let mut checker = Sema {
         ast,
         interner,
         diags,
-        types: TypeArena::new(),
+        types,
         data_by_name: HashMap::new(),
         flag_by_name: HashMap::new(),
         proc_by_name: HashMap::new(),
+        const_by_name: HashMap::new(),
+        mod_alias_map: HashMap::new(),
+        mod_alias_names: HashSet::new(),
         proc_sigs: Vec::new(),
         imported_modules: HashSet::new(),
         expr_types: vec![],
@@ -104,6 +140,8 @@ pub fn check(ast: &AstModule, interner: &StringInterner, diags: &mut DiagBag) ->
         in_at_ret: false,
         type_depth: 0,
         pending_layout_checks: Vec::new(),
+        fs_err_ty: ty_err,
+        os_err_ty: ty_err,
     };
     checker.expr_types = vec![checker.types.ty_error; ast.exprs.len()];
     checker.run()
@@ -117,6 +155,9 @@ struct Sema<'a> {
     data_by_name: HashMap<SymId, DataId>,
     flag_by_name: HashMap<SymId, FlagId>,
     proc_by_name: HashMap<SymId, ProcId>,
+    const_by_name: HashMap<SymId, (TyId, ConstVal)>,
+    mod_alias_map: HashMap<(SymId, SymId), SymId>,
+    mod_alias_names: HashSet<SymId>,
     proc_sigs: Vec<ProcSig>,
     imported_modules: HashSet<String>,
     expr_types: Vec<TyId>,
@@ -134,6 +175,8 @@ struct Sema<'a> {
     in_at_ret: bool,
     type_depth: usize,
     pending_layout_checks: Vec<(TyId, Span)>,
+    fs_err_ty: TyId,
+    os_err_ty: TyId,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -156,11 +199,23 @@ impl<'a> Sema<'a> {
         self.register_datas();
         self.resolve_data_fields_and_check_cycles();
         self.validate_pending_layouts();
+        self.register_consts();
         self.register_procs();
 
         let mut typed_procs = Vec::with_capacity(self.ast.procs.len());
         for (idx, proc_decl) in self.ast.procs.iter().enumerate() {
             let Some(sig) = self.proc_sigs.get(idx).cloned() else {
+                continue;
+            };
+            let Some(body_id) = proc_decl.body else {
+                self.error(
+                    "E0222",
+                    proc_decl.span,
+                    format!(
+                        "procedure `{}` has no body (declaration-only `proc` is only allowed in `.bltl` files)",
+                        self.interner.resolve(sig.name)
+                    ),
+                );
                 continue;
             };
             self.cur_locals.clear();
@@ -185,11 +240,11 @@ impl<'a> Sema<'a> {
                     );
                 }
             }
-            let _ = self.check_block(proc_decl.body, None);
-            self.check_stack_escapes(proc_decl.body);
+            let _ = self.check_block(body_id, None);
+            self.check_stack_escapes(body_id);
             if sig.ret_ty != self.types.ty_void
                 && sig.ret_ty != self.types.ty_error
-                && !self.block_always_returns(proc_decl.body)
+                && !self.block_always_returns(body_id)
             {
                 self.error(
                     "E0219",
@@ -208,13 +263,21 @@ impl<'a> Sema<'a> {
                 locals: std::mem::take(&mut self.cur_locals),
                 stmt_locals: std::mem::take(&mut self.cur_stmt_locals),
                 expr_locals: std::mem::take(&mut self.cur_expr_locals),
-                body: proc_decl.body,
+                body: body_id,
             });
         }
+
+        let extern_procs = self
+            .proc_sigs
+            .iter()
+            .filter(|s| s.extern_sym.is_some())
+            .cloned()
+            .collect();
 
         TypedModule {
             types: self.types,
             procs: typed_procs,
+            extern_procs,
             expr_types: self.expr_types,
             resolutions: self.resolutions,
             cast_targets: self.cast_targets,

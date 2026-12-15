@@ -1,0 +1,5 @@
+lib std.io
+
+export proc println(msg: byte[]) -> void
+export proc eprintln(msg: byte[]) -> void
+export proc read_line(buf: mut byte[]) -> u64

@@ -6,6 +6,12 @@ use billet_span::{FileId, Span, StringInterner, SymId};
 pub enum TokenKind {
     // Keywords
     Inc,
+    Use,
+    Lib,
+    Export,
+    Const,
+    Extern,
+    As,
     Data,
     Flag,
     Proc,
@@ -50,6 +56,8 @@ pub enum TokenKind {
     Colon,
     Semi,
     Dot,
+    DotDot,
+    Arrow,
     Question,
     Bang,
     Underscore,
@@ -754,6 +762,12 @@ impl<'a> Lexer<'a> {
         };
         let kw = match text {
             "inc" => Some(TokenKind::Inc),
+            "use" => Some(TokenKind::Use),
+            "lib" => Some(TokenKind::Lib),
+            "export" => Some(TokenKind::Export),
+            "const" => Some(TokenKind::Const),
+            "extern" => Some(TokenKind::Extern),
+            "as" => Some(TokenKind::As),
             "data" => Some(TokenKind::Data),
             "flag" => Some(TokenKind::Flag),
             "proc" => Some(TokenKind::Proc),
@@ -780,7 +794,7 @@ impl<'a> Lexer<'a> {
             _ => None,
         };
         if let Some(kind) = kw {
-            let payload = if kind == TokenKind::Zero {
+            let payload = if matches!(kind, TokenKind::Zero | TokenKind::Cmp) {
                 interner.intern(text).map_or(0, SymId::raw)
             } else {
                 0
@@ -827,6 +841,7 @@ impl<'a> Lexer<'a> {
             (b'>', Some(b'='), _) => (TokenKind::GtEq, 2),
             (b'+', Some(b'='), _) => (TokenKind::PlusEq, 2),
             (b'-', Some(b'='), _) => (TokenKind::MinusEq, 2),
+            (b'-', Some(b'>'), _) => (TokenKind::Arrow, 2),
             (b'*', Some(b'='), _) => (TokenKind::StarEq, 2),
             (b'/', Some(b'='), _) => (TokenKind::SlashEq, 2),
             (b'%', Some(b'='), _) => (TokenKind::PercentEq, 2),
@@ -843,6 +858,7 @@ impl<'a> Lexer<'a> {
             (b',', _, _) => (TokenKind::Comma, 1),
             (b':', _, _) => (TokenKind::Colon, 1),
             (b';', _, _) => (TokenKind::Semi, 1),
+            (b'.', Some(b'.'), _) => (TokenKind::DotDot, 2),
             (b'.', _, _) => (TokenKind::Dot, 1),
             (b'?', _, _) => (TokenKind::Question, 1),
             (b'!', _, _) => (TokenKind::Bang, 1),

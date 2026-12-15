@@ -4,8 +4,8 @@ mod intrinsics;
 mod stmt;
 
 use crate::{
-    BlockId, IrBinOp, IrBlock, IrFunc, IrInst, IrModule, IrOp, IrParam, RodataId, SlotId,
-    StackSlot, Terminator, VReg,
+    BlockId, IrBinOp, IrBlock, IrExternFunc, IrFunc, IrInst, IrModule, IrOp, IrParam, RodataId,
+    SlotId, StackSlot, Terminator, VReg,
 };
 use billet_ast::{AstModule, AtRetBody, ExprId};
 use billet_sema::ty::{AbiClass, LocalId, PassMode, TyId};
@@ -45,8 +45,43 @@ pub fn lower_with_sources(
         funcs.push(f);
     }
 
+    let mut extern_funcs = Vec::with_capacity(typed.extern_procs.len());
+    for ep in &typed.extern_procs {
+        let Some(es) = &ep.extern_sym else {
+            continue;
+        };
+        let ret_mode = typed.types.abi_of(ep.ret_ty).pass_mode();
+        let has_sret = matches!(ret_mode, PassMode::IndirectPtr { .. });
+        let mut param_modes = Vec::with_capacity(ep.params.len() + usize::from(has_sret));
+        if has_sret {
+            param_modes.push(PassMode::DirectReg {
+                width: 8,
+                signed: false,
+                is_float: false,
+            });
+        }
+        for &(_, pty) in &ep.params {
+            let pm = typed.types.abi_of(pty).pass_mode();
+            if pm != PassMode::Void {
+                param_modes.push(pm);
+            }
+        }
+        extern_funcs.push(IrExternFunc {
+            id: ep.id,
+            name: interner.resolve(ep.name).to_owned(),
+            win_lib: es.win_lib.clone(),
+            linux_lib: es.linux_lib.clone(),
+            win_sym: es.win_sym.clone(),
+            linux_sym: es.linux_sym.clone(),
+            param_modes,
+            has_sret,
+            ret_mode,
+        });
+    }
+
     IrModule {
         funcs,
+        extern_funcs,
         rodata,
         entry_proc,
     }
@@ -220,6 +255,7 @@ fn lower_proc(
     IrFunc {
         id: tproc.sig.id,
         name: name.to_owned(),
+        is_export: tproc.sig.is_export,
         params: l.params,
         has_sret: l.has_sret,
         ret_mode: l.ret_mode,
@@ -397,6 +433,24 @@ impl<'a> FnLowerer<'a> {
         };
         self.call_args.extend_from_slice(args);
         (start, len)
+    }
+
+    fn emit_const_val(&mut self, val: billet_sema::ConstVal, ty: TyId) -> VReg {
+        match val {
+            billet_sema::ConstVal::Int(bits) => self.emit_const(bits.cast_signed()),
+            billet_sema::ConstVal::Bool(b) => self.emit_const(i64::from(b)),
+            billet_sema::ConstVal::Float(f) => {
+                let d = self.new_vreg();
+                if ty == self.typed.types.ty_f32 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let f32_bits = (f as f32).to_bits();
+                    self.emit(Some(d), IrOp::ConstInt(i64::from(f32_bits)));
+                } else {
+                    self.emit(Some(d), IrOp::ConstInt(f.to_bits().cast_signed()));
+                }
+                d
+            }
+        }
     }
 
     fn expr_ty(&self, id: ExprId) -> TyId {

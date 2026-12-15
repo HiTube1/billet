@@ -2,7 +2,10 @@ mod expr;
 mod stmt;
 mod ty;
 
-use billet_ast::{AstModule, DataDecl, FieldDecl, FlagDecl, FlagVariant, IncDecl, Param, ProcDecl};
+use billet_ast::{
+    AstModule, ConstDecl, DataDecl, ExternBlock, ExternProcDecl, FieldDecl, FlagDecl, FlagVariant,
+    IncDecl, LibDecl, Param, ProcDecl,
+};
 use billet_diag::{DiagBag, Diagnostic};
 use billet_lexer::{Token, TokenKind, TokenStream};
 use billet_span::{Span, StringInterner, SymId};
@@ -111,6 +114,20 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub(crate) fn expect_ident_or_proc_kw(&mut self, msg: &str) -> Option<(SymId, Span)> {
+        if matches!(
+            self.cur_kind(),
+            TokenKind::Ident | TokenKind::Cmp | TokenKind::Zero
+        ) {
+            let tok = self.bump();
+            let sym = self.stream.sym(tok)?;
+            Some((sym, self.stream.span_of(tok)))
+        } else {
+            self.error("E0101", self.cur_span(), msg);
+            None
+        }
+    }
+
     pub(crate) fn expect_ident(&mut self, msg: &str) -> Option<(SymId, Span)> {
         if self.cur_kind() == TokenKind::Ident {
             let tok = self.bump();
@@ -148,30 +165,97 @@ impl<'a> Parser<'a> {
             self.skip_stmt_seps();
             match self.cur_kind() {
                 TokenKind::Eof => break,
-                TokenKind::Inc => {
+                TokenKind::Lib => {
+                    if let Some(decl) = self.parse_lib() {
+                        if self.ast.lib_decl.is_some() {
+                            self.error("E0103", decl.span, "duplicate `lib` declaration in module");
+                        } else {
+                            self.ast.lib_decl = Some(decl);
+                        }
+                    } else {
+                        self.recover_top();
+                    }
+                }
+                TokenKind::Inc | TokenKind::Use => {
                     if let Some(decl) = self.parse_inc() {
                         self.ast.incs.push(decl);
                     } else {
                         self.recover_top();
                     }
                 }
+                TokenKind::Export => {
+                    let exp_start = self.cur_span();
+                    self.bump();
+                    match self.cur_kind() {
+                        TokenKind::Const => {
+                            if let Some(decl) = self.parse_const(true, Some(exp_start)) {
+                                self.ast.consts.push(decl);
+                            } else {
+                                self.recover_top();
+                            }
+                        }
+                        TokenKind::Data => {
+                            if let Some(decl) = self.parse_data(true, Some(exp_start)) {
+                                self.ast.datas.push(decl);
+                            } else {
+                                self.recover_top();
+                            }
+                        }
+                        TokenKind::Flag => {
+                            if let Some(decl) = self.parse_flag(true, Some(exp_start)) {
+                                self.ast.flags.push(decl);
+                            } else {
+                                self.recover_top();
+                            }
+                        }
+                        TokenKind::Proc | TokenKind::Raw => {
+                            if let Some(decl) = self.parse_proc(true, Some(exp_start)) {
+                                self.ast.procs.push(decl);
+                            } else {
+                                self.recover_top();
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                "E0103",
+                                self.cur_span(),
+                                "expected `const`, `data`, `flag`, or `proc` after `export`",
+                            );
+                            self.recover_top();
+                        }
+                    }
+                }
+                TokenKind::Const => {
+                    if let Some(decl) = self.parse_const(false, None) {
+                        self.ast.consts.push(decl);
+                    } else {
+                        self.recover_top();
+                    }
+                }
                 TokenKind::Data => {
-                    if let Some(decl) = self.parse_data() {
+                    if let Some(decl) = self.parse_data(false, None) {
                         self.ast.datas.push(decl);
                     } else {
                         self.recover_top();
                     }
                 }
                 TokenKind::Flag => {
-                    if let Some(decl) = self.parse_flag() {
+                    if let Some(decl) = self.parse_flag(false, None) {
                         self.ast.flags.push(decl);
                     } else {
                         self.recover_top();
                     }
                 }
                 TokenKind::Proc | TokenKind::Raw => {
-                    if let Some(decl) = self.parse_proc() {
+                    if let Some(decl) = self.parse_proc(false, None) {
                         self.ast.procs.push(decl);
+                    } else {
+                        self.recover_top();
+                    }
+                }
+                TokenKind::Extern => {
+                    if let Some(decl) = self.parse_extern() {
+                        self.ast.externs.push(decl);
                     } else {
                         self.recover_top();
                     }
@@ -180,7 +264,7 @@ impl<'a> Parser<'a> {
                     self.error(
                         "E0103",
                         self.cur_span(),
-                        "expected top-level declaration (`inc`, `data`, `flag`, or `proc`)",
+                        "expected top-level declaration (`lib`, `inc`, `use`, `const`, `data`, `flag`, `proc`, or `extern`)",
                     );
                     self.bump();
                     self.recover_top();
@@ -193,20 +277,46 @@ impl<'a> Parser<'a> {
         while !matches!(
             self.cur_kind(),
             TokenKind::Eof
+                | TokenKind::Lib
                 | TokenKind::Inc
+                | TokenKind::Use
+                | TokenKind::Export
+                | TokenKind::Const
                 | TokenKind::Data
                 | TokenKind::Flag
                 | TokenKind::Proc
                 | TokenKind::Raw
+                | TokenKind::Extern
         ) {
             self.bump();
         }
     }
 
+    fn parse_lib(&mut self) -> Option<LibDecl> {
+        let start = self.cur_span();
+        self.expect(TokenKind::Lib, "expected `lib`")?;
+        let (first, mut end) = self.expect_ident("expected library name after `lib`")?;
+        let mut path = vec![first];
+        while self.eat(TokenKind::Dot) {
+            let (seg, seg_span) = self.expect_ident("expected library path segment after `.`")?;
+            path.push(seg);
+            end = seg_span;
+        }
+        Some(LibDecl {
+            path,
+            span: start.merge(end),
+        })
+    }
+
     fn parse_inc(&mut self) -> Option<IncDecl> {
         let start = self.cur_span();
-        self.expect(TokenKind::Inc, "expected `inc`")?;
-        let (first, mut end) = self.expect_ident("expected module name after `inc`")?;
+        let is_use = if self.eat(TokenKind::Use) {
+            true
+        } else {
+            self.expect(TokenKind::Inc, "expected `inc` or `use`")?;
+            false
+        };
+        let (first, mut end) = self.expect_ident("expected module name after `inc`/`use`")?;
         let mut path = vec![first];
         while self.eat(TokenKind::Dot) {
             let (seg, seg_span) = self.expect_ident("expected module path segment after `.`")?;
@@ -214,13 +324,32 @@ impl<'a> Parser<'a> {
             end = seg_span;
         }
         Some(IncDecl {
+            is_use,
             path,
             span: start.merge(end),
         })
     }
 
-    fn parse_data(&mut self) -> Option<DataDecl> {
-        let start = self.cur_span();
+    fn parse_const(&mut self, is_export: bool, exp_start: Option<Span>) -> Option<ConstDecl> {
+        let start = exp_start.unwrap_or_else(|| self.cur_span());
+        self.expect(TokenKind::Const, "expected `const`")?;
+        let (name, _) = self.expect_ident("expected constant name after `const`")?;
+        self.expect(TokenKind::Colon, "expected `:` after constant name")?;
+        let ty = self.parse_type()?;
+        self.expect(TokenKind::Eq, "expected `=` in `const` declaration")?;
+        let init = self.parse_expr(0, true)?;
+        let end = self.ast.expr_span(init).unwrap_or(start);
+        Some(ConstDecl {
+            is_export,
+            name,
+            ty,
+            init,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_data(&mut self, is_export: bool, exp_start: Option<Span>) -> Option<DataDecl> {
+        let start = exp_start.unwrap_or_else(|| self.cur_span());
         self.expect(TokenKind::Data, "expected `data`")?;
         let (name, _) = self.expect_ident("expected struct name after `data`")?;
         self.skip_newlines();
@@ -247,14 +376,15 @@ impl<'a> Parser<'a> {
             "expected `}` to close `data` declaration",
         )?;
         Some(DataDecl {
+            is_export,
             name,
             fields,
             span: start.merge(self.stream.span_of(close)),
         })
     }
 
-    fn parse_flag(&mut self) -> Option<FlagDecl> {
-        let start = self.cur_span();
+    fn parse_flag(&mut self, is_export: bool, exp_start: Option<Span>) -> Option<FlagDecl> {
+        let start = exp_start.unwrap_or_else(|| self.cur_span());
         self.expect(TokenKind::Flag, "expected `flag`")?;
         let (name, _) = self.expect_ident("expected enum name after `flag`")?;
         self.skip_newlines();
@@ -283,17 +413,14 @@ impl<'a> Parser<'a> {
             "expected `}` to close `flag` declaration",
         )?;
         Some(FlagDecl {
+            is_export,
             name,
             variants,
             span: start.merge(self.stream.span_of(close)),
         })
     }
 
-    fn parse_proc(&mut self) -> Option<ProcDecl> {
-        let start = self.cur_span();
-        let is_raw = self.eat(TokenKind::Raw);
-        self.expect(TokenKind::Proc, "expected `proc`")?;
-        let (name, _) = self.expect_ident("expected procedure name after `proc`")?;
+    fn parse_param_list(&mut self) -> Option<Vec<Param>> {
         self.expect(TokenKind::LParen, "expected `(` after procedure name")?;
         let mut params = Vec::new();
         loop {
@@ -316,21 +443,127 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen, "expected `)` after parameters")?;
-        let ret_ty = if self.eat(TokenKind::Colon) {
+        Some(params)
+    }
+
+    fn parse_proc(&mut self, is_export: bool, exp_start: Option<Span>) -> Option<ProcDecl> {
+        let start = exp_start.unwrap_or_else(|| self.cur_span());
+        let is_raw = self.eat(TokenKind::Raw);
+        self.expect(TokenKind::Proc, "expected `proc`")?;
+        let (name, name_span) =
+            self.expect_ident_or_proc_kw("expected procedure name after `proc`")?;
+        let params = self.parse_param_list()?;
+        let ret_ty = if self.eat(TokenKind::Colon) || self.eat(TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
             None
         };
-        self.skip_newlines();
-        let body = self.parse_block()?;
-        let end = self.ast.block_span(body).unwrap_or(start);
+        let mut end = ret_ty
+            .and_then(|t| self.ast.type_span(t))
+            .unwrap_or(name_span);
+        let body = if self.peek_non_nl().kind == TokenKind::LBrace {
+            self.skip_newlines();
+            let blk = self.parse_block()?;
+            end = self.ast.block_span(blk).unwrap_or(end);
+            Some(blk)
+        } else {
+            None
+        };
         Some(ProcDecl {
+            is_export,
             is_raw,
             name,
             params,
             ret_ty,
             body,
             span: start.merge(end),
+        })
+    }
+
+    fn expect_str_lit(&mut self, msg: &str) -> Option<(Vec<u8>, Span)> {
+        if self.cur_kind() == TokenKind::StrLit {
+            let tok = self.bump();
+            let bytes = self.stream.str_bytes(tok)?.to_vec();
+            Some((bytes, self.stream.span_of(tok)))
+        } else {
+            self.error("E0100", self.cur_span(), msg);
+            None
+        }
+    }
+
+    fn parse_extern(&mut self) -> Option<ExternBlock> {
+        let start = self.cur_span();
+        self.expect(TokenKind::Extern, "expected `extern`")?;
+        let (abi, _) =
+            self.expect_str_lit("expected ABI string literal (e.g. `\"C\"`) after `extern`")?;
+        self.expect(
+            TokenKind::LParen,
+            "expected `(` with library name(s) after ABI",
+        )?;
+        let (win_lib, _) = self.expect_str_lit("expected Windows/shared library name string")?;
+        let linux_lib = if self.eat(TokenKind::Comma) {
+            let (l, _) = self.expect_str_lit("expected Linux library name string")?;
+            l
+        } else {
+            win_lib.clone()
+        };
+        self.expect(
+            TokenKind::RParen,
+            "expected `)` after extern library name(s)",
+        )?;
+        self.skip_newlines();
+        self.expect(TokenKind::LBrace, "expected `{` to open `extern` block")?;
+        let mut procs = Vec::new();
+        loop {
+            self.skip_stmt_seps();
+            if self.cur_kind() == TokenKind::RBrace || self.cur_kind() == TokenKind::Eof {
+                break;
+            }
+            let pstart = self.cur_span();
+            let is_export = self.eat(TokenKind::Export);
+            let _is_raw = self.eat(TokenKind::Raw);
+            self.expect(TokenKind::Proc, "expected `proc` inside `extern` block")?;
+            let (name, mut pend) =
+                self.expect_ident_or_proc_kw("expected extern procedure name")?;
+            let params = self.parse_param_list()?;
+            let ret_ty = if self.eat(TokenKind::Colon) || self.eat(TokenKind::Arrow) {
+                let t = self.parse_type()?;
+                pend = self.ast.type_span(t).unwrap_or(pend);
+                Some(t)
+            } else {
+                None
+            };
+            let (win_sym, linux_sym) = if self.eat(TokenKind::As) {
+                let (ws, wspan) = self.expect_str_lit("expected symbol name string after `as`")?;
+                pend = wspan;
+                if self.eat(TokenKind::Slash) {
+                    let (ls, lspan) =
+                        self.expect_str_lit("expected Linux symbol name string after `/`")?;
+                    pend = lspan;
+                    (Some(ws), Some(ls))
+                } else {
+                    (Some(ws.clone()), Some(ws))
+                }
+            } else {
+                (None, None)
+            };
+            procs.push(ExternProcDecl {
+                is_export,
+                name,
+                params,
+                ret_ty,
+                win_sym,
+                linux_sym,
+                span: pstart.merge(pend),
+            });
+        }
+        let close = self.expect(TokenKind::RBrace, "expected `}` to close `extern` block")?;
+        Some(ExternBlock {
+            abi,
+            win_lib,
+            linux_lib,
+            procs,
+            span: start.merge(self.stream.span_of(close)),
         })
     }
 }

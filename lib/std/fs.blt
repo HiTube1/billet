@@ -1,0 +1,70 @@
+inc sys.fs
+
+export proc read_all(path: byte[], buf: mut byte[]) -> u64!FsErr {
+    val h: u64 = fs.open_read(path) catch e {
+        trap e
+    }
+    at_ret fs.close(h) catch e {}
+    var total: u64 = 0
+    rep total < buf.len {
+        val n: u64 = fs.read(h, buf[total..buf.len]) catch e {
+            trap e
+        }
+        if n == 0 {
+            break
+        }
+        total = total + n
+    }
+    ret total
+}
+
+export proc write_all(path: byte[], bytes: byte[]) -> u64!FsErr {
+    val h: u64 = fs.open_write(path) catch e {
+        trap e
+    }
+    at_ret fs.close(h) catch e {}
+    var total: u64 = 0
+    rep total < bytes.len {
+        val n: u64 = fs.write(h, bytes[total..bytes.len]) catch e {
+            trap e
+        }
+        if n == 0 {
+            trap FsErr.IoError
+        }
+        total = total + n
+    }
+    ret total
+}
+
+export proc copy_file(src_path: byte[], dst_path: byte[]) -> u64!FsErr {
+    val rh: u64 = fs.open_read(src_path) catch e {
+        trap e
+    }
+    at_ret fs.close(rh) catch e {}
+    val wh: u64 = fs.open_write(dst_path) catch e {
+        trap e
+    }
+    at_ret fs.close(wh) catch e {}
+    var chunk: byte[4096] = zero
+    var copied: u64 = 0
+    rep {
+        val n: u64 = fs.read(rh, chunk) catch e {
+            trap e
+        }
+        if n == 0 {
+            break
+        }
+        var off: u64 = 0
+        rep off < n {
+            val w: u64 = fs.write(wh, chunk[off..n]) catch e {
+                trap e
+            }
+            if w == 0 {
+                trap FsErr.IoError
+            }
+            off = off + w
+        }
+        copied = copied + n
+    }
+    ret copied
+}

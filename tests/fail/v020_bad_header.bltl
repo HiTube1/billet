@@ -1,0 +1,3 @@
+lib wrong_module_name
+
+export const X: i64 = 1

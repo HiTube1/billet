@@ -1,0 +1,13 @@
+lib std.str
+
+export flag StrErr {
+    Empty,
+    InvalidDigit,
+    Overflow,
+    BufferTooSmall,
+}
+
+export proc parse_i64(text: byte[]) -> i64!StrErr
+export proc format_i64(val_in: i64, out: mut byte[]) -> u64!StrErr
+export proc trim(text: byte[]) -> byte[]
+export proc eq_ignore_ascii_case(a: byte[], b: byte[]) -> bool

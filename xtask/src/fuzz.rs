@@ -52,14 +52,22 @@ fn host_target() -> Target {
 
 fn collect_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    for dir in ["examples", "tests/pass", "tests/abi", "tests/fail"] {
+    for dir in [
+        "examples",
+        "tests/pass",
+        "tests/abi",
+        "tests/fail",
+        "lib/std",
+        "lib/runtime",
+    ] {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         paths.sort();
         for p in paths {
-            if p.extension().and_then(|s| s.to_str()) == Some("blt") {
+            let ext = p.extension().and_then(|s| s.to_str());
+            if ext == Some("blt") || ext == Some("bltl") {
                 if let Ok(b) = fs::read(&p) {
                     seeds.push(b);
                 }

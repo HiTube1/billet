@@ -1,0 +1,61 @@
+export proc abs(x: i64) -> i64 {
+    if x < 0 {
+        ret -x
+    }
+    ret x
+}
+
+export proc min(a: i64, b: i64) -> i64 {
+    if a < b {
+        ret a
+    }
+    ret b
+}
+
+export proc max(a: i64, b: i64) -> i64 {
+    if a > b {
+        ret a
+    }
+    ret b
+}
+
+export proc clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        ret lo
+    }
+    if v > hi {
+        ret hi
+    }
+    ret v
+}
+
+export proc pow_i64(base: i64, exp: u64) -> i64 {
+    var result: i64 = 1
+    var b: i64 = base
+    var e: u64 = exp
+    rep e > 0 {
+        if (e & 1) == 1 {
+            result = result * b
+        }
+        e = e >> 1
+        if e > 0 {
+            b = b * b
+        }
+    }
+    ret result
+}
+
+export proc gcd(a: i64, b: i64) -> i64 {
+    var x: i64 = abs(a)
+    var y: i64 = abs(b)
+    rep y != 0 {
+        val t: i64 = x % y
+        x = y
+        y = t
+    }
+    ret x
+}
+
+export proc vec2_dot(a: Vec2, b: Vec2) -> f64 {
+    ret a.x * b.x + a.y * b.y
+}

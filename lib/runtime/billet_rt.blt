@@ -1,0 +1,24 @@
+export proc billet_rt_version() -> u32 {
+    ret 200
+}
+
+export proc billet_rt_add_i64(a: i64, b: i64) -> i64 {
+    ret a + b
+}
+
+export proc billet_rt_mul_add_i64(a: i64, b: i64, c: i64) -> i64 {
+    ret (a * b) + c
+}
+
+export raw proc billet_rt_hash_fnv1a64(ptr: byte*, len: u64) -> u64 {
+    var h: u64 = 14695981039346656037
+    var i: u64 = 0
+    rep i < len {
+        val p: byte* = ptr + i
+        val b: byte = *p
+        h = h ^ u64(b)
+        h = h * 1099511628211
+        i += 1
+    }
+    ret h
+}

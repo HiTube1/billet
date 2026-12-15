@@ -246,6 +246,7 @@ mod tests {
         let func = IrFunc {
             id: ProcId::from_index(0).unwrap_or_else(|| unreachable!()),
             name: "loop_test".into(),
+            is_export: false,
             params: vec![],
             has_sret: false,
             ret_mode: PassMode::Void,

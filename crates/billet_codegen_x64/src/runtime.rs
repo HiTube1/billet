@@ -1,10 +1,12 @@
 mod float;
+mod fs;
 mod io;
 mod mem;
+mod os;
 mod traps;
 
 use crate::encode::{CondCode, Encoder, Reg};
-use crate::{Reloc, RelocKind, Target, UnwindRecord};
+use crate::{EmitKind, Reloc, RelocKind, Target, UnwindRecord};
 use std::collections::BTreeMap;
 
 pub struct RuntimeRodata {
@@ -76,8 +78,10 @@ pub fn emit_runtime_rodata(rodata: &mut Vec<u8>) -> Result<RuntimeRodata, String
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_runtime_helpers(
     target: Target,
+    emit_kind: EmitKind,
     enc: &mut Encoder,
     symbols: &mut BTreeMap<String, u32>,
     relocs: &mut Vec<Reloc>,
@@ -85,7 +89,18 @@ pub fn emit_runtime_helpers(
     rt_ro: &RuntimeRodata,
     entry_fn_name: &str,
 ) -> Result<(), String> {
-    emit_start(target, enc, symbols, relocs, pdata, entry_fn_name)?;
+    match (emit_kind, target) {
+        (EmitKind::Executable, _) => {
+            emit_start(target, enc, symbols, relocs, pdata, entry_fn_name)?;
+        }
+        (EmitKind::SharedLib, Target::Win64) => {
+            let start = sym_pos(enc)?;
+            symbols.insert("DllMain".to_owned(), start);
+            enc.mov_r32_imm32(Reg::Rax, 1);
+            enc.ret();
+        }
+        (EmitKind::SharedLib, Target::LinuxX64) => {}
+    }
     emit_os_exit(target, enc, symbols, relocs, pdata)?;
     if target == Target::Win64 {
         emit_chkstk(enc, symbols)?;
@@ -100,6 +115,8 @@ pub fn emit_runtime_helpers(
     mem::emit_mem_zero(target, enc, symbols, pdata)?;
     mem::emit_mem_copy(target, enc, symbols, pdata)?;
     mem::emit_mem_eq(target, enc, symbols)?;
+    fs::emit_all_fs(target, enc, symbols, relocs, pdata)?;
+    os::emit_all_os(target, enc, symbols, relocs, pdata)?;
     Ok(())
 }
 
@@ -176,6 +193,20 @@ fn emit_start(
             });
         }
         Target::LinuxX64 => {
+            // Capture initial argc, argv, envp from rsp before 16-byte stack alignment
+            enc.mov_r64_mem(Reg::Rax, Reg::Rsp, 0); // argc
+            enc.lea_r64_mem(Reg::Rbx, Reg::Rsp, 8); // argv
+            enc.mov_r64_r64(Reg::Rcx, Reg::Rax);
+            enc.add_r64_imm32(Reg::Rcx, 1);
+            enc.mov_r32_imm32(Reg::Rdx, 8);
+            enc.imul_r64_r64(Reg::Rcx, Reg::Rdx);
+            enc.add_r64_r64(Reg::Rcx, Reg::Rbx); // envp = argv + (argc + 1) * 8
+            let bss_patch = enc.lea_r64_rip_rel32(Reg::R8);
+            push_reloc(relocs, bss_patch, RelocKind::BssRipRel32 { bss_off: 0 })?;
+            enc.mov_mem_r64(Reg::R8, 0, Reg::Rax);
+            enc.mov_mem_r64(Reg::R8, 8, Reg::Rbx);
+            enc.mov_mem_r64(Reg::R8, 16, Reg::Rcx);
+
             enc.cld();
             enc.and_r64_imm32(Reg::Rsp, -16);
             let call_patch = enc.call_rel32();

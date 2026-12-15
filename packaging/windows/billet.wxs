@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Billet Toolchain (billet + anvil)"
+    Manufacturer="HiTube1 / Billet Project"
+    Version="0.2.0.0"
+    UpgradeCode="9A8E34D1-7C12-4F58-B231-5E8C02B17A20"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Billet is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Billet">
+        <Directory Id="BinDir" Name="bin" />
+        <Directory Id="LibDir" Name="lib">
+          <Directory Id="StdDir" Name="std" />
+          <Directory Id="RuntimeDir" Name="runtime" />
+        </Directory>
+        <Directory Id="AssetsDir" Name="assets" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="BinComponents" Directory="BinDir">
+      <Component Id="BilletExe" Guid="*">
+        <File Source="$(var.StageDir)\bin\billet.exe" KeyPath="yes" />
+        <Environment Id="AddBinToPath" Name="PATH" Value="[BinDir]" Permanent="no" Part="last" Action="set" System="yes" />
+        <Environment Id="SetBilletHome" Name="BILLET_HOME" Value="[INSTALLFOLDER]" Permanent="no" Action="set" System="yes" />
+      </Component>
+      <Component Id="AnvilExe" Guid="*">
+        <File Source="$(var.StageDir)\bin\anvil.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="BilletRtDll" Guid="*">
+        <File Source="$(var.StageDir)\bin\billet_rt.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StdLibComponents" Directory="StdDir">
+      <Component Id="StdIoBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\io.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdIoBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\io.blt" KeyPath="yes" /></Component>
+      <Component Id="StdFsBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\fs.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdFsBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\fs.blt" KeyPath="yes" /></Component>
+      <Component Id="StdMemBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\mem.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdMemBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\mem.blt" KeyPath="yes" /></Component>
+      <Component Id="StdStrBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\str.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdStrBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\str.blt" KeyPath="yes" /></Component>
+      <Component Id="StdMathBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\math.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdMathBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\math.blt" KeyPath="yes" /></Component>
+      <Component Id="StdOsBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\os.bltl" KeyPath="yes" /></Component>
+      <Component Id="StdOsBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\os.blt" KeyPath="yes" /></Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="RuntimeComponents" Directory="RuntimeDir">
+      <Component Id="RtBltl" Guid="*"><File Source="$(var.StageDir)\lib\runtime\billet_rt.bltl" KeyPath="yes" /></Component>
+      <Component Id="RtBlt" Guid="*"><File Source="$(var.StageDir)\lib\runtime\billet_rt.blt" KeyPath="yes" /></Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AssetComponents" Directory="AssetsDir">
+      <Component Id="BilletIcon" Guid="*"><File Source="$(var.StageDir)\assets\billet-icon.png" KeyPath="yes" /></Component>
+      <Component Id="BltlIcon" Guid="*"><File Source="$(var.StageDir)\assets\bltl-icon.png" KeyPath="yes" /></Component>
+      <Component Id="AnvilIcon" Guid="*"><File Source="$(var.StageDir)\assets\anvil-icon.png" KeyPath="yes" /></Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Billet Compiler, Anvil &amp; Standard Library" Level="1">
+      <ComponentGroupRef Id="BinComponents" />
+      <ComponentGroupRef Id="StdLibComponents" />
+      <ComponentGroupRef Id="RuntimeComponents" />
+      <ComponentGroupRef Id="AssetComponents" />
+    </Feature>
+  </Package>
+</Wix>

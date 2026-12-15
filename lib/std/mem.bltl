@@ -1,0 +1,7 @@
+lib std.mem
+
+export proc find_byte(haystack: byte[], needle: byte) -> i64
+export proc starts_with(haystack: byte[], prefix: byte[]) -> bool
+export proc ends_with(haystack: byte[], suffix: byte[]) -> bool
+export proc cmp(a: byte[], b: byte[]) -> i32
+export proc fill(dst: mut byte[], value: byte) -> void

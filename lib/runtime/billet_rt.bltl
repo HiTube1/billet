@@ -1,0 +1,10 @@
+lib billet_rt
+
+export const RT_VERSION: u32 = 200
+
+extern "C" ("billet_rt.dll", "libbillet_rt.so") {
+    export raw proc billet_rt_version() -> u32
+    export raw proc billet_rt_add_i64(a: i64, b: i64) -> i64
+    export raw proc billet_rt_mul_add_i64(a: i64, b: i64, c: i64) -> i64
+    export raw proc billet_rt_hash_fnv1a64(ptr: byte*, len: u64) -> u64
+}

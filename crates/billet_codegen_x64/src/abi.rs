@@ -11,19 +11,18 @@ enum ArgLoc {
     Stack(usize),
 }
 
-fn assign_arg_locs(target: Target, params: &[IrParam]) -> Vec<ArgLoc> {
+fn assign_arg_locs_modes(target: Target, modes: &[PassMode]) -> Vec<ArgLoc> {
     let gpr_regs = target.arg_regs();
-    let mut locs = Vec::with_capacity(params.len());
+    let mut locs = Vec::with_capacity(modes.len());
     match target {
         Target::Win64 => {
-            // Win64 positional slots: slot i uses XMMi (float) or gpr_regs[i] (int/ptr) for i < 4
-            for (i, p) in params.iter().enumerate() {
+            for (i, &mode) in modes.iter().enumerate() {
                 if i < gpr_regs.len() {
                     if let PassMode::DirectReg {
                         is_float: true,
                         width,
                         ..
-                    } = p.mode
+                    } = mode
                     {
                         let xmm = match i {
                             0 => 0,
@@ -41,16 +40,15 @@ fn assign_arg_locs(target: Target, params: &[IrParam]) -> Vec<ArgLoc> {
             }
         }
         Target::LinuxX64 => {
-            // System V AMD64: independent GPR (6) and XMM (8) register counters
             let mut gpr_i = 0usize;
             let mut xmm_i = 0u8;
             let mut stk_i = 0usize;
-            for p in params {
+            for &mode in modes {
                 if let PassMode::DirectReg {
                     is_float: true,
                     width,
                     ..
-                } = p.mode
+                } = mode
                 {
                     if xmm_i < 8 {
                         locs.push(ArgLoc::Xmm { xmm: xmm_i, width });
@@ -70,6 +68,18 @@ fn assign_arg_locs(target: Target, params: &[IrParam]) -> Vec<ArgLoc> {
         }
     }
     locs
+}
+
+fn assign_arg_locs(target: Target, params: &[IrParam]) -> Vec<ArgLoc> {
+    let modes: Vec<PassMode> = params.iter().map(|p| p.mode).collect();
+    assign_arg_locs_modes(target, &modes)
+}
+
+pub(crate) fn count_stack_args_modes(target: Target, modes: &[PassMode]) -> usize {
+    assign_arg_locs_modes(target, modes)
+        .into_iter()
+        .filter(|loc| matches!(loc, ArgLoc::Stack(_)))
+        .count()
 }
 
 pub(crate) fn count_stack_args(target: Target, params: &[IrParam]) -> usize {
@@ -132,16 +142,14 @@ pub(crate) fn load_incoming_params(
     Ok(())
 }
 
-/// Passes arguments to a Billet `proc` using full Win64 / System V AMD64 GPR+XMM+Stack ABI.
-pub(crate) fn pass_typed_call_args(
+pub(crate) fn pass_typed_call_args_modes(
     enc: &mut Encoder,
     alloc: &RegAllocResult,
     args: &[VReg],
-    callee_params: &[IrParam],
+    modes: &[PassMode],
     target: Target,
 ) -> Result<(), String> {
-    let locs = assign_arg_locs(target, callee_params);
-    // Stack args first so we never clobber register args
+    let locs = assign_arg_locs_modes(target, modes);
     for (&v, &loc) in args.iter().zip(locs.iter()) {
         if let ArgLoc::Stack(stack_idx) = loc {
             let idx_u64 = u64::try_from(stack_idx)
@@ -156,7 +164,6 @@ pub(crate) fn pass_typed_call_args(
             enc.mov_mem_r64(Reg::Rsp, disp, Reg::Rax);
         }
     }
-    // Register args (all vregs live in callee-saved regs or spills, so arg regs never collide)
     for (&v, &loc) in args.iter().zip(locs.iter()) {
         match loc {
             ArgLoc::Gpr(reg) => load_vreg(enc, alloc, v, reg),
@@ -172,6 +179,18 @@ pub(crate) fn pass_typed_call_args(
         }
     }
     Ok(())
+}
+
+/// Passes arguments to a Billet `proc` using full Win64 / System V AMD64 GPR+XMM+Stack ABI.
+pub(crate) fn pass_typed_call_args(
+    enc: &mut Encoder,
+    alloc: &RegAllocResult,
+    args: &[VReg],
+    callee_params: &[IrParam],
+    target: Target,
+) -> Result<(), String> {
+    let modes: Vec<PassMode> = callee_params.iter().map(|p| p.mode).collect();
+    pass_typed_call_args_modes(enc, alloc, args, &modes, target)
 }
 
 /// Passes integer/pointer arguments to an internal runtime helper (`__billet_*`).

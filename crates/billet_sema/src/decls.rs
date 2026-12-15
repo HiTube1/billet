@@ -1,23 +1,36 @@
 use crate::ty::{DataId, DataInfo, FlagId, FlagInfo, ProcId, Ty, TyId};
-use crate::{ProcSig, Sema, MAX_TYPE_DEPTH};
-use billet_ast::{ExprId, TypeId, TypeNode};
+use crate::{ConstVal, ExternSym, ProcSig, Sema, MAX_TYPE_DEPTH};
+use billet_ast::{Expr, ExprId, TypeId, TypeNode, UnaryOp};
 use billet_span::{Span, SymId};
 use std::collections::HashSet;
 
 impl<'a> Sema<'a> {
     pub(super) fn register_imports(&mut self) {
+        let mut loaded_use_paths = HashSet::new();
+        for ma in &self.ast.mod_aliases {
+            loaded_use_paths.insert(ma.full_path.as_str());
+            self.mod_alias_names.insert(ma.alias);
+            for &(short_name, target_name) in &ma.members {
+                self.mod_alias_map
+                    .insert((ma.alias, short_name), target_name);
+            }
+        }
         for inc in &self.ast.incs {
             let parts: Vec<&str> = inc.path.iter().map(|&s| self.interner.resolve(s)).collect();
             let joined = parts.join(".");
             match joined.as_str() {
-                "sys.io" | "sys.mem" | "sys.os" => {
+                "sys.io" | "sys.mem" | "sys.os" | "sys.fs" => {
+                    self.imported_modules.insert(joined);
+                }
+                _ if inc.is_use && loaded_use_paths.contains(joined.as_str()) => {
                     self.imported_modules.insert(joined);
                 }
                 _ => {
+                    let kw = if inc.is_use { "use" } else { "inc" };
                     self.error(
                         "E0200",
                         inc.span,
-                        format!("unknown module `{joined}` in `inc` declaration"),
+                        format!("unknown module `{joined}` in `{kw}` declaration"),
                     );
                 }
             }
@@ -25,6 +38,7 @@ impl<'a> Sema<'a> {
     }
 
     pub(super) fn register_flags(&mut self) {
+        self.register_builtin_flags();
         for f in &self.ast.flags {
             if self.flag_by_name.contains_key(&f.name) || self.data_by_name.contains_key(&f.name) {
                 self.error(
@@ -84,6 +98,62 @@ impl<'a> Sema<'a> {
             });
             self.flag_by_name.insert(f.name, id);
         }
+    }
+
+    fn register_builtin_flags(&mut self) {
+        let builtin_span = Span::new(billet_span::FileId::DUMMY, 0, 0);
+        if self.imported_modules.contains("sys.fs") {
+            if let Some(id) = self.register_single_builtin_flag(
+                "FsErr",
+                &[
+                    "NotFound",
+                    "PermissionDenied",
+                    "AlreadyExists",
+                    "InvalidPath",
+                    "IoError",
+                ],
+                builtin_span,
+            ) {
+                self.fs_err_ty = self.types.intern(Ty::Flag(id));
+            }
+        }
+        if self.imported_modules.contains("sys.os") {
+            if let Some(id) = self.register_single_builtin_flag(
+                "OsErr",
+                &["BufferTooSmall", "OutOfRange", "NotFound", "IoError"],
+                builtin_span,
+            ) {
+                self.os_err_ty = self.types.intern(Ty::Flag(id));
+            }
+        }
+    }
+
+    fn register_single_builtin_flag(
+        &mut self,
+        name: &str,
+        variant_names: &[&str],
+        span: Span,
+    ) -> Option<FlagId> {
+        let name_sym = self.interner.find(name)?;
+        if self.flag_by_name.contains_key(&name_sym) {
+            return self.flag_by_name.get(&name_sym).copied();
+        }
+        let id = FlagId::from_index(self.types.flags.len())?;
+        let mut variants = Vec::with_capacity(variant_names.len());
+        for (i, &vname) in variant_names.iter().enumerate() {
+            let vsym = self.interner.find(vname)?;
+            let tag = u16::try_from(i).ok()?;
+            variants.push((vsym, tag, span));
+        }
+        self.types.flags.push(FlagInfo {
+            id,
+            name: name_sym,
+            variants,
+            width: 1,
+            span,
+        });
+        self.flag_by_name.insert(name_sym, id);
+        Some(id)
     }
 
     pub(super) fn register_datas(&mut self) {
@@ -161,11 +231,232 @@ impl<'a> Sema<'a> {
             self.proc_sigs.push(ProcSig {
                 id,
                 name: p.name,
+                is_export: p.is_export,
                 is_raw: p.is_raw,
                 params,
                 ret_ty,
+                extern_sym: None,
                 span: p.span,
             });
+        }
+        for eb in &self.ast.externs {
+            if eb.abi.as_slice() != b"C" {
+                self.error(
+                    "E0221",
+                    eb.span,
+                    format!(
+                        "unsupported extern ABI `{}` (only `\"C\"` is supported)",
+                        String::from_utf8_lossy(&eb.abi)
+                    ),
+                );
+                continue;
+            }
+            let win_lib = String::from_utf8_lossy(&eb.win_lib).into_owned();
+            let linux_lib = String::from_utf8_lossy(&eb.linux_lib).into_owned();
+            for ep in &eb.procs {
+                if self.proc_by_name.contains_key(&ep.name) {
+                    self.error(
+                        "E0202",
+                        ep.span,
+                        format!("duplicate procedure `{}`", self.interner.resolve(ep.name)),
+                    );
+                    continue;
+                }
+                let Some(id) = ProcId::from_index(self.proc_sigs.len()) else {
+                    continue;
+                };
+                let mut params = Vec::with_capacity(ep.params.len());
+                let mut seen_params = HashSet::new();
+                for param in &ep.params {
+                    if !seen_params.insert(param.name) {
+                        self.error(
+                            "E0202",
+                            param.span,
+                            format!(
+                                "duplicate parameter `{}`",
+                                self.interner.resolve(param.name)
+                            ),
+                        );
+                    }
+                    let pty = self.resolve_type(param.ty);
+                    self.require_value_type(pty, param.span, "extern procedure parameter");
+                    if !self.is_c_abi_safe(pty, 0) {
+                        self.error(
+                            "E0221",
+                            param.span,
+                            format!(
+                                "parameter `{}` has non-C-ABI-safe type in `extern \"C\"`",
+                                self.interner.resolve(param.name)
+                            ),
+                        );
+                    }
+                    params.push((param.name, pty));
+                }
+                let ret_ty = match ep.ret_ty {
+                    Some(rt) => self.resolve_type(rt),
+                    None => self.types.ty_void,
+                };
+                if ret_ty != self.types.ty_void && !self.is_c_abi_safe(ret_ty, 0) {
+                    self.error(
+                        "E0221",
+                        ep.span,
+                        format!(
+                            "extern procedure `{}` return type is not C-ABI-safe",
+                            self.interner.resolve(ep.name)
+                        ),
+                    );
+                }
+                let default_sym = self.interner.resolve(ep.name).to_owned();
+                let win_sym = ep.win_sym.as_deref().map_or_else(
+                    || default_sym.clone(),
+                    |b| String::from_utf8_lossy(b).into_owned(),
+                );
+                let linux_sym = ep
+                    .linux_sym
+                    .as_deref()
+                    .map_or_else(|| default_sym, |b| String::from_utf8_lossy(b).into_owned());
+                self.proc_by_name.insert(ep.name, id);
+                self.proc_sigs.push(ProcSig {
+                    id,
+                    name: ep.name,
+                    is_export: ep.is_export,
+                    is_raw: true,
+                    params,
+                    ret_ty,
+                    extern_sym: Some(ExternSym {
+                        win_lib: win_lib.clone(),
+                        linux_lib: linux_lib.clone(),
+                        win_sym,
+                        linux_sym,
+                    }),
+                    span: ep.span,
+                });
+            }
+        }
+    }
+
+    pub(super) fn register_consts(&mut self) {
+        for c in &self.ast.consts {
+            if self.const_by_name.contains_key(&c.name) || self.proc_by_name.contains_key(&c.name) {
+                self.error(
+                    "E0202",
+                    c.span,
+                    format!("duplicate constant `{}`", self.interner.resolve(c.name)),
+                );
+                continue;
+            }
+            let ty = self.resolve_type(c.ty);
+            self.require_value_type(ty, c.span, "constant declaration");
+            if let Some(val) = self.eval_const_init(c.init, ty, c.span) {
+                self.const_by_name.insert(c.name, (ty, val));
+            }
+        }
+    }
+
+    fn eval_const_init(&mut self, expr_id: ExprId, ty: TyId, span: Span) -> Option<ConstVal> {
+        let expr = self.ast.expr(expr_id)?.clone();
+        match expr {
+            Expr::IntLit(v) => {
+                if self.types.is_int(ty) {
+                    self.check_const_fits(i128::from(v), ty, span);
+                    self.set_expr_ty(expr_id, ty);
+                    Some(ConstVal::Int(v))
+                } else {
+                    self.error("E0207", span, "integer literal does not match `const` type");
+                    None
+                }
+            }
+            Expr::CharLit(b) => {
+                if self.types.is_int(ty) {
+                    self.set_expr_ty(expr_id, ty);
+                    Some(ConstVal::Int(u64::from(b)))
+                } else {
+                    self.error("E0207", span, "char literal does not match `const` type");
+                    None
+                }
+            }
+            Expr::BoolLit(b) => {
+                if ty == self.types.ty_bool {
+                    self.set_expr_ty(expr_id, ty);
+                    Some(ConstVal::Bool(b))
+                } else {
+                    self.error("E0207", span, "boolean literal does not match `const` type");
+                    None
+                }
+            }
+            Expr::FloatLit(f) => {
+                if self.types.is_float(ty) {
+                    self.set_expr_ty(expr_id, ty);
+                    Some(ConstVal::Float(f))
+                } else {
+                    self.error("E0207", span, "float literal does not match `const` type");
+                    None
+                }
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => match self.ast.expr(operand).cloned()? {
+                Expr::IntLit(v) => {
+                    if self.types.is_signed_int(ty) {
+                        let signed = -i128::from(v);
+                        self.check_const_fits(signed, ty, span);
+                        self.set_expr_ty(expr_id, ty);
+                        let bits = i64::try_from(signed).map_or(0, i64::cast_unsigned);
+                        Some(ConstVal::Int(bits))
+                    } else {
+                        self.error(
+                            "E0207",
+                            span,
+                            "negative integer constant requires signed integer type",
+                        );
+                        None
+                    }
+                }
+                Expr::FloatLit(f) => {
+                    if self.types.is_float(ty) {
+                        self.set_expr_ty(expr_id, ty);
+                        Some(ConstVal::Float(-f))
+                    } else {
+                        self.error("E0207", span, "negative float does not match `const` type");
+                        None
+                    }
+                }
+                _ => {
+                    self.error(
+                        "E0207",
+                        span,
+                        "unsupported non-literal initializer in `const` declaration",
+                    );
+                    None
+                }
+            },
+            _ => {
+                self.error(
+                    "E0207",
+                    span,
+                    "unsupported non-literal initializer in `const` declaration",
+                );
+                None
+            }
+        }
+    }
+
+    fn is_c_abi_safe(&self, ty: TyId, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match self.types.get(ty) {
+            Ty::Error | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Ptr(_) | Ty::Flag(_) => true,
+            Ty::Data(did) => self
+                .types
+                .data(did)
+                .is_some_and(|d| d.fields.iter().all(|f| self.is_c_abi_safe(f.ty, depth + 1))),
+            Ty::Void
+            | Ty::Slice { .. }
+            | Ty::ErrorUnion { .. }
+            | Ty::Array { .. }
+            | Ty::Optional(_) => false,
         }
     }
 
@@ -186,13 +477,10 @@ impl<'a> Sema<'a> {
         let Some(node) = self.ast.ty(id).cloned() else {
             return self.types.ty_error;
         };
-        let span = self.ast.type_span(id).unwrap_or_else(|| {
-            Span::new(
-                billet_span::FileId::from_index(0).unwrap_or_else(|| unreachable!()),
-                0,
-                0,
-            )
-        });
+        let span = self
+            .ast
+            .type_span(id)
+            .unwrap_or_else(|| Span::new(billet_span::FileId::DUMMY, 0, 0));
         match node {
             TypeNode::Named(sym) => self.resolve_named_type(sym, span),
             TypeNode::Ptr(inner) => {

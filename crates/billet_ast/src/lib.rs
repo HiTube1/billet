@@ -33,10 +33,14 @@ define_id!(TypeId);
 
 #[derive(Clone, Debug)]
 pub struct AstModule {
+    pub lib_decl: Option<LibDecl>,
     pub incs: Vec<IncDecl>,
+    pub consts: Vec<ConstDecl>,
     pub datas: Vec<DataDecl>,
     pub flags: Vec<FlagDecl>,
     pub procs: Vec<ProcDecl>,
+    pub externs: Vec<ExternBlock>,
+    pub mod_aliases: Vec<ModAlias>,
     // SoA arenas
     pub exprs: Vec<Expr>,
     pub expr_spans: Vec<Span>,
@@ -52,10 +56,14 @@ impl AstModule {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            lib_decl: None,
             incs: Vec::new(),
+            consts: Vec::new(),
             datas: Vec::new(),
             flags: Vec::new(),
             procs: Vec::new(),
+            externs: Vec::new(),
+            mod_aliases: Vec::new(),
             exprs: Vec::new(),
             expr_spans: Vec::new(),
             stmts: Vec::new(),
@@ -143,8 +151,24 @@ impl Default for AstModule {
 }
 
 #[derive(Clone, Debug)]
-pub struct IncDecl {
+pub struct LibDecl {
     pub path: Vec<SymId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct IncDecl {
+    pub is_use: bool,
+    pub path: Vec<SymId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub is_export: bool,
+    pub name: SymId,
+    pub ty: TypeId,
+    pub init: ExprId,
     pub span: Span,
 }
 
@@ -157,6 +181,7 @@ pub struct FieldDecl {
 
 #[derive(Clone, Debug)]
 pub struct DataDecl {
+    pub is_export: bool,
     pub name: SymId,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -170,6 +195,7 @@ pub struct FlagVariant {
 
 #[derive(Clone, Debug)]
 pub struct FlagDecl {
+    pub is_export: bool,
     pub name: SymId,
     pub variants: Vec<FlagVariant>,
     pub span: Span,
@@ -184,11 +210,40 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub struct ProcDecl {
+    pub is_export: bool,
     pub is_raw: bool,
     pub name: SymId,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeId>,
-    pub body: BlockId,
+    pub body: Option<BlockId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternProcDecl {
+    pub is_export: bool,
+    pub name: SymId,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeId>,
+    pub win_sym: Option<Vec<u8>>,
+    pub linux_sym: Option<Vec<u8>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternBlock {
+    pub abi: Vec<u8>,
+    pub win_lib: Vec<u8>,
+    pub linux_lib: Vec<u8>,
+    pub procs: Vec<ExternProcDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModAlias {
+    pub alias: SymId,
+    pub full_path: String,
+    pub members: Vec<(SymId, SymId)>,
     pub span: Span,
 }
 
@@ -366,6 +421,11 @@ pub enum Expr {
     Index {
         base: ExprId,
         index: ExprId,
+    },
+    Slice {
+        base: ExprId,
+        start: ExprId,
+        end: ExprId,
     },
     Field {
         base: ExprId,

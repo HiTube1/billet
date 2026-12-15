@@ -1,0 +1,16 @@
+lib std.math
+
+export const PI_MILLIS: i64 = 3141
+
+export data Vec2 {
+    x: f64,
+    y: f64,
+}
+
+export proc abs(x: i64) -> i64
+export proc min(a: i64, b: i64) -> i64
+export proc max(a: i64, b: i64) -> i64
+export proc clamp(v: i64, lo: i64, hi: i64) -> i64
+export proc pow_i64(base: i64, exp: u64) -> i64
+export proc gcd(a: i64, b: i64) -> i64
+export proc vec2_dot(a: Vec2, b: Vec2) -> f64

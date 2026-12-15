@@ -1,7 +1,8 @@
 mod driver;
+mod module_loader;
 mod safe_path;
 
-use billet_codegen_x64::Target;
+use billet_codegen_x64::{EmitKind, Target};
 use billet_ir::OptLevel;
 use driver::EmitFlags;
 use safe_path::{
@@ -52,16 +53,20 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn default_out_path(input: &Path, target: Target) -> PathBuf {
+fn default_out_path(input: &Path, target: Target, emit_kind: EmitKind) -> PathBuf {
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("a");
-    let candidate = match target {
-        Target::Win64 => input.with_file_name(format!("{stem}.exe")),
-        Target::LinuxX64 => input.with_file_name(stem),
+    let candidate = match (target, emit_kind) {
+        (Target::Win64, EmitKind::Executable) => input.with_file_name(format!("{stem}.exe")),
+        (Target::Win64, EmitKind::SharedLib) => input.with_file_name(format!("{stem}.dll")),
+        (Target::LinuxX64, EmitKind::Executable) => input.with_file_name(stem),
+        (Target::LinuxX64, EmitKind::SharedLib) => input.with_file_name(format!("lib{stem}.so")),
     };
     if paths_refer_to_same_file(input, &candidate) {
-        let suffix = match target {
-            Target::Win64 => "exe",
-            Target::LinuxX64 => "out",
+        let suffix = match (target, emit_kind) {
+            (Target::Win64, EmitKind::Executable) => "exe",
+            (Target::Win64, EmitKind::SharedLib) => "dll",
+            (Target::LinuxX64, EmitKind::Executable) => "out",
+            (Target::LinuxX64, EmitKind::SharedLib) => "so",
         };
         input.with_file_name(format!("{stem}.{suffix}"))
     } else {
@@ -188,10 +193,10 @@ fn print_usage() {
         "billet {VERSION} — standalone native x86-64 compiler\n\
          \n\
          USAGE:\n\
-         \tbillet check [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-O0|-O2] <file.blt>\n\
-         \tbillet build [--target win64|linux-x64] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
-         \tbillet run [-O0|-O2] <file.blt>\n\
-         \tbillet test <file.blt | dir>\n\
+         \tbillet check [-I <dir>] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-O0|-O2] <file.blt>\n\
+         \tbillet build [-I <dir>] [--target win64|linux-x64] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
+         \tbillet run [-I <dir>] [-O0|-O2] <file.blt> [-- <args...>]\n\
+         \tbillet test [-I <dir>] <file.blt | dir>\n\
          \tbillet --version\n"
     ));
 }
@@ -234,23 +239,38 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let mut emit = EmitFlags::default();
     let mut opt: Option<OptLevel> = None;
     let mut input: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
 
-    for a in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args.get(i).map(String::as_str) else {
+            break;
+        };
         if parse_emit_flag(a, &mut emit)? {
+            i += 1;
             continue;
         }
-        match a.as_str() {
+        match a {
+            "-I" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing directory path after `-I`".into());
+                };
+                include_dirs.push(validate_cli_path(val)?);
+                i += 2;
+            }
             "-O0" => {
                 if opt.is_some() {
                     return Err("duplicate optimization flag".into());
                 }
                 opt = Some(OptLevel::O0);
+                i += 1;
             }
             "-O2" => {
                 if opt.is_some() {
                     return Err("duplicate optimization flag".into());
                 }
                 opt = Some(OptLevel::O2);
+                i += 1;
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}` for `billet check`"));
@@ -260,6 +280,7 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
                     return Err(format!("unexpected extra input file `{raw}`"));
                 }
                 input = Some(validate_cli_path(raw)?);
+                i += 1;
             }
         }
     }
@@ -272,6 +293,8 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         host_target(),
         opt.unwrap_or(OptLevel::O2),
         emit,
+        Some(&path),
+        &include_dirs,
     )?;
     Ok(ExitCode::SUCCESS)
 }
@@ -281,7 +304,9 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut opt: Option<OptLevel> = None;
     let mut output: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
     let mut emit = EmitFlags::default();
+    let mut emit_kind: Option<EmitKind> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -293,6 +318,31 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             continue;
         }
         match a {
+            "-I" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing directory path after `-I`".into());
+                };
+                include_dirs.push(validate_cli_path(val)?);
+                i += 2;
+            }
+            "--emit" => {
+                if emit_kind.is_some() {
+                    return Err("duplicate `--emit` flag".into());
+                }
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing value after `--emit` (expected exe or shared)".into());
+                };
+                emit_kind = Some(match val {
+                    "exe" => EmitKind::Executable,
+                    "shared" => EmitKind::SharedLib,
+                    other => {
+                        return Err(format!(
+                            "unsupported `--emit` value `{other}` (expected exe or shared)"
+                        ))
+                    }
+                });
+                i += 2;
+            }
             "--target" => {
                 if target.is_some() {
                     return Err("duplicate `--target` flag".into());
@@ -351,7 +401,8 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let in_path = input.ok_or_else(|| "missing input `.blt` file".to_owned())?;
     let tgt = target.unwrap_or_else(host_target);
     let opt_level = opt.unwrap_or(OptLevel::O2);
-    let out_path = output.unwrap_or_else(|| default_out_path(&in_path, tgt));
+    let kind = emit_kind.unwrap_or(EmitKind::Executable);
+    let out_path = output.unwrap_or_else(|| default_out_path(&in_path, tgt, kind));
     if paths_refer_to_same_file(&in_path, &out_path) {
         return Err(format!(
             "refusing to overwrite source file `{}` with compiled output",
@@ -359,13 +410,21 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
 
+    let soname = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
     let src = read_source_capped(&in_path)?;
-    let bytes = driver::compile_bytes_with_emit(
+    let bytes = driver::compile_bytes_with_options(
         &in_path.display().to_string(),
         &src,
         tgt,
         opt_level,
         emit,
+        kind,
+        soname,
+        Some(&in_path),
+        &include_dirs,
     )?;
     write_file_atomic(&out_path, &bytes)?;
     Ok(ExitCode::SUCCESS)
@@ -374,19 +433,40 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut opt: Option<OptLevel> = None;
     let mut input: Option<PathBuf> = None;
-    for a in args {
-        match a.as_str() {
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut prog_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match a {
+            "--" => {
+                if let Some(rest) = args.get(i + 1..) {
+                    prog_args.extend(rest.iter().cloned());
+                }
+                break;
+            }
+            "-I" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing directory path after `-I`".into());
+                };
+                include_dirs.push(validate_cli_path(val)?);
+                i += 2;
+            }
             "-O0" => {
                 if opt.is_some() {
                     return Err("duplicate optimization flag".into());
                 }
                 opt = Some(OptLevel::O0);
+                i += 1;
             }
             "-O2" => {
                 if opt.is_some() {
                     return Err("duplicate optimization flag".into());
                 }
                 opt = Some(OptLevel::O2);
+                i += 1;
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}` for `billet run`"));
@@ -396,6 +476,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                     return Err(format!("unexpected extra input `{raw}`"));
                 }
                 input = Some(validate_cli_path(raw)?);
+                i += 1;
             }
         }
     }
@@ -403,12 +484,20 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let tgt = host_target();
     let opt_level = opt.unwrap_or(OptLevel::O2);
     let src = read_source_capped(&in_path)?;
-    let bytes = driver::compile_bytes(&in_path.display().to_string(), &src, tgt, opt_level)?;
+    let bytes = driver::compile_bytes(
+        &in_path.display().to_string(),
+        &src,
+        tgt,
+        opt_level,
+        Some(&in_path),
+        &include_dirs,
+    )?;
 
     let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
     let tmp_guard = TempFileGuard(write_unique_temp_exe("billet_run", ext, &bytes)?);
 
     let status = Command::new(&tmp_guard.0)
+        .args(&prog_args)
         .status()
         .map_err(|e| format!("failed to execute compiled binary: {e}"))?;
     drop(tmp_guard);
@@ -440,16 +529,34 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
 }
 
 fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
-    if args.len() != 1 {
-        return Err("`billet test` expects a single `.blt` file or directory".into());
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut target_arg: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match a {
+            "-I" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing directory path after `-I`".into());
+                };
+                include_dirs.push(validate_cli_path(val)?);
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `billet test`"));
+            }
+            raw => {
+                if target_arg.is_some() {
+                    return Err("`billet test` expects a single `.blt` file or directory".into());
+                }
+                target_arg = Some(validate_cli_path(raw)?);
+                i += 1;
+            }
+        }
     }
-    let Some(raw) = args.first() else {
-        return Err("missing test path".into());
-    };
-    if raw.starts_with('-') {
-        return Err(format!("unknown flag `{raw}` for `billet test`"));
-    }
-    let path = validate_cli_path(raw)?;
+    let path = target_arg.ok_or_else(|| "missing test path".to_owned())?;
     let root_meta = fs::symlink_metadata(&path)
         .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
     if is_symlink_or_reparse(&root_meta) {
@@ -487,7 +594,14 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
     let mut failed = 0usize;
     for file in &files {
         let src = read_source_capped(file)?;
-        match driver::compile_bytes(&file.display().to_string(), &src, tgt, OptLevel::O2) {
+        match driver::compile_bytes(
+            &file.display().to_string(),
+            &src,
+            tgt,
+            OptLevel::O2,
+            Some(file),
+            &include_dirs,
+        ) {
             Ok(bytes) => {
                 let ext = if tgt == Target::Win64 { "exe" } else { "bin" };
                 let tmp_guard = TempFileGuard(write_unique_temp_exe("billet_test", ext, &bytes)?);

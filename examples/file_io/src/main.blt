@@ -1,0 +1,20 @@
+use std.fs
+use std.io
+
+proc main() : i32 {
+    val msg: byte[] = "Hello from Billet v0.2.0 native file I/O!\n"
+    val written: u64 = fs.write_all("billet_demo.txt", msg) catch e {
+        io.eprintln("write failed")
+        ret 1
+    }
+    var buf: byte[256] = zero
+    val n: u64 = fs.read_all("billet_demo.txt", buf) catch e {
+        io.eprintln("read failed")
+        ret 2
+    }
+    if written != n {
+        ret 3
+    }
+    io.print(buf[0..n])
+    ret 0
+}

@@ -1,13 +1,19 @@
-use crate::abi::{load_vreg, pass_gpr_args, pass_typed_call_args, recv_ret_value, store_vreg};
+use crate::abi::{
+    load_vreg, pass_gpr_args, pass_typed_call_args, pass_typed_call_args_modes, recv_ret_value,
+    store_vreg,
+};
 use crate::encode::{CondCode, Encoder, Reg};
 use crate::regalloc::RegAllocResult;
 use crate::runtime::push_reloc;
 use crate::{Reloc, RelocKind, Target};
-use billet_ir::{FloatCastKind, IrBinOp, IrFunc, IrInst, IrOp, IrUnaryOp, RodataId, SysCallKind};
+use billet_ir::{
+    FloatCastKind, IrBinOp, IrExternFunc, IrFunc, IrInst, IrOp, IrUnaryOp, RodataId, SysCallKind,
+};
 
 pub(crate) struct InstCtx<'a> {
     pub func: &'a IrFunc,
     pub all_funcs: &'a [IrFunc],
+    pub extern_funcs: &'a [IrExternFunc],
     pub rodata_offsets: &'a [u32],
     pub rodata_lens: &'a [u32],
     pub slot_offsets: &'a [i32],
@@ -246,21 +252,50 @@ pub(crate) fn emit_inst(
             let args = ctx.func.args_slice(args_start, args_len);
             let idx = usize::try_from(proc_idx)
                 .map_err(|_| format!("invalid callee proc index {proc_idx}"))?;
-            let callee = ctx
-                .all_funcs
-                .get(idx)
-                .ok_or_else(|| format!("missing callee proc {proc_idx}"))?;
-            pass_typed_call_args(enc, alloc, args, &callee.params, ctx.target)?;
-            let p = enc.call_rel32();
-            push_reloc(
-                relocs,
-                p,
-                RelocKind::TextRel32 {
-                    target_sym: callee.name.clone(),
-                },
-            )?;
-            if let Some(d) = inst.dst {
-                recv_ret_value(enc, alloc, d, callee.ret_mode);
+            if let Some(callee) = ctx.all_funcs.get(idx) {
+                pass_typed_call_args(enc, alloc, args, &callee.params, ctx.target)?;
+                let p = enc.call_rel32();
+                push_reloc(
+                    relocs,
+                    p,
+                    RelocKind::TextRel32 {
+                        target_sym: callee.name.clone(),
+                    },
+                )?;
+                if let Some(d) = inst.dst {
+                    recv_ret_value(enc, alloc, d, callee.ret_mode);
+                }
+            } else if let Some(ext) = ctx.extern_funcs.iter().find(|e| e.id.index() == idx) {
+                pass_typed_call_args_modes(enc, alloc, args, &ext.param_modes, ctx.target)?;
+                match ctx.target {
+                    Target::Win64 => {
+                        let p = enc.call_rip_rel32();
+                        push_reloc(
+                            relocs,
+                            p,
+                            RelocKind::Win64ImportRipRel32 {
+                                dll: ext.win_lib.clone(),
+                                func: ext.win_sym.clone(),
+                            },
+                        )?;
+                    }
+                    Target::LinuxX64 => {
+                        let p = enc.call_rel32();
+                        push_reloc(
+                            relocs,
+                            p,
+                            RelocKind::LinuxPltRel32 {
+                                lib: ext.linux_lib.clone(),
+                                func: ext.linux_sym.clone(),
+                            },
+                        )?;
+                    }
+                }
+                if let Some(d) = inst.dst {
+                    recv_ret_value(enc, alloc, d, ext.ret_mode);
+                }
+            } else {
+                return Err(format!("missing callee proc {proc_idx}"));
             }
         }
         IrOp::SysCall {
@@ -714,6 +749,51 @@ fn emit_syscall(
         SysCallKind::OsExit => {
             pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
             "__billet_os_exit"
+        }
+        SysCallKind::FsOpenRead => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_open_read"
+        }
+        SysCallKind::FsOpenWrite => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_open_write"
+        }
+        SysCallKind::FsRead => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_read"
+        }
+        SysCallKind::FsWrite => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_write"
+        }
+        SysCallKind::FsClose => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_close"
+        }
+        SysCallKind::FsExists => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_exists"
+        }
+        SysCallKind::FsRemove => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_remove"
+        }
+        SysCallKind::FsMkdir => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_fs_mkdir"
+        }
+        SysCallKind::OsArgsCount => "__billet_os_args_count",
+        SysCallKind::OsArg => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_os_arg"
+        }
+        SysCallKind::OsEnv => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_os_env"
+        }
+        SysCallKind::OsCwd => {
+            pass_gpr_args(enc, ctx.alloc, args, ctx.target)?;
+            "__billet_os_cwd"
         }
     };
     let p = enc.call_rel32();

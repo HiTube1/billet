@@ -1,10 +1,12 @@
-use crate::abi::{count_stack_args, emit_ret_value, load_incoming_params, load_vreg};
+use crate::abi::{
+    count_stack_args, count_stack_args_modes, emit_ret_value, load_incoming_params, load_vreg,
+};
 use crate::encode::{CondCode, Encoder, Reg};
 use crate::inst::{emit_inst, emit_trap_call, InstCtx};
 use crate::regalloc::{allocate_regs, Location, RegAllocResult};
 use crate::runtime::{checked_prolog_off, push_reloc, sym_pos};
 use crate::{Reloc, RelocKind, Target, UnwindOp, UnwindRecord};
-use billet_ir::{BlockId, IrFunc, IrOp, Terminator, VReg};
+use billet_ir::{BlockId, IrExternFunc, IrFunc, IrOp, Terminator, VReg};
 use billet_sema::ty::align_up;
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) fn compile_func(
     func: &IrFunc,
     all_funcs: &[IrFunc],
+    extern_funcs: &[IrExternFunc],
     rodata_offsets: &[u32],
     rodata_lens: &[u32],
     target: Target,
@@ -44,8 +47,14 @@ pub(crate) fn compile_func(
         for inst in &bb.insts {
             match inst.op {
                 IrOp::Call { proc_idx, .. } => {
-                    if let Some(callee) = all_funcs.get(proc_idx as usize) {
+                    let pidx = proc_idx as usize;
+                    if let Some(callee) = all_funcs.get(pidx) {
                         let extra = count_stack_args(target, &callee.params);
+                        if extra > max_stack_args {
+                            max_stack_args = extra;
+                        }
+                    } else if let Some(ext) = extern_funcs.iter().find(|e| e.id.index() == pidx) {
+                        let extra = count_stack_args_modes(target, &ext.param_modes);
                         if extra > max_stack_args {
                             max_stack_args = extra;
                         }
@@ -167,6 +176,7 @@ pub(crate) fn compile_func(
     let inst_ctx = InstCtx {
         func,
         all_funcs,
+        extern_funcs,
         rodata_offsets,
         rodata_lens,
         slot_offsets: &slot_offsets,

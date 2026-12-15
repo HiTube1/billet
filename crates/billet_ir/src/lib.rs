@@ -134,6 +134,18 @@ pub enum SysCallKind {
     MemCopyDyn,
     MemEqDyn,
     OsExit,
+    FsOpenRead,
+    FsOpenWrite,
+    FsRead,
+    FsWrite,
+    FsClose,
+    FsExists,
+    FsRemove,
+    FsMkdir,
+    OsArgsCount,
+    OsArg,
+    OsEnv,
+    OsCwd,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -288,6 +300,7 @@ pub struct IrParam {
 pub struct IrFunc {
     pub id: ProcId,
     pub name: String,
+    pub is_export: bool,
     pub params: Vec<IrParam>,
     pub has_sret: bool,
     pub ret_mode: PassMode,
@@ -295,6 +308,19 @@ pub struct IrFunc {
     pub blocks: Vec<IrBlock>,
     pub call_args: Vec<VReg>,
     pub next_vreg: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrExternFunc {
+    pub id: ProcId,
+    pub name: String,
+    pub win_lib: String,
+    pub linux_lib: String,
+    pub win_sym: String,
+    pub linux_sym: String,
+    pub param_modes: Vec<PassMode>,
+    pub has_sret: bool,
+    pub ret_mode: PassMode,
 }
 
 impl IrFunc {
@@ -311,6 +337,7 @@ impl IrFunc {
 #[derive(Clone, Debug)]
 pub struct IrModule {
     pub funcs: Vec<IrFunc>,
+    pub extern_funcs: Vec<IrExternFunc>,
     pub rodata: Vec<Vec<u8>>,
     pub entry_proc: Option<ProcId>,
 }
@@ -410,6 +437,7 @@ proc main() : i32 {
             funcs: vec![IrFunc {
                 id: pid,
                 name: "bad".into(),
+                is_export: false,
                 params: vec![IrParam {
                     vreg: v1,
                     mode: PassMode::DirectReg {
@@ -438,6 +466,7 @@ proc main() : i32 {
                 call_args: vec![],
                 next_vreg: 1,
             }],
+            extern_funcs: vec![],
             rodata: vec![],
             entry_proc: Some(pid),
         };

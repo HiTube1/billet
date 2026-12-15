@@ -1,0 +1,9 @@
+Package: billet
+Version: 0.2.0
+Section: devel
+Priority: optional
+Architecture: amd64
+Maintainer: HiTube1 <https://github.com/HiTube1/billet>
+Description: Billet systems programming language compiler, bltL stdlib, and Anvil package manager
+ Zero-dependency, memory-safe-by-default systems programming language compiling
+ directly to native x86-64 ELF64/PE32+ binaries and shared libraries.

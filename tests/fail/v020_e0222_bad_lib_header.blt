@@ -1,0 +1,6 @@
+// expect-error: E0222
+use v020_bad_header
+
+proc main() : i32 {
+    ret 0
+}

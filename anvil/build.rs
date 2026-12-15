@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_rc_exe(arch_dir: &str) -> Option<PathBuf> {
+fn find_rc_exe() -> Option<PathBuf> {
     if let Ok(path_var) = env::var("PATH") {
         for dir in env::split_paths(&path_var) {
             let cand = dir.join("rc.exe");
@@ -14,6 +14,8 @@ fn find_rc_exe(arch_dir: &str) -> Option<PathBuf> {
             }
         }
     }
+    // Always run the HOST x64 (or x86) rc.exe — `.res` files are target-arch-independent
+    // and arm64\rc.exe cannot execute on an x86_64 build host.
     let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = fs::read_dir(kits_root) {
         let mut versions: Vec<PathBuf> = entries
@@ -23,13 +25,11 @@ fn find_rc_exe(arch_dir: &str) -> Option<PathBuf> {
             .collect();
         versions.sort();
         for dir in versions.into_iter().rev() {
-            let cand = dir.join(arch_dir).join("rc.exe");
-            if cand.is_file() {
-                return Some(cand);
-            }
-            let fallback = dir.join("x64").join("rc.exe");
-            if fallback.is_file() {
-                return Some(fallback);
+            for host_arch in ["x64", "x86"] {
+                let cand = dir.join(host_arch).join("rc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -61,12 +61,7 @@ fn main() {
         return;
     }
 
-    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86") => "x86",
-        Ok("aarch64") => "arm64",
-        _ => "x64",
-    };
-    let Some(rc_exe) = find_rc_exe(arch_dir) else {
+    let Some(rc_exe) = find_rc_exe() else {
         println!("cargo:warning=rc.exe not found; anvil.exe icon resource skipped");
         return;
     };

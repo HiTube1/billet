@@ -153,8 +153,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           dotnet tool update --global wix --version 5.*
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          wix --version
-          wix extension add -g WixToolset.UI.wixext
+          $wixVer = ((& wix --version) -split '\+')[0].Trim()
+          Write-Host "Installed WiX version: $wixVer"
+          wix extension add -g "WixToolset.UI.wixext/$wixVer"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix extension list -g
 
       - name: Build Windows release binaries (x86_64, x86, arm64) with embedded .ico

@@ -15,7 +15,7 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/HiTube1/billet" />
 
     <!-- Interactive WiX v5 FeatureTree UI with custom branding & install directory browser -->
-    <ui:WixUI Id="WixUI_FeatureTree" InstallDirectory="INSTALLFOLDER" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
     <WixVariable Id="WixUIBannerBmp" Value="packaging\windows\icons\wix_banner.bmp" />
     <WixVariable Id="WixUIDialogBmp" Value="packaging\windows\icons\wix_dialog.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="packaging\windows\license.rtf" />
@@ -26,7 +26,7 @@
     <CustomAction
       Id="LaunchDevPrompt"
       Directory="INSTALLFOLDER"
-      ExeCommand='[SystemFolder]cmd.exe /k "title Billet 0.2.0.98 &amp;&amp; "[BinDir]billet.exe" --version &amp;&amp; "[BinDir]anvil.exe" --version"'
+      ExeCommand='[SystemFolder]cmd.exe /k "title Billet 0.2.0.98 &amp;&amp; billet --version &amp;&amp; anvil --version"'
       Execute="immediate"
       Impersonate="yes"
       Return="asyncNoWait" />
@@ -62,7 +62,8 @@
       Title="Billet Compiler, Anvil &amp; Standard Libraries"
       Description="Core billet.exe compiler, anvil.exe package manager, bltL standard/system libraries, and runtime DLL."
       Level="1"
-      Absent="disallow">
+      Absent="disallow"
+      ConfigurableDirectory="INSTALLFOLDER">
       <ComponentGroupRef Id="BilletCoreComponents" />
       <ComponentGroupRef Id="BilletLibComponents" />
       <ComponentGroupRef Id="BilletIconComponents" />

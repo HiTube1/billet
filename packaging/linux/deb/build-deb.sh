@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.2.1}"
+VERSION="${1:-0.2.2}"
 STAGE_SRC="${2:-dist/linux-stage}"
 OUT_DEB="${3:-dist/billet_${VERSION}_amd64.deb}"
 DEB_ARCH="${4:-amd64}"
@@ -40,6 +40,8 @@ if [[ "$DEB_ARCH" == "amd64" ]]; then
     mkdir -p "${PKG_ROOT}/etc/ld.so.conf.d"
     printf '/usr/lib/billet/lib/runtime\n' > "${PKG_ROOT}/etc/ld.so.conf.d/billet.conf"
     chmod 0644 "${PKG_ROOT}/etc/ld.so.conf.d/billet.conf"
+    printf '/etc/ld.so.conf.d/billet.conf\n' > "${PKG_ROOT}/DEBIAN/conffiles"
+    chmod 0644 "${PKG_ROOT}/DEBIAN/conffiles"
 else
     rm -f "${PKG_ROOT}/usr/lib/billet/lib/runtime/libbillet_rt.so"
 fi

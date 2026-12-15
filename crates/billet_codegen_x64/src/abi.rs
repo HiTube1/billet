@@ -147,6 +147,25 @@ pub(crate) fn load_incoming_params(
     Ok(())
 }
 
+fn normalize_pass_mode_reg(enc: &mut Encoder, reg: Reg, mode: PassMode) {
+    if let PassMode::DirectReg {
+        width,
+        signed,
+        is_float: false,
+    } = mode
+    {
+        match (width, signed) {
+            (1, false) => enc.movzx_r64_r8(reg, reg),
+            (1, true) => enc.movsx_r64_r8(reg, reg),
+            (2, false) => enc.movzx_r64_r16(reg, reg),
+            (2, true) => enc.movsx_r64_r16(reg, reg),
+            (4, false) => enc.mov_r32_r32(reg, reg),
+            (4, true) => enc.movsxd_r64_r32(reg, reg),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn pass_typed_call_args_modes(
     enc: &mut Encoder,
     alloc: &RegAllocResult,
@@ -155,7 +174,7 @@ pub(crate) fn pass_typed_call_args_modes(
     target: Target,
 ) -> Result<(), String> {
     let locs = assign_arg_locs_modes(target, modes);
-    for (&v, &loc) in args.iter().zip(locs.iter()) {
+    for ((&v, &mode), &loc) in args.iter().zip(modes.iter()).zip(locs.iter()) {
         if let ArgLoc::Stack(stack_idx) = loc {
             let idx_u64 = u64::try_from(stack_idx)
                 .map_err(|_| "outgoing stack arg index overflow".to_owned())?;
@@ -166,12 +185,16 @@ pub(crate) fn pass_typed_call_args_modes(
             let disp = i32::try_from(disp_u64)
                 .map_err(|_| "outgoing stack arg disp overflow".to_owned())?;
             load_vreg(enc, alloc, v, Reg::Rax);
+            normalize_pass_mode_reg(enc, Reg::Rax, mode);
             enc.mov_mem_r64(Reg::Rsp, disp, Reg::Rax);
         }
     }
-    for (&v, &loc) in args.iter().zip(locs.iter()) {
+    for ((&v, &mode), &loc) in args.iter().zip(modes.iter()).zip(locs.iter()) {
         match loc {
-            ArgLoc::Gpr(reg) => load_vreg(enc, alloc, v, reg),
+            ArgLoc::Gpr(reg) => {
+                load_vreg(enc, alloc, v, reg);
+                normalize_pass_mode_reg(enc, reg, mode);
+            }
             ArgLoc::Xmm { xmm, width } => {
                 load_vreg(enc, alloc, v, Reg::Rax);
                 if width == 4 {

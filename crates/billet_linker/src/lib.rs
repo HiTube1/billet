@@ -11,6 +11,7 @@ pub enum LinkError {
     UnsupportedReloc(String),
     TargetMismatch,
     ImageOverflow,
+    InvalidSymbolName(String),
 }
 
 impl fmt::Display for LinkError {
@@ -21,8 +22,18 @@ impl fmt::Display for LinkError {
             Self::UnsupportedReloc(s) => write!(f, "unsupported relocation: {s}"),
             Self::TargetMismatch => write!(f, "object target does not match linker format"),
             Self::ImageOverflow => write!(f, "binary image size overflow"),
+            Self::InvalidSymbolName(s) => write!(f, "invalid symbol or library name: {s}"),
         }
     }
+}
+
+pub(crate) fn validate_c_string_name(name: &str, kind: &str) -> Result<(), LinkError> {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return Err(LinkError::InvalidSymbolName(format!(
+            "{kind} name is empty or contains embedded NUL byte"
+        )));
+    }
+    Ok(())
 }
 
 pub fn link(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {

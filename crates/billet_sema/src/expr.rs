@@ -690,7 +690,14 @@ impl<'a> Sema<'a> {
                     return target_ty;
                 }
                 if let Some(&arg) = args.first() {
-                    let src_ty = self.check_expr(arg, None);
+                    let expected = if matches!(self.ast.expr(arg), Some(Expr::IntLit(_)))
+                        && self.types.is_int(target_ty)
+                    {
+                        Some(target_ty)
+                    } else {
+                        None
+                    };
+                    let src_ty = self.check_expr(arg, expected);
                     if src_ty != self.types.ty_error && target_ty != self.types.ty_error {
                         let src_is_ptr = self.types.is_ptr(src_ty);
                         let dst_is_ptr = self.types.is_ptr(target_ty);

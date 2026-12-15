@@ -17,7 +17,7 @@
     <img src="https://github.com/HiTube1/billet/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://github.com/HiTube1/billet/releases">
-    <img src="https://img.shields.io/github/v/release/HiTube1/billet?include_prereleases&label=release&color=E85D04" alt="Release" />
+    <img src="https://img.shields.io/github/v/release/HiTube1/billet?label=stable&color=E85D04" alt="Latest Stable Release" />
   </a>
   <a href="Cargo.toml">
     <img src="https://img.shields.io/badge/Rust-std--only%20%7C%20zero%20deps-000000?logo=rust&logoColor=white" alt="Pure Rust Zero Dependencies" />
@@ -28,8 +28,8 @@
 </p>
 
 > [!TIP]
-> **Latest Stable Release: [`v0.2.1`](https://github.com/HiTube1/billet/releases/tag/v0.2.1)**
-> Audited, hardened stable release with 33 security/compiler/packaging fixes, 31 automated verification algorithms, native `bltL` library interfaces, `Anvil` package manager (`anvil.spec`/`anvil.seal`), interactive Windows `.msi` & Linux `install.sh` installers, and multi-architecture (`x86_64`, `x86`, `arm64`) binaries.
+> **Latest Verified Stable Release: [`v0.2.2`](https://github.com/HiTube1/billet/releases/tag/v0.2.2)**
+> Audited cleanroom release fixing all 32 findings from `v0.2.1` and verified by 51 automated `xtask` gates (`cargo xtask verify-all`). Earlier pre-releases `v0.2.0.98` and `v0.2.1` are marked **`[UNSTABLE]`** and superseded by `v0.2.2`.
 
 **Billet** is a cleanroom, zero-dependency, memory-safe x86-64 systems programming language built entirely in `#![forbid(unsafe_code)]` Rust (`std`-only, zero `crates.io` dependencies). It compiles directly to native Windows PE32+ (`.exe`, `.dll`) and Linux ELF64 (static/dynamic executables and `.so` shared libraries) without LLVM, GCC, or external linkers.
 

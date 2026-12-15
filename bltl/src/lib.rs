@@ -81,15 +81,19 @@ impl ModuleLoader {
             }
         }
 
-        // 3. SDK standard library `<sdk_root>/lib/std/`
+        // 3. SDK standard library `<sdk_root>/lib/std/` and runtime `<sdk_root>/lib/runtime/`
         if let Ok(home) = env::var("BILLET_HOME") {
             let p = PathBuf::from(&home).join("lib").join("std");
             if p.is_dir() {
                 std_dirs.push(p);
             }
-            let p_lib = PathBuf::from(home).join("lib");
+            let p_lib = PathBuf::from(&home).join("lib");
             if p_lib.is_dir() {
-                search_dirs.push(p_lib);
+                search_dirs.push(p_lib.clone());
+                let p_rt = p_lib.join("runtime");
+                if p_rt.is_dir() {
+                    search_dirs.push(p_rt);
+                }
             }
         }
         if let Ok(exe) = env::current_exe() {
@@ -108,6 +112,10 @@ impl ModuleLoader {
                             let std_sub = canon_lib.join("std");
                             if std_sub.is_dir() && !std_dirs.contains(&std_sub) {
                                 std_dirs.push(std_sub);
+                            }
+                            let rt_sub = canon_lib.join("runtime");
+                            if rt_sub.is_dir() && !search_dirs.contains(&rt_sub) {
+                                search_dirs.push(rt_sub);
                             }
                         }
                     }
@@ -212,9 +220,25 @@ impl ModuleLoader {
         // Rewrite root's own `use` alias member accesses (`alias.member` -> `mangled_ident`)
         // BEFORE merging dependencies so root aliases never collide with `inc sys.*` inside `lib/sys/*`.
         let mut root_mod_aliases: BTreeMap<SymId, BTreeMap<SymId, SymId>> = BTreeMap::new();
-        for (path_syms, _) in &root_uses {
+        let mut root_alias_owners: BTreeMap<SymId, String> = BTreeMap::new();
+        for (path_syms, use_span) in &root_uses {
             let full_path = join_syms(path_syms, interner);
             if let Some(info) = self.loaded.get(&full_path) {
+                if let Some(prev_path) = root_alias_owners.get(&info.alias) {
+                    if prev_path != &full_path {
+                        diags.push(Diagnostic::error(
+                            "E0220",
+                            *use_span,
+                            format!(
+                                "conflicting `use` alias `{}`: imported from both `{prev_path}` and `{full_path}`",
+                                interner.resolve(info.alias)
+                            ),
+                        ));
+                        continue;
+                    }
+                } else {
+                    root_alias_owners.insert(info.alias, full_path.clone());
+                }
                 let entry = root_mod_aliases.entry(info.alias).or_default();
                 for &(short, mangled) in &info.members {
                     entry.insert(short, mangled);
@@ -464,7 +488,7 @@ impl ModuleLoader {
         }
 
         // Build export metadata
-        let prefix = format!("{}__", full_path.replace('.', "__"));
+        let prefix = mangle_module_prefix(full_path);
         let alias_str = full_path.rsplit('.').next().unwrap_or(full_path);
         let Some(alias_sym) = interner.intern(alias_str) else {
             self.state.insert(full_path.to_owned(), VisitState::Visited);
@@ -637,6 +661,17 @@ fn join_syms(syms: &[SymId], interner: &StringInterner) -> String {
     parts.join(".")
 }
 
+fn mangle_module_prefix(full_path: &str) -> String {
+    let mut out = String::from("_B");
+    for seg in full_path.split('.') {
+        out.push('_');
+        out.push_str(&seg.len().to_string());
+        out.push_str(seg);
+    }
+    out.push_str("__");
+    out
+}
+
 fn intern_mangled(prefix: &str, sym: SymId, interner: &mut StringInterner) -> Option<SymId> {
     let name = format!("{prefix}{}", interner.resolve(sym));
     interner.intern(&name)
@@ -787,7 +822,7 @@ fn combine_bltl_and_blt(bltl: &mut AstModule, blt: &AstModule) {
         sym_map: HashMap::new(),
         type_map: HashMap::new(),
         mod_aliases: HashMap::new(),
-        local_bindings: HashSet::new(),
+        scopes: ScopeStack::new(),
     };
     let existing_consts: HashSet<SymId> = cloner.dst.consts.iter().map(|c| c.name).collect();
     let existing_datas: HashSet<SymId> = cloner.dst.datas.iter().map(|d| d.name).collect();
@@ -917,7 +952,7 @@ fn merge_dep_into_root(
         sym_map,
         type_map,
         mod_aliases: dep_mod_aliases,
-        local_bindings: HashSet::new(),
+        scopes: ScopeStack::new(),
     };
 
     for c in &dep.consts {
@@ -1213,17 +1248,53 @@ fn rewrite_type_refs_in_expr(
     }
 }
 
+/// Lexical scope stack for accurate shadowing during `bltl` AST cloning and alias rewriting.
+struct ScopeStack {
+    frames: Vec<BTreeSet<SymId>>,
+}
+
+impl ScopeStack {
+    fn new() -> Self {
+        Self { frames: Vec::new() }
+    }
+
+    fn push(&mut self) {
+        self.frames.push(BTreeSet::new());
+    }
+
+    fn pop(&mut self) {
+        let _ = self.frames.pop();
+    }
+
+    fn bind(&mut self, sym: SymId) {
+        if let Some(top) = self.frames.last_mut() {
+            top.insert(sym);
+        } else {
+            let mut s = BTreeSet::new();
+            s.insert(sym);
+            self.frames.push(s);
+        }
+    }
+
+    fn contains(&self, sym: SymId) -> bool {
+        self.frames.iter().rev().any(|f| f.contains(&sym))
+    }
+}
+
 struct AstCloner<'a, 'b> {
     src: &'a AstModule,
     dst: &'b mut AstModule,
     sym_map: HashMap<SymId, SymId>,
     type_map: HashMap<SymId, SymId>,
     mod_aliases: HashMap<SymId, HashMap<SymId, SymId>>,
-    local_bindings: HashSet<SymId>,
+    scopes: ScopeStack,
 }
 
 impl<'a, 'b> AstCloner<'a, 'b> {
     fn map_sym(&self, sym: SymId) -> SymId {
+        if self.scopes.contains(sym) {
+            return sym;
+        }
         self.sym_map.get(&sym).copied().unwrap_or(sym)
     }
 
@@ -1294,15 +1365,15 @@ impl<'a, 'b> AstCloner<'a, 'b> {
             Some(rt) => Some(self.clone_type(rt)?),
             None => None,
         };
-        let prev_locals = self.local_bindings.clone();
+        self.scopes.push();
         for pm in &p.params {
-            self.local_bindings.insert(pm.name);
+            self.scopes.bind(pm.name);
         }
         let body = match p.body {
             Some(b) => Some(self.clone_block(b)?),
             None => None,
         };
-        self.local_bindings = prev_locals;
+        self.scopes.pop();
         Some(ProcDecl {
             is_export: p.is_export,
             is_raw: p.is_raw,
@@ -1351,10 +1422,17 @@ impl<'a, 'b> AstCloner<'a, 'b> {
     fn clone_block(&mut self, id: BlockId) -> Option<BlockId> {
         let blk = self.src.block(id)?.clone();
         let span = self.src.block_span(id)?;
+        self.scopes.push();
         let mut stmts = Vec::with_capacity(blk.stmts.len());
         for sid in blk.stmts {
-            stmts.push(self.clone_stmt(sid)?);
+            let cloned = self.clone_stmt(sid);
+            let Some(csid) = cloned else {
+                self.scopes.pop();
+                return None;
+            };
+            stmts.push(csid);
         }
+        self.scopes.pop();
         self.dst.alloc_block(Block { stmts }, span)
     }
 
@@ -1396,22 +1474,24 @@ impl<'a, 'b> AstCloner<'a, 'b> {
         let stmt = self.src.stmt(id)?.clone();
         let span = self.src.stmt_span(id)?;
         let mapped = match stmt {
-            Stmt::Val { name, ty, init } => Stmt::Val {
-                name,
-                ty: match ty {
+            Stmt::Val { name, ty, init } => {
+                let ty = match ty {
                     Some(t) => Some(self.clone_type(t)?),
                     None => None,
-                },
-                init: self.clone_expr(init)?,
-            },
-            Stmt::Var { name, ty, init } => Stmt::Var {
-                name,
-                ty: match ty {
+                };
+                let init = self.clone_expr(init)?;
+                self.scopes.bind(name);
+                Stmt::Val { name, ty, init }
+            }
+            Stmt::Var { name, ty, init } => {
+                let ty = match ty {
                     Some(t) => Some(self.clone_type(t)?),
                     None => None,
-                },
-                init: self.clone_expr(init)?,
-            },
+                };
+                let init = self.clone_expr(init)?;
+                self.scopes.bind(name);
+                Stmt::Var { name, ty, init }
+            }
             Stmt::If {
                 cond,
                 then_blk,
@@ -1425,16 +1505,26 @@ impl<'a, 'b> AstCloner<'a, 'b> {
                     None => None,
                 },
             },
-            Stmt::Rep { kind, body } => Stmt::Rep {
-                kind: match kind {
-                    RepKind::Forever => RepKind::Forever,
-                    RepKind::Cond(c) => RepKind::Cond(self.clone_expr(c)?),
-                    RepKind::ForIn { binding, iter } => RepKind::ForIn {
-                        binding,
-                        iter: self.clone_expr(iter)?,
-                    },
+            Stmt::Rep { kind, body } => match kind {
+                RepKind::Forever => Stmt::Rep {
+                    kind: RepKind::Forever,
+                    body: self.clone_block(body)?,
                 },
-                body: self.clone_block(body)?,
+                RepKind::Cond(c) => Stmt::Rep {
+                    kind: RepKind::Cond(self.clone_expr(c)?),
+                    body: self.clone_block(body)?,
+                },
+                RepKind::ForIn { binding, iter } => {
+                    let iter = self.clone_expr(iter)?;
+                    self.scopes.push();
+                    self.scopes.bind(binding);
+                    let body = self.clone_block(body);
+                    self.scopes.pop();
+                    Stmt::Rep {
+                        kind: RepKind::ForIn { binding, iter },
+                        body: body?,
+                    }
+                }
             },
             Stmt::Cmp { scrutinee, arms } => Stmt::Cmp {
                 scrutinee: self.clone_expr(scrutinee)?,
@@ -1449,10 +1539,13 @@ impl<'a, 'b> AstCloner<'a, 'b> {
                 AtRetBody::Expr(e) => AtRetBody::Expr(self.clone_expr(e)?),
             }),
             Stmt::Trap(e) => Stmt::Trap(self.clone_expr(e)?),
-            Stmt::Zone { name, body } => Stmt::Zone {
-                name,
-                body: self.clone_block(body)?,
-            },
+            Stmt::Zone { name, body } => {
+                self.scopes.push();
+                self.scopes.bind(name);
+                let body = self.clone_block(body);
+                self.scopes.pop();
+                Stmt::Zone { name, body: body? }
+            }
             Stmt::Raw(b) => Stmt::Raw(self.clone_block(b)?),
             Stmt::Break => Stmt::Break,
             Stmt::Continue => Stmt::Continue,
@@ -1505,7 +1598,7 @@ impl<'a, 'b> AstCloner<'a, 'b> {
             },
             Expr::Field { base, field } => {
                 if let Some(Expr::Ident(alias_sym)) = self.src.expr(base) {
-                    if !self.local_bindings.contains(alias_sym) {
+                    if !self.scopes.contains(*alias_sym) {
                         if let Some(member_map) = self.mod_aliases.get(alias_sym) {
                             if let Some(&mangled) = member_map.get(&field) {
                                 return self.dst.alloc_expr(Expr::Ident(mangled), span);
@@ -1539,11 +1632,18 @@ impl<'a, 'b> AstCloner<'a, 'b> {
                 expr,
                 err_binding,
                 handler,
-            } => Expr::Catch {
-                expr: self.clone_expr(expr)?,
-                err_binding,
-                handler: self.clone_block(handler)?,
-            },
+            } => {
+                let expr = self.clone_expr(expr)?;
+                self.scopes.push();
+                self.scopes.bind(err_binding);
+                let handler = self.clone_block(handler);
+                self.scopes.pop();
+                Expr::Catch {
+                    expr,
+                    err_binding,
+                    handler: handler?,
+                }
+            }
             Expr::CmpExpr { scrutinee, arms } => Expr::CmpExpr {
                 scrutinee: self.clone_expr(scrutinee)?,
                 arms: self.clone_arms(&arms)?,
@@ -1564,169 +1664,27 @@ fn rewrite_root_use_aliases(
     ast: &mut AstModule,
     mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
 ) {
-    let mut proc_locals: Vec<(usize, BTreeSet<SymId>)> = Vec::with_capacity(ast.procs.len());
-    for (idx, p) in ast.procs.iter().enumerate() {
-        let mut locals = BTreeSet::new();
-        for param in &p.params {
-            locals.insert(param.name);
-        }
-        if let Some(body) = p.body {
-            collect_block_locals(ast, body, &mut locals);
-        }
-        proc_locals.push((idx, locals));
-    }
+    let proc_entries: Vec<(Vec<SymId>, Option<BlockId>)> = ast
+        .procs
+        .iter()
+        .map(|p| (p.params.iter().map(|param| param.name).collect(), p.body))
+        .collect();
 
-    for (idx, locals) in proc_locals {
-        if let Some(body) = ast.procs.get(idx).and_then(|p| p.body) {
-            rewrite_block_aliases(ast, body, mod_aliases, &locals);
+    for (param_names, body) in proc_entries {
+        if let Some(body) = body {
+            let mut scopes = ScopeStack::new();
+            scopes.push();
+            for pname in param_names {
+                scopes.bind(pname);
+            }
+            rewrite_block_aliases(ast, body, mod_aliases, &mut scopes);
+            scopes.pop();
         }
     }
-    let empty_locals = BTreeSet::new();
+    let mut empty_scopes = ScopeStack::new();
     let const_inits: Vec<ExprId> = ast.consts.iter().map(|c| c.init).collect();
     for init_id in const_inits {
-        rewrite_expr_aliases(ast, init_id, mod_aliases, &empty_locals);
-    }
-}
-
-fn collect_block_locals(ast: &AstModule, bid: BlockId, out: &mut BTreeSet<SymId>) {
-    let Some(stmts) = ast.block(bid).map(|b| b.stmts.clone()) else {
-        return;
-    };
-    for sid in stmts {
-        collect_stmt_locals(ast, sid, out);
-    }
-}
-
-fn collect_stmt_locals(ast: &AstModule, sid: StmtId, out: &mut BTreeSet<SymId>) {
-    let Some(stmt) = ast.stmt(sid).cloned() else {
-        return;
-    };
-    match stmt {
-        Stmt::Val { name, init, .. } | Stmt::Var { name, init, .. } => {
-            collect_expr_locals(ast, init, out);
-            out.insert(name);
-        }
-        Stmt::Assign { target, value, .. } => {
-            collect_expr_locals(ast, target, out);
-            collect_expr_locals(ast, value, out);
-        }
-        Stmt::Expr(e) | Stmt::Trap(e) => {
-            collect_expr_locals(ast, e, out);
-        }
-        Stmt::Ret(Some(e)) => {
-            collect_expr_locals(ast, e, out);
-        }
-        Stmt::Ret(None) | Stmt::Break | Stmt::Continue => {}
-        Stmt::If {
-            cond,
-            then_blk,
-            else_branch,
-        } => {
-            collect_expr_locals(ast, cond, out);
-            collect_block_locals(ast, then_blk, out);
-            match else_branch {
-                Some(ElseBranch::If(s)) => collect_stmt_locals(ast, s, out),
-                Some(ElseBranch::Block(b)) => collect_block_locals(ast, b, out),
-                None => {}
-            }
-        }
-        Stmt::Rep { kind, body } => {
-            match kind {
-                RepKind::ForIn { binding, iter } => {
-                    collect_expr_locals(ast, iter, out);
-                    out.insert(binding);
-                }
-                RepKind::Cond(c) => collect_expr_locals(ast, c, out),
-                RepKind::Forever => {}
-            }
-            collect_block_locals(ast, body, out);
-        }
-        Stmt::Cmp { scrutinee, arms } => {
-            collect_expr_locals(ast, scrutinee, out);
-            for arm in arms {
-                match arm.body {
-                    CmpArmBody::Block(b) => collect_block_locals(ast, b, out),
-                    CmpArmBody::Expr(e) => collect_expr_locals(ast, e, out),
-                }
-            }
-        }
-        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) | Stmt::Zone { body: b, .. } => {
-            collect_block_locals(ast, b, out);
-        }
-        Stmt::AtRet(AtRetBody::Expr(e)) => {
-            collect_expr_locals(ast, e, out);
-        }
-    }
-}
-
-fn collect_expr_locals(ast: &AstModule, eid: ExprId, out: &mut BTreeSet<SymId>) {
-    let Some(expr) = ast.expr(eid).cloned() else {
-        return;
-    };
-    match expr {
-        Expr::Catch {
-            expr,
-            err_binding,
-            handler,
-        } => {
-            collect_expr_locals(ast, expr, out);
-            out.insert(err_binding);
-            collect_block_locals(ast, handler, out);
-        }
-        Expr::Unary { operand, .. } | Expr::LdVol(operand) | Expr::Field { base: operand, .. } => {
-            collect_expr_locals(ast, operand, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_locals(ast, lhs, out);
-            collect_expr_locals(ast, rhs, out);
-        }
-        Expr::Call { callee, args } => {
-            collect_expr_locals(ast, callee, out);
-            for a in args {
-                collect_expr_locals(ast, a, out);
-            }
-        }
-        Expr::Index { base, index } => {
-            collect_expr_locals(ast, base, out);
-            collect_expr_locals(ast, index, out);
-        }
-        Expr::Slice { base, start, end } => {
-            collect_expr_locals(ast, base, out);
-            collect_expr_locals(ast, start, out);
-            collect_expr_locals(ast, end, out);
-        }
-        Expr::StructLit { fields, .. } => {
-            for (_, v, _) in fields {
-                collect_expr_locals(ast, v, out);
-            }
-        }
-        Expr::ArrayLit(elems) => {
-            for e in elems {
-                collect_expr_locals(ast, e, out);
-            }
-        }
-        Expr::CmpExpr { scrutinee, arms } => {
-            collect_expr_locals(ast, scrutinee, out);
-            for arm in arms {
-                match arm.body {
-                    CmpArmBody::Block(b) => collect_block_locals(ast, b, out),
-                    CmpArmBody::Expr(e) => collect_expr_locals(ast, e, out),
-                }
-            }
-        }
-        Expr::StVol { ptr, val } => {
-            collect_expr_locals(ast, ptr, out);
-            collect_expr_locals(ast, val, out);
-        }
-        Expr::IntLit(_)
-        | Expr::FloatLit(_)
-        | Expr::BoolLit(_)
-        | Expr::CharLit(_)
-        | Expr::StrLit(_)
-        | Expr::Zero
-        | Expr::Ident(_)
-        | Expr::SizeOf(_)
-        | Expr::AlignOf(_) => {}
+        rewrite_expr_aliases(ast, init_id, mod_aliases, &mut empty_scopes);
     }
 }
 
@@ -1734,38 +1692,41 @@ fn rewrite_block_aliases(
     ast: &mut AstModule,
     bid: BlockId,
     mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
-    locals: &BTreeSet<SymId>,
+    scopes: &mut ScopeStack,
 ) {
     let Some(stmts) = ast.block(bid).map(|b| b.stmts.clone()) else {
         return;
     };
+    scopes.push();
     for sid in stmts {
-        rewrite_stmt_aliases(ast, sid, mod_aliases, locals);
+        rewrite_stmt_aliases(ast, sid, mod_aliases, scopes);
     }
+    scopes.pop();
 }
 
 fn rewrite_stmt_aliases(
     ast: &mut AstModule,
     sid: StmtId,
     mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
-    locals: &BTreeSet<SymId>,
+    scopes: &mut ScopeStack,
 ) {
     let Some(stmt) = ast.stmt(sid).cloned() else {
         return;
     };
     match stmt {
-        Stmt::Val { init, .. } | Stmt::Var { init, .. } => {
-            rewrite_expr_aliases(ast, init, mod_aliases, locals);
+        Stmt::Val { name, init, .. } | Stmt::Var { name, init, .. } => {
+            rewrite_expr_aliases(ast, init, mod_aliases, scopes);
+            scopes.bind(name);
         }
         Stmt::Assign { target, value, .. } => {
-            rewrite_expr_aliases(ast, target, mod_aliases, locals);
-            rewrite_expr_aliases(ast, value, mod_aliases, locals);
+            rewrite_expr_aliases(ast, target, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, value, mod_aliases, scopes);
         }
         Stmt::Expr(e) | Stmt::Trap(e) => {
-            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+            rewrite_expr_aliases(ast, e, mod_aliases, scopes);
         }
         Stmt::Ret(Some(e)) => {
-            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+            rewrite_expr_aliases(ast, e, mod_aliases, scopes);
         }
         Stmt::Ret(None) | Stmt::Break | Stmt::Continue => {}
         Stmt::If {
@@ -1773,39 +1734,47 @@ fn rewrite_stmt_aliases(
             then_blk,
             else_branch,
         } => {
-            rewrite_expr_aliases(ast, cond, mod_aliases, locals);
-            rewrite_block_aliases(ast, then_blk, mod_aliases, locals);
+            rewrite_expr_aliases(ast, cond, mod_aliases, scopes);
+            rewrite_block_aliases(ast, then_blk, mod_aliases, scopes);
             match else_branch {
-                Some(ElseBranch::If(s)) => rewrite_stmt_aliases(ast, s, mod_aliases, locals),
-                Some(ElseBranch::Block(b)) => rewrite_block_aliases(ast, b, mod_aliases, locals),
+                Some(ElseBranch::If(s)) => rewrite_stmt_aliases(ast, s, mod_aliases, scopes),
+                Some(ElseBranch::Block(b)) => rewrite_block_aliases(ast, b, mod_aliases, scopes),
                 None => {}
             }
         }
-        Stmt::Rep { kind, body } => {
-            match kind {
-                RepKind::Cond(c) => rewrite_expr_aliases(ast, c, mod_aliases, locals),
-                RepKind::ForIn { iter, .. } => rewrite_expr_aliases(ast, iter, mod_aliases, locals),
-                RepKind::Forever => {}
+        Stmt::Rep { kind, body } => match kind {
+            RepKind::Cond(c) => {
+                rewrite_expr_aliases(ast, c, mod_aliases, scopes);
+                rewrite_block_aliases(ast, body, mod_aliases, scopes);
             }
-            rewrite_block_aliases(ast, body, mod_aliases, locals);
-        }
+            RepKind::ForIn { binding, iter } => {
+                rewrite_expr_aliases(ast, iter, mod_aliases, scopes);
+                scopes.push();
+                scopes.bind(binding);
+                rewrite_block_aliases(ast, body, mod_aliases, scopes);
+                scopes.pop();
+            }
+            RepKind::Forever => {
+                rewrite_block_aliases(ast, body, mod_aliases, scopes);
+            }
+        },
         Stmt::Cmp { scrutinee, arms } => {
-            rewrite_expr_aliases(ast, scrutinee, mod_aliases, locals);
+            rewrite_expr_aliases(ast, scrutinee, mod_aliases, scopes);
             for arm in arms {
                 match arm.body {
-                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, locals),
-                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, locals),
+                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, scopes),
+                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, scopes),
                 }
             }
         }
         Stmt::AtRet(AtRetBody::Expr(e)) => {
-            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+            rewrite_expr_aliases(ast, e, mod_aliases, scopes);
         }
         Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) => {
-            rewrite_block_aliases(ast, b, mod_aliases, locals);
+            rewrite_block_aliases(ast, b, mod_aliases, scopes);
         }
         Stmt::Zone { body, .. } => {
-            rewrite_block_aliases(ast, body, mod_aliases, locals);
+            rewrite_block_aliases(ast, body, mod_aliases, scopes);
         }
     }
 }
@@ -1814,7 +1783,7 @@ fn rewrite_expr_aliases(
     ast: &mut AstModule,
     eid: ExprId,
     mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
-    locals: &BTreeSet<SymId>,
+    scopes: &mut ScopeStack,
 ) {
     let Some(expr) = ast.expr(eid).cloned() else {
         return;
@@ -1822,7 +1791,7 @@ fn rewrite_expr_aliases(
     match expr {
         Expr::Field { base, field } => {
             if let Some(Expr::Ident(alias_sym)) = ast.expr(base) {
-                if !locals.contains(alias_sym) {
+                if !scopes.contains(*alias_sym) {
                     if let Some(member_map) = mod_aliases.get(alias_sym) {
                         if let Some(&mangled) = member_map.get(&field) {
                             if let Some(slot) = ast.exprs.get_mut(eid.index()) {
@@ -1833,56 +1802,63 @@ fn rewrite_expr_aliases(
                     }
                 }
             }
-            rewrite_expr_aliases(ast, base, mod_aliases, locals);
+            rewrite_expr_aliases(ast, base, mod_aliases, scopes);
         }
         Expr::Unary { operand, .. } | Expr::LdVol(operand) => {
-            rewrite_expr_aliases(ast, operand, mod_aliases, locals);
+            rewrite_expr_aliases(ast, operand, mod_aliases, scopes);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            rewrite_expr_aliases(ast, lhs, mod_aliases, locals);
-            rewrite_expr_aliases(ast, rhs, mod_aliases, locals);
+            rewrite_expr_aliases(ast, lhs, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, rhs, mod_aliases, scopes);
         }
         Expr::Call { callee, args } => {
-            rewrite_expr_aliases(ast, callee, mod_aliases, locals);
+            rewrite_expr_aliases(ast, callee, mod_aliases, scopes);
             for a in args {
-                rewrite_expr_aliases(ast, a, mod_aliases, locals);
+                rewrite_expr_aliases(ast, a, mod_aliases, scopes);
             }
         }
         Expr::Index { base, index } => {
-            rewrite_expr_aliases(ast, base, mod_aliases, locals);
-            rewrite_expr_aliases(ast, index, mod_aliases, locals);
+            rewrite_expr_aliases(ast, base, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, index, mod_aliases, scopes);
         }
         Expr::Slice { base, start, end } => {
-            rewrite_expr_aliases(ast, base, mod_aliases, locals);
-            rewrite_expr_aliases(ast, start, mod_aliases, locals);
-            rewrite_expr_aliases(ast, end, mod_aliases, locals);
+            rewrite_expr_aliases(ast, base, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, start, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, end, mod_aliases, scopes);
         }
         Expr::StructLit { fields, .. } => {
             for (_, v, _) in fields {
-                rewrite_expr_aliases(ast, v, mod_aliases, locals);
+                rewrite_expr_aliases(ast, v, mod_aliases, scopes);
             }
         }
         Expr::ArrayLit(elems) => {
             for e in elems {
-                rewrite_expr_aliases(ast, e, mod_aliases, locals);
+                rewrite_expr_aliases(ast, e, mod_aliases, scopes);
             }
         }
-        Expr::Catch { expr, handler, .. } => {
-            rewrite_expr_aliases(ast, expr, mod_aliases, locals);
-            rewrite_block_aliases(ast, handler, mod_aliases, locals);
+        Expr::Catch {
+            expr,
+            err_binding,
+            handler,
+        } => {
+            rewrite_expr_aliases(ast, expr, mod_aliases, scopes);
+            scopes.push();
+            scopes.bind(err_binding);
+            rewrite_block_aliases(ast, handler, mod_aliases, scopes);
+            scopes.pop();
         }
         Expr::CmpExpr { scrutinee, arms } => {
-            rewrite_expr_aliases(ast, scrutinee, mod_aliases, locals);
+            rewrite_expr_aliases(ast, scrutinee, mod_aliases, scopes);
             for arm in arms {
                 match arm.body {
-                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, locals),
-                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, locals),
+                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, scopes),
+                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, scopes),
                 }
             }
         }
         Expr::StVol { ptr, val } => {
-            rewrite_expr_aliases(ast, ptr, mod_aliases, locals);
-            rewrite_expr_aliases(ast, val, mod_aliases, locals);
+            rewrite_expr_aliases(ast, ptr, mod_aliases, scopes);
+            rewrite_expr_aliases(ast, val, mod_aliases, scopes);
         }
         Expr::IntLit(_)
         | Expr::FloatLit(_)

@@ -70,6 +70,7 @@ pub struct SealEntry {
     pub name: String,
     pub source: String,
     pub sha256: String,
+    pub archive_sha256: Option<String>,
     pub files: usize,
 }
 
@@ -332,6 +333,9 @@ pub fn render_seal(entries: &[SealEntry]) -> String {
         let _ = writeln!(out, "dep {} {{", format_quoted_str(&e.name));
         let _ = writeln!(out, "    source = {}", format_quoted_str(&e.source));
         let _ = writeln!(out, "    sha256 = {}", format_quoted_str(&e.sha256));
+        if let Some(ah) = &e.archive_sha256 {
+            let _ = writeln!(out, "    archive_sha256 = {}", format_quoted_str(ah));
+        }
         let _ = writeln!(out, "    files  = {}", e.files);
         out.push_str("}\n");
     }
@@ -344,6 +348,7 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
     let mut cur_name: Option<String> = None;
     let mut cur_source: Option<String> = None;
     let mut cur_sha256: Option<String> = None;
+    let mut cur_archive_sha256: Option<String> = None;
     let mut cur_files: Option<usize> = None;
 
     for (idx, raw_line) in src.lines().enumerate() {
@@ -368,6 +373,7 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
             cur_name = Some(name);
             cur_source = None;
             cur_sha256 = None;
+            cur_archive_sha256 = None;
             cur_files = None;
             continue;
         }
@@ -395,6 +401,7 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
                         name: name_owned,
                         source,
                         sha256,
+                        archive_sha256: cur_archive_sha256.take(),
                         files,
                     },
                 );
@@ -413,6 +420,15 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
                         return Err(format!("anvil.seal:{line_no}: invalid sha256 digest `{h}`"));
                     }
                     cur_sha256 = Some(h.to_ascii_lowercase());
+                }
+                "archive_sha256" => {
+                    let h = parse_quoted_str(v, line_no)?;
+                    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!(
+                            "anvil.seal:{line_no}: invalid archive_sha256 digest `{h}`"
+                        ));
+                    }
+                    cur_archive_sha256 = Some(h.to_ascii_lowercase());
                 }
                 "files" => {
                     let n = v.parse::<usize>().map_err(|_| {
@@ -697,6 +713,7 @@ mod tests {
             name: "comma_lib".to_owned(),
             source: "libs/my, lib".to_owned(),
             sha256: "b".repeat(64),
+            archive_sha256: Some("c".repeat(64)),
             files: 3,
         }]);
         let seal = parse_seal(&seal_text).expect("parse seal");

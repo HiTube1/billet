@@ -293,9 +293,7 @@ fn run_inner() -> Result<(), String> {
     let anvil = fs::canonicalize(anvil_bin()?).map_err(|e| format!("canonicalize anvil: {e}"))?;
     let _billet = billet_bin()?;
 
-    let tmp = std::env::temp_dir().join(format!("billet_audit_seal_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| format!("mkdir tmp: {e}"))?;
+    let tmp = crate::util::create_private_temp_dir("billet_audit_seal")?;
 
     let result = run_tests(&anvil, &tmp);
     let _ = fs::remove_dir_all(&tmp);

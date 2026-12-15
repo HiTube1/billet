@@ -189,7 +189,9 @@ jobs:
             Copy-Item "target\$RustTarget\release\billet.exe" "$stage\bin\billet.exe"
             Copy-Item "target\$RustTarget\release\anvil.exe" "$stage\bin\anvil.exe"
             Copy-Item -Recurse "lib\*" "$stage\lib\"
-            Copy-Item "dist\rt_tmp\billet_rt.dll" "$stage\lib\runtime\billet_rt.dll"
+            if ($ArchSlug -eq "x86_64") {
+              Copy-Item "dist\rt_tmp\billet_rt.dll" "$stage\lib\runtime\billet_rt.dll"
+            }
             # No loose assets/ clutter in installed archives or MSI
             Copy-Item -Recurse "docs", "examples" "$stage\"
             Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md" "$stage\"
@@ -214,8 +216,14 @@ jobs:
             $foundAnvil  = Get-ChildItem -Path $msiCheck -Recurse -Filter "anvil.exe"     | Select-Object -First 1
             $foundRt     = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet_rt.dll" | Select-Object -First 1
             $foundAssets = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet-banner.png" | Select-Object -First 1
-            if (-not $foundBillet -or -not $foundAnvil -or -not $foundRt) {
-              throw "MSI verification ($WixArch) missing billet.exe, anvil.exe, or billet_rt.dll"
+            if (-not $foundBillet -or -not $foundAnvil) {
+              throw "MSI verification ($WixArch) missing billet.exe or anvil.exe"
+            }
+            if ($WixArch -eq "x64" -and -not $foundRt) {
+              throw "MSI verification ($WixArch) missing billet_rt.dll"
+            }
+            if ($WixArch -ne "x64" -and $foundRt) {
+              throw "MSI verification ($WixArch) must NOT ship x86_64 billet_rt.dll!"
             }
             if ($foundAssets) {
               throw "MSI verification ($WixArch) leaked loose assets/ PNG into installed tree!"
@@ -227,11 +235,13 @@ jobs:
           Build-And-Verify-Msi $stageX64 "x64" "dist\billet-v$ver-windows-x86_64.msi"
           Build-And-Verify-Msi $stageX86 "x86" "dist\billet-v$ver-windows-x86.msi"
 
-          # Verify embedded PE .rsrc icons on all 3 Windows architectures
+          # Verify embedded PE .rsrc icons and multi-arch binary machines on all 3 Windows architectures
           foreach ($dir in @("$stageX64\bin", "$stageX86\bin", "$stageArm64\bin")) {
-            cargo run -p xtask -j 2 -- verify-release --dir $dir
+            cargo run -p xtask -j 2 -- verify-release --strict --dir $dir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          cargo run -p xtask -j 2 -- verify-arch-matrix --dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -258,7 +268,12 @@ jobs:
       - name: Generate and verify SHA256SUMS.txt
         run: |
           set -euo pipefail
+          VER="$(tr -d '\r\n' < VERSION)"
           cd release-assets
+          if [[ ! -f "billet-${VER}-1.x86_64.rpm" ]]; then
+            echo "ERROR: missing RPM artifact billet-${VER}-1.x86_64.rpm" >&2
+            exit 1
+          fi
           sha256sum *.tar.gz *.deb *.rpm *.zip *.msi > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -277,21 +292,25 @@ jobs:
 
           if echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             IS_STABLE=1
+            HEADER="# Billet v${VER} — Verified Stable Release"
+            SUMMARY="**Billet v${VER}** is the audited, hardened stable release of the Billet systems programming language, \`bltL\` native library interface format, and \`Anvil\` package manager — 100% pure Rust \`std\` (\`#![forbid(unsafe_code)]\`, zero external \`crates.io\` dependencies)."
           else
             IS_STABLE=0
+            HEADER="# [UNVERIFIED] Billet v${VER} — Pre-release"
+            SUMMARY="> **WARNING: UNVERIFIED PRE-RELEASE.** Not intended for production use."
           fi
 
           cat > release_notes.md <<EOF
-          # Billet v${VER} — Verified Stable Release
+          ${HEADER}
 
-          **Billet v${VER}** is the audited, hardened stable release of the Billet systems programming language, \`bltL\` native library interface format, and \`Anvil\` package manager — 100% pure Rust \`std\` (\`#![forbid(unsafe_code)]\`, zero external \`crates.io\` dependencies).
+          ${SUMMARY}
 
           ## Highlights in \`v${VER}\`
-          - **33 Confirmed Security, Compiler, Runtime & Packaging Fixes (\`#1–#33\`):**
-            - **Installers & Icons:** Hardened \`install.sh\` with prefix destruction guards, shell-injection quoting, symlink/mode-preserving RC updates, and \`.billet-install\` manifest; true multi-resolution \`16/32/48/256\` Windows \`.ico\` and exact \`256×256\` Linux icons; MSI ICE57 \`HKLM\` KeyPath and self-contained \`Billet Developer Prompt\`; architecture-gated \`libbillet_rt.so\` in \`.deb\`.
-            - **Anvil Supply Chain & Safe Paths:** Dangling-symlink and Windows NTFS Junction (\`FILE_ATTRIBUTE_REPARSE_POINT\`) confinement, strict ZIP EOCD + macOS symlink + RFC 1951 \`HDIST <= 32\` validation, atomic file replacement without deletion window, mandatory \`files\` & \`spec.sha256\` verification in \`anvil.seal\`, and full tree hashing.
-            - **Compiler, Sema, IR & x86-64 Codegen:** Scope-aware \`bltl\` rewriting (\`zone\`/\`catch\`), \`st.vol\`/\`ld.vol\` stack-escape \`E0216\`, \`const CharLit\` range check, \`dfs_cycle\` recovery, nested \`rep\`-in-\`at_ret\`, symmetric comparison & \`catch\` coercions, sandboxed IR interpreter (\`allow_host_fs = false\`), unified narrow signed/unsigned \`opt\` + \`codegen\` semantics, strict IR verifier, FFI dirty-upper-bits ABI normalization, overlap-safe \`sys.mem.copy\`, \`std.math.checked_pow_i64\` / \`gcd_u64\`, Linux \`emit_fs_close\` 16-byte stack alignment, and Win64 \`os.env\` + detached-console \`GetStdHandle\` guards.
-          - **31 Automated Verification Algorithms (\`#1–#31\`):** Enforced across \`xtask\`, workspace tests, \`ci.yml\`, and \`release.yml\`, anchored by single-source \`VERSION\` + \`xtask version-check\`.
+          - **32 Confirmed Security, Compiler, Runtime, Installer & Packaging Fixes (\`#1–#32\`):**
+            - **Anvil Supply Chain & Archives:** Central-Directory-first ZIP extraction with strict EOCD/CD/LFH cross-check, case-insensitive duplicate rejection, TAR `<512`B & empty-ZIP rejection, `archive_sha256` & `source` verification in `anvil.seal`, symlink/reparse checks in `anvil test`, and Billet-identifier-safe `anvil new`.
+            - **Compiler, `bltL`, IR, x86-64 Codegen & Linkers:** True lexical `ScopeStack` in `bltl` `AstCloner` and alias resolver, `use` alias conflict diagnostics, narrow-int `IrOp::Cast` + FFI ABI normalization + `interp.rs` width masking, `u64(lit > i64::MAX)`, unified `top_level_names` collision checks, `T!void` rejection, ELF `.dynsym`/`.hash` dedup + NUL checks, PE `BssRipRel32` support, and Linux `.so` `/proc/self/environ` fallback.
+            - **Runtime, Stdlib & Installers:** Win64 `os.env`/`os.cwd` exact-length & empty-var fixes, `std.fs.read_all` full-read + overflow error, `ENOSPC`/`EIO` propagation in `billet`, `x86_64`-only `billet_rt.dll`, quoted MSI Developer Prompt with `BILLET_HOME`, `install.sh` basename-preserving `--archive` + quoted `$PATH`, RPM `%dir`/`%config(noreplace)` & DEB `DEBIAN/conffiles`.
+          - **51 Automated Verification Algorithms (\`#1–#51\`):** Including 20 new `xtask` gates (`diff-ints`, `sema-matrix`, `bltl-scope`, `link-audit`, `rt-boundary`, `anvil-archive-fuzz`, `anvil-seal-mutate`, `anvil-e2e-names`, `verify-arch-matrix`, `sync-version`, `verify-installers`, `self-check`, `opt-trap-preserve`, `win64-stack-probe`, `bltl-graph-stress`, `manifest-roundtrip`, `repro-determinism`, `examples-gate`, `pkg-fhs-lint`, `release-truth-gate`).
 
           ## Multi-Architecture Downloads
           > \`x86_64\` covers **both Intel 64-bit and AMD64**, \`x86\` covers **32-bit Intel/AMD**, and \`arm64\` covers **64-bit ARM**.
@@ -316,9 +335,9 @@ jobs:
               gh release create "$TAG" release-assets/* --title "$TITLE" --notes-file release_notes.md --latest
             fi
 
-            # Mark prior v0.2.0 beta releases as [UNSTABLE / SUPERSEDED]
-            for old_tag in v0.2.0.98 v0.2.0.54 v0.2.0; do
-              if gh release view "$old_tag" >/dev/null 2>&1; then
+            # Mark prior unstable releases as [UNSTABLE / SUPERSEDED]
+            for old_tag in v0.2.1 v0.2.0.98 v0.2.0.54 v0.2.0; do
+              if [[ "$old_tag" != "$TAG" ]] && gh release view "$old_tag" >/dev/null 2>&1; then
                 gh release edit "$old_tag" \
                   --title "[UNSTABLE / SUPERSEDED] Billet ${old_tag}" \
                   --prerelease \
@@ -326,7 +345,7 @@ jobs:
               fi
             done
           else
-            TITLE="[BETA / UNVERIFIED] Billet $TAG"
+            TITLE="[UNVERIFIED] Billet $TAG"
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease --latest=false
               gh release upload "$TAG" release-assets/* --clobber

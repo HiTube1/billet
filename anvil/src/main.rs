@@ -278,6 +278,7 @@ fn write_seal(root: &Path, manifest: &Manifest) -> Result<usize, String> {
             name: name.clone(),
             source,
             sha256: digest,
+            archive_sha256: spec.archive_sha256.clone(),
             files: file_count,
         });
     }
@@ -335,6 +336,24 @@ fn verify_seal_strict(root: &Path, manifest: &Manifest) -> Result<(), String> {
                 ));
             }
         }
+        let expected_source = spec
+            .archive
+            .as_deref()
+            .or(spec.path.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("libs/{name}"));
+        if entry.source != expected_source {
+            return Err(format!(
+                "seal verification FAILED for dependency `{name}`: anvil.spec source (`{expected_source}`) disagrees with anvil.seal source (`{}`)",
+                entry.source
+            ));
+        }
+        if spec.archive_sha256 != entry.archive_sha256 {
+            return Err(format!(
+                "seal verification FAILED for dependency `{name}`: anvil.spec archive_sha256 ({:?}) disagrees with anvil.seal archive_sha256 ({:?})",
+                spec.archive_sha256, entry.archive_sha256
+            ));
+        }
         if actual_files != entry.files {
             return Err(format!(
                 "seal verification FAILED for dependency `{name}`: expected {} files, found {}",
@@ -381,30 +400,32 @@ fn scaffold_project(dir: &Path, name: &str, kind: PkgKind) -> Result<(), String>
                 .map_err(|e| format!("failed to write tests/smoke.blt: {e}"))?;
         }
         PkgKind::Bltl => {
+            let ident = safe_path::pkg_name_to_ident(name);
             fs::create_dir_all(dir.join("include"))
                 .map_err(|e| format!("mkdir include failed: {e}"))?;
-            let bltl_src = format!("lib {name}\n\nexport proc add(a: i64, b: i64) -> i64\n");
+            let bltl_src = format!("lib {ident}\n\nexport proc add(a: i64, b: i64) -> i64\n");
             let blt_src = "export proc add(a: i64, b: i64) -> i64 {\n    ret a + b\n}\n";
-            fs::write(dir.join("include").join(format!("{name}.bltl")), bltl_src)
-                .map_err(|e| format!("failed to write include/{name}.bltl: {e}"))?;
+            fs::write(dir.join("include").join(format!("{ident}.bltl")), bltl_src)
+                .map_err(|e| format!("failed to write include/{ident}.bltl: {e}"))?;
             fs::write(dir.join("src").join("lib.blt"), blt_src)
                 .map_err(|e| format!("failed to write src/lib.blt: {e}"))?;
             let test_src = format!(
-                "use {name}\n\nproc main() -> i32 {{\n    if {name}.add(20, 22) == 42 {{\n        ret 0\n    }}\n    ret 1\n}}\n"
+                "use {ident}\n\nproc main() -> i32 {{\n    if {ident}.add(20, 22) == 42 {{\n        ret 0\n    }}\n    ret 1\n}}\n"
             );
             fs::write(dir.join("tests").join("smoke.blt"), test_src)
                 .map_err(|e| format!("failed to write tests/smoke.blt: {e}"))?;
         }
         PkgKind::Dylib => {
+            let ident = safe_path::pkg_name_to_ident(name);
             fs::create_dir_all(dir.join("include"))
                 .map_err(|e| format!("mkdir include failed: {e}"))?;
             let bltl_src = format!(
-                "lib {name}\n\nextern \"C\" (\"{name}.dll\", \"lib{name}.so\") {{\n    export raw proc add(a: i64, b: i64) -> i64 as \"{name}_add\"\n}}\n"
+                "lib {ident}\n\nextern \"C\" (\"{name}.dll\", \"lib{name}.so\") {{\n    export raw proc add(a: i64, b: i64) -> i64 as \"{ident}_add\"\n}}\n"
             );
             let blt_src =
-                format!("export proc {name}_add(a: i64, b: i64) -> i64 {{\n    ret a + b\n}}\n");
-            fs::write(dir.join("include").join(format!("{name}.bltl")), bltl_src)
-                .map_err(|e| format!("failed to write include/{name}.bltl: {e}"))?;
+                format!("export proc {ident}_add(a: i64, b: i64) -> i64 {{\n    ret a + b\n}}\n");
+            fs::write(dir.join("include").join(format!("{ident}.bltl")), bltl_src)
+                .map_err(|e| format!("failed to write include/{ident}.bltl: {e}"))?;
             fs::write(dir.join("src").join("lib.blt"), blt_src)
                 .map_err(|e| format!("failed to write src/lib.blt: {e}"))?;
         }
@@ -725,15 +746,16 @@ fn build_project(
         }
         PkgKind::Bltl => {
             // Verify `.bltl` header + companion `.blt` 1-to-1 contract via a synthetic check harness
-            let bltl_path = root.join("include").join(format!("{}.bltl", manifest.name));
+            let ident = safe_path::pkg_name_to_ident(&manifest.name);
+            let bltl_path = root.join("include").join(format!("{ident}.bltl"));
             if !bltl_path.is_file() {
                 return Err(format!(
                     "bltl library missing interface file `{}`",
                     bltl_path.display()
                 ));
             }
-            let tmp_check = out_dir.join(format!(".check_{}.blt", manifest.name));
-            let harness = format!("use {}\nproc main() -> i32 {{ ret 0 }}\n", manifest.name);
+            let tmp_check = out_dir.join(format!(".check_{ident}.blt"));
+            let harness = format!("use {ident}\nproc main() -> i32 {{ ret 0 }}\n");
             fs::write(&tmp_check, harness)
                 .map_err(|e| format!("failed to write check harness: {e}"))?;
             let mut cmd = Command::new(&billet);
@@ -884,12 +906,27 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
         println!("[anvil] PASS 0/0 (0ms)");
         return Ok(());
     }
+    if is_symlink_or_reparse(&tests_dir) {
+        return Err(format!(
+            "refusing symlink or reparse point at tests directory `{}`",
+            tests_dir.display()
+        ));
+    }
+    let _ = confine_under_root(&root, Path::new("tests"))?;
     let mut test_files = Vec::new();
     for entry in fs::read_dir(&tests_dir).map_err(|e| format!("read tests dir failed: {e}"))? {
         let entry = entry.map_err(|e| format!("test dir entry error: {e}"))?;
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("blt") {
-            test_files.push(p);
+        if is_symlink_or_reparse(&p) {
+            return Err(format!(
+                "refusing symlink or reparse point inside tests directory: `{}`",
+                p.display()
+            ));
+        }
+        let fname = entry.file_name();
+        let confined = confine_under_root(&root, &Path::new("tests").join(&fname))?;
+        if confined.is_file() && confined.extension().and_then(|e| e.to_str()) == Some("blt") {
+            test_files.push(confined);
         }
     }
     test_files.sort();

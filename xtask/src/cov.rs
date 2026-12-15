@@ -1,4 +1,3 @@
-use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -44,8 +43,13 @@ pub fn run_coverage() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let cov_dir = env::temp_dir().join(format!("billet_cov_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&cov_dir);
+    let cov_dir = match crate::util::create_private_temp_dir("billet_cov") {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("coverage: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let profile_pattern = cov_dir.join("billet-%p-%m.profraw");
 
     println!("coverage: running workspace tests with -C instrument-coverage (-j 2)...");
@@ -84,7 +88,13 @@ pub fn run_coverage() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let merged = cov_dir.join("billet.profdata");
+    let out_dir = PathBuf::from("target/coverage");
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("coverage: failed to create {}: {e}", out_dir.display());
+        let _ = std::fs::remove_dir_all(&cov_dir);
+        return ExitCode::FAILURE;
+    }
+    let merged = out_dir.join("billet.profdata");
     let mut merge_cmd = Command::new(&profdata_bin);
     merge_cmd.args(["merge", "-sparse"]);
     for p in &profraws {
@@ -101,12 +111,12 @@ pub fn run_coverage() -> ExitCode {
         }
     }
 
+    let _ = std::fs::remove_dir_all(&cov_dir);
     println!(
-        "coverage: merged {} profraw files into {} (use `{}` to inspect specific binaries)",
+        "coverage: merged {} profraw files into {} (preserved; use `{}` to inspect specific binaries)",
         profraws.len(),
         merged.display(),
         cov_bin.display()
     );
-    let _ = std::fs::remove_dir_all(&cov_dir);
     ExitCode::SUCCESS
 }

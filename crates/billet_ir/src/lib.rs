@@ -231,21 +231,23 @@ pub struct IrInst {
 
 const _: () = assert!(std::mem::size_of::<IrInst>() <= 32);
 
-impl IrInst {
+impl IrOp {
+    /// Returns `true` if the operation may trap, access memory/volatile state, or perform calls.
+    /// Dead-code elimination MUST NOT remove instructions where this returns `true`.
     #[must_use]
-    pub const fn has_side_effects(&self) -> bool {
+    pub const fn may_trap_or_side_effect(&self) -> bool {
         matches!(
-            self.op,
-            IrOp::Load { .. }
-                | IrOp::Store { .. }
-                | IrOp::LoadVol { .. }
-                | IrOp::StoreVol { .. }
-                | IrOp::Memcpy { .. }
-                | IrOp::Memzero { .. }
-                | IrOp::BoundsCheck { .. }
-                | IrOp::Call { .. }
-                | IrOp::SysCall { .. }
-                | IrOp::BinOp {
+            self,
+            Self::Load { .. }
+                | Self::Store { .. }
+                | Self::LoadVol { .. }
+                | Self::StoreVol { .. }
+                | Self::Memcpy { .. }
+                | Self::Memzero { .. }
+                | Self::BoundsCheck { .. }
+                | Self::Call { .. }
+                | Self::SysCall { .. }
+                | Self::BinOp {
                     op: IrBinOp::SDiv
                         | IrBinOp::UDiv
                         | IrBinOp::SMod
@@ -256,6 +258,13 @@ impl IrInst {
                     ..
                 }
         )
+    }
+}
+
+impl IrInst {
+    #[must_use]
+    pub const fn has_side_effects(&self) -> bool {
+        self.op.may_trap_or_side_effect()
     }
 }
 

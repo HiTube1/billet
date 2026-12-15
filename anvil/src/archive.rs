@@ -183,7 +183,12 @@ pub fn build_zip_stored(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, St
 /// Safely extracts a `.tar` or `.zip` (Stored method 0 and DEFLATE method 8) archive into `dest_root`.
 /// Enforces zip-slip/tar-slip prevention, no symlinks/hardlinks, entry cap, byte cap, and CRC-32.
 pub fn extract_archive_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String> {
-    if bytes.len() >= 4 && bytes.get(0..4) == Some(&[0x50, 0x4B, 0x03, 0x04]) {
+    if bytes.len() >= 4
+        && matches!(
+            bytes.get(0..4),
+            Some(&[0x50, 0x4B, 0x03, 0x04] | &[0x50, 0x4B, 0x05, 0x06] | &[0x50, 0x4B, 0x07, 0x08])
+        )
+    {
         extract_zip_safe(bytes, dest_root)
     } else {
         extract_tar_safe(bytes, dest_root)
@@ -191,6 +196,12 @@ pub fn extract_archive_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, Str
 }
 
 pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String> {
+    if bytes.len() < 512 {
+        return Err(format!(
+            "invalid or truncated tar archive ({} bytes < 512-byte header)",
+            bytes.len()
+        ));
+    }
     fs::create_dir_all(dest_root).map_err(|e| {
         format!(
             "failed to create extract dir `{}`: {e}",
@@ -200,6 +211,7 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
     let mut off = 0usize;
     let mut count = 0usize;
     let mut total_bytes = 0u64;
+    let mut seen_lower = std::collections::BTreeSet::new();
 
     while off + 512 <= bytes.len() {
         let Some(hdr) = bytes.get(off..off + 512) else {
@@ -243,8 +255,11 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             ));
         }
 
+        let data_end = off
+            .checked_add(size_usize)
+            .ok_or_else(|| "tar entry end offset overflow".to_owned())?;
         let data = bytes
-            .get(off..off.saturating_add(size_usize))
+            .get(off..data_end)
             .ok_or_else(|| format!("truncated tar entry `{full_name}`"))?;
         let padded = size_usize
             .checked_add((512 - (size_usize % 512)) % 512)
@@ -268,6 +283,17 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             ));
         }
 
+        let rel = validate_rel_path(&full_name)?;
+        let norm_lower = rel
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !seen_lower.insert(norm_lower) {
+            return Err(format!(
+                "tar archive contains duplicate or case-colliding entry `{full_name}`"
+            ));
+        }
+
         count += 1;
         if count > MAX_ARCHIVE_ENTRIES {
             return Err(format!(
@@ -283,7 +309,6 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             ));
         }
 
-        let rel = validate_rel_path(&full_name)?;
         let target = confine_under_root(dest_root, &rel)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -291,12 +316,160 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
         fs::write(&target, data)
             .map_err(|e| format!("failed to extract `{}`: {e}", target.display()))?;
     }
+    if count == 0 {
+        return Err("tar archive contains no extractable files".into());
+    }
     Ok(count)
 }
 
-/// Extracts `.zip` archives supporting Stored (`method 0`) and RFC 1951 DEFLATE (`method 8`)
-/// with strict zip-bomb caps, symlink rejection, path-traversal confinement, and CRC-32 checks.
+struct ZipCdEntry {
+    name: String,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    comp_size: usize,
+    uncomp_size: usize,
+    local_header_off: usize,
+}
+
+fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ZipCdEntry>, String> {
+    // Locate EOCD scanning backwards up to 65557 bytes and verifying comment length matches EOF.
+    let min_pos = bytes.len().saturating_sub(65557);
+    let mut eocd_pos = None;
+    if bytes.len() >= 22 {
+        let mut p = bytes.len() - 22;
+        loop {
+            if read_u32_le(bytes, p).ok() == Some(0x0605_4B50) {
+                let comment_len = usize::from(read_u16_le(bytes, p + 20)?);
+                if p.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
+                    eocd_pos = Some(p);
+                    break;
+                }
+            }
+            if p == min_pos {
+                break;
+            }
+            p -= 1;
+        }
+    }
+    let Some(eocd) = eocd_pos else {
+        return Err("zip archive missing valid End of Central Directory (EOCD)".into());
+    };
+    let disk_num = read_u16_le(bytes, eocd + 4)?;
+    let cd_disk = read_u16_le(bytes, eocd + 6)?;
+    let cd_entries_disk = read_u16_le(bytes, eocd + 8)?;
+    let cd_entries_total = read_u16_le(bytes, eocd + 10)?;
+    if disk_num != 0 || cd_disk != 0 || cd_entries_disk != cd_entries_total {
+        return Err("multi-disk zip archives are not supported".into());
+    }
+    let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
+    let cd_off = read_u32_le(bytes, eocd + 16)? as usize;
+    if cd_entries_total == 0 || cd_size == 0 {
+        return Err("zip archive has empty central directory".into());
+    }
+    if usize::from(cd_entries_total) > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "zip archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+        ));
+    }
+    let cd_end = cd_off
+        .checked_add(cd_size)
+        .ok_or_else(|| "zip central directory offset overflow".to_owned())?;
+    if cd_end > eocd {
+        return Err("truncated or overlapping zip central directory".into());
+    }
+
+    let mut entries = Vec::with_capacity(usize::from(cd_entries_total));
+    let mut seen_lower = std::collections::BTreeSet::new();
+    let mut pos = cd_off;
+    for _ in 0..cd_entries_total {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end) {
+            return Err("truncated zip central directory entry".into());
+        }
+        if read_u32_le(bytes, pos)? != 0x0201_4B50 {
+            return Err("invalid zip central directory signature".into());
+        }
+        let version_made_by = read_u16_le(bytes, pos + 4)?;
+        let flags = read_u16_le(bytes, pos + 8)?;
+        let method = read_u16_le(bytes, pos + 10)?;
+        if (flags & 0x0001) != 0 {
+            return Err("encrypted zip archives are not supported".into());
+        }
+        if (flags & 0x0008) != 0 {
+            return Err("streaming zip data descriptors are not supported".into());
+        }
+        let crc = read_u32_le(bytes, pos + 16)?;
+        let comp_size = read_u32_le(bytes, pos + 20)? as usize;
+        let uncomp_size = read_u32_le(bytes, pos + 24)? as usize;
+        let name_len = usize::from(read_u16_le(bytes, pos + 28)?);
+        let extra_len = usize::from(read_u16_le(bytes, pos + 30)?);
+        let comment_len = usize::from(read_u16_le(bytes, pos + 32)?);
+        let ext_attr = read_u32_le(bytes, pos + 38)?;
+        let local_header_off = read_u32_le(bytes, pos + 42)? as usize;
+
+        let creator_os = version_made_by >> 8;
+        if creator_os == 3 || creator_os == 19 {
+            let unix_mode = (ext_attr >> 16) & 0o170000;
+            if !matches!(unix_mode, 0 | 0o100000 | 0o040000) {
+                return Err(format!(
+                    "zip archive contains forbidden symlink or special file mode 0o{unix_mode:o}"
+                ));
+            }
+        }
+
+        let name_start = pos
+            .checked_add(46)
+            .ok_or_else(|| "zip central dir name offset overflow".to_owned())?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "zip central dir name end overflow".to_owned())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "zip central directory entry overflow".to_owned())?;
+        if next_pos > cd_end {
+            return Err("truncated zip central directory entry payload".into());
+        }
+        let name_bytes = bytes
+            .get(name_start..name_end)
+            .ok_or_else(|| "truncated zip central dir entry name".to_owned())?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "zip entry name is not valid UTF-8".to_owned())?
+            .to_owned();
+        if !name.ends_with('/') {
+            let rel = validate_rel_path(&name)?;
+            let norm_lower = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if !seen_lower.insert(norm_lower) {
+                return Err(format!(
+                    "zip archive contains duplicate or case-colliding entry `{name}`"
+                ));
+            }
+        }
+        entries.push(ZipCdEntry {
+            name,
+            flags,
+            method,
+            crc,
+            comp_size,
+            uncomp_size,
+            local_header_off,
+        });
+        pos = next_pos;
+    }
+    if pos != cd_end {
+        return Err("zip central directory contains trailing unindexed bytes".into());
+    }
+    Ok(entries)
+}
+
+/// Extracts `.zip` archives strictly driven by the Central Directory (EOCD -> CD -> LFH cross-check),
+/// supporting Stored (`method 0`) and RFC 1951 DEFLATE (`method 8`) with strict zip-bomb caps,
+/// symlink rejection, duplicate/case-collision rejection, path-traversal confinement, and CRC-32.
 pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String> {
+    let entries = parse_zip_central_directory(bytes)?;
     fs::create_dir_all(dest_root).map_err(|e| {
         format!(
             "failed to create extract dir `{}`: {e}",
@@ -304,60 +477,76 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
         )
     })?;
 
-    // Check Central Directory for Unix symlink attributes if EOCD is present.
-    check_zip_central_dir_for_symlinks(bytes)?;
-
-    let mut off = 0usize;
     let mut count = 0usize;
     let mut total_bytes = 0u64;
 
-    while off + 30 <= bytes.len() {
-        let sig = read_u32_le(bytes, off)?;
-        if sig == 0x0201_4B50 || sig == 0x0605_4B50 {
-            break; // reached Central Directory / EOCD
-        }
-        if sig != 0x0403_4B50 {
+    for entry in &entries {
+        let off = entry.local_header_off;
+        if off.checked_add(30).is_none_or(|end| end > bytes.len()) {
             return Err(format!(
-                "invalid zip local header signature at offset {off}"
+                "zip local header out of bounds for `{}`",
+                entry.name
             ));
         }
-        let flags = read_u16_le(bytes, off + 6)?;
-        let method = read_u16_le(bytes, off + 8)?;
-        if (flags & 0x0001) != 0 {
+        if read_u32_le(bytes, off)? != 0x0403_4B50 {
+            return Err(format!(
+                "invalid zip local header signature at offset {off} for `{}`",
+                entry.name
+            ));
+        }
+        let lfh_flags = read_u16_le(bytes, off + 6)?;
+        let lfh_method = read_u16_le(bytes, off + 8)?;
+        if (lfh_flags & 0x0001) != 0 {
             return Err("encrypted zip archives are not supported".into());
         }
-        if (flags & 0x0008) != 0 {
+        if (lfh_flags & 0x0008) != 0 {
             return Err("streaming zip data descriptors are not supported".into());
         }
-        let expected_crc = read_u32_le(bytes, off + 14)?;
-        let comp_size = read_u32_le(bytes, off + 18)? as usize;
-        let uncomp_size = read_u32_le(bytes, off + 22)? as usize;
-        let name_len = read_u16_le(bytes, off + 26)? as usize;
-        let extra_len = read_u16_le(bytes, off + 28)? as usize;
+        let lfh_crc = read_u32_le(bytes, off + 14)?;
+        let lfh_comp_size = read_u32_le(bytes, off + 18)? as usize;
+        let lfh_uncomp_size = read_u32_le(bytes, off + 22)? as usize;
+        let lfh_name_len = usize::from(read_u16_le(bytes, off + 26)?);
+        let lfh_extra_len = usize::from(read_u16_le(bytes, off + 28)?);
 
-        let name_start = off + 30;
+        let name_start = off
+            .checked_add(30)
+            .ok_or_else(|| "zip local header offset overflow".to_owned())?;
         let name_end = name_start
-            .checked_add(name_len)
+            .checked_add(lfh_name_len)
             .ok_or_else(|| "zip name offset overflow".to_owned())?;
         let data_start = name_end
-            .checked_add(extra_len)
+            .checked_add(lfh_extra_len)
             .ok_or_else(|| "zip data offset overflow".to_owned())?;
         let data_end = data_start
-            .checked_add(comp_size)
+            .checked_add(lfh_comp_size)
             .ok_or_else(|| "zip data end overflow".to_owned())?;
 
-        let name_bytes = bytes
+        let lfh_name_bytes = bytes
             .get(name_start..name_end)
-            .ok_or_else(|| "truncated zip entry name".to_owned())?;
-        let name = std::str::from_utf8(name_bytes)
-            .map_err(|_| "zip entry name is not valid UTF-8".to_owned())?;
+            .ok_or_else(|| "truncated zip local entry name".to_owned())?;
+        let lfh_name = std::str::from_utf8(lfh_name_bytes)
+            .map_err(|_| "zip local entry name is not valid UTF-8".to_owned())?;
+
+        // Cross-check Central Directory vs Local File Header
+        if lfh_name != entry.name
+            || lfh_flags != entry.flags
+            || lfh_method != entry.method
+            || lfh_crc != entry.crc
+            || lfh_comp_size != entry.comp_size
+            || lfh_uncomp_size != entry.uncomp_size
+        {
+            return Err(format!(
+                "zip Central Directory vs Local File Header mismatch for `{}`",
+                entry.name
+            ));
+        }
+
         let raw_data = bytes
             .get(data_start..data_end)
-            .ok_or_else(|| format!("truncated zip entry `{name}`"))?;
-        off = data_end;
+            .ok_or_else(|| format!("truncated zip entry `{}`", entry.name))?;
 
-        if name.ends_with('/') {
-            let trimmed = name.trim_end_matches('/');
+        if entry.name.ends_with('/') {
+            let trimmed = entry.name.trim_end_matches('/');
             if !trimmed.is_empty() {
                 let rel = validate_rel_path(trimmed)?;
                 let target = confine_under_root(dest_root, &rel)?;
@@ -374,10 +563,11 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
         }
 
         let declared_u64 =
-            u64::try_from(uncomp_size).map_err(|_| "zip entry size overflow".to_owned())?;
+            u64::try_from(entry.uncomp_size).map_err(|_| "zip entry size overflow".to_owned())?;
         if declared_u64 > MAX_FILE_BYTES {
             return Err(format!(
-                "zip entry `{name}` exceeds {MAX_FILE_BYTES} byte limit"
+                "zip entry `{}` exceeds {MAX_FILE_BYTES} byte limit",
+                entry.name
             ));
         }
         let max_allowed_for_entry = MAX_ARCHIVE_TOTAL_BYTES
@@ -385,11 +575,12 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             .min(MAX_FILE_BYTES);
         let cap_usize = usize::try_from(max_allowed_for_entry).unwrap_or(usize::MAX);
 
-        let decoded: Vec<u8> = match method {
+        let decoded: Vec<u8> = match entry.method {
             0 => {
-                if comp_size != uncomp_size {
+                if entry.comp_size != entry.uncomp_size {
                     return Err(format!(
-                        "zip stored entry `{name}` has mismatched compressed/uncompressed sizes"
+                        "zip stored entry `{}` has mismatched compressed/uncompressed sizes",
+                        entry.name
                     ));
                 }
                 if raw_data.len() > cap_usize {
@@ -401,27 +592,30 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             }
             8 => {
                 let out = inflate_rfc1951(raw_data, cap_usize)
-                    .map_err(|e| format!("DEFLATE decode failed for `{name}`: {e}"))?;
-                if out.len() != uncomp_size {
+                    .map_err(|e| format!("DEFLATE decode failed for `{}`: {e}", entry.name))?;
+                if out.len() != entry.uncomp_size {
                     return Err(format!(
-                        "zip entry `{name}` decompressed length {} does not match header {}",
+                        "zip entry `{}` decompressed length {} does not match header {}",
+                        entry.name,
                         out.len(),
-                        uncomp_size
+                        entry.uncomp_size
                     ));
                 }
                 out
             }
-            _ => {
+            m => {
                 return Err(format!(
-                    "unsupported zip compression method {method} in `{name}` (supported: 0=Stored, 8=DEFLATE)"
+                    "unsupported zip compression method {m} in `{}` (supported: 0=Stored, 8=DEFLATE)",
+                    entry.name
                 ));
             }
         };
 
         let actual_crc = crc32(&decoded);
-        if actual_crc != expected_crc {
+        if actual_crc != entry.crc {
             return Err(format!(
-                "CRC-32 mismatch for zip entry `{name}` (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+                "CRC-32 mismatch for zip entry `{}` (expected {:#010x}, got {actual_crc:#010x})",
+                entry.name, entry.crc
             ));
         }
 
@@ -435,7 +629,7 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             ));
         }
 
-        let rel = validate_rel_path(name)?;
+        let rel = validate_rel_path(&entry.name)?;
         let target = confine_under_root(dest_root, &rel)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -443,64 +637,10 @@ pub fn extract_zip_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
         fs::write(&target, &decoded)
             .map_err(|e| format!("failed to extract `{}`: {e}", target.display()))?;
     }
+    if count == 0 {
+        return Err("zip archive contains no extractable files".into());
+    }
     Ok(count)
-}
-
-fn check_zip_central_dir_for_symlinks(bytes: &[u8]) -> Result<(), String> {
-    // Locate EOCD scanning backwards up to 65557 bytes
-    let min_pos = bytes.len().saturating_sub(65557);
-    let mut eocd_pos = None;
-    if bytes.len() >= 22 {
-        let mut p = bytes.len() - 22;
-        loop {
-            if read_u32_le(bytes, p).ok() == Some(0x0605_4B50) {
-                eocd_pos = Some(p);
-                break;
-            }
-            if p == min_pos {
-                break;
-            }
-            p -= 1;
-        }
-    }
-    let Some(eocd) = eocd_pos else {
-        return Err("zip archive missing End of Central Directory (EOCD)".into());
-    };
-    let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
-    let cd_off = read_u32_le(bytes, eocd + 16)? as usize;
-    let cd_end = cd_off
-        .checked_add(cd_size)
-        .ok_or_else(|| "zip central directory offset overflow".to_owned())?;
-    if cd_end > bytes.len() {
-        return Err("truncated zip central directory".into());
-    }
-    let mut pos = cd_off;
-    while pos + 46 <= cd_end {
-        if read_u32_le(bytes, pos)? != 0x0201_4B50 {
-            return Err("invalid zip central directory signature".into());
-        }
-        let version_made_by = read_u16_le(bytes, pos + 4)?;
-        let name_len = read_u16_le(bytes, pos + 28)? as usize;
-        let extra_len = read_u16_le(bytes, pos + 30)? as usize;
-        let comment_len = read_u16_le(bytes, pos + 32)? as usize;
-        let ext_attr = read_u32_le(bytes, pos + 38)?;
-        let creator_os = version_made_by >> 8;
-        if creator_os == 3 || creator_os == 19 {
-            let unix_mode = (ext_attr >> 16) & 0o170000;
-            if !matches!(unix_mode, 0 | 0o100000 | 0o040000) {
-                return Err(format!(
-                    "zip archive contains forbidden symlink or special file mode 0o{unix_mode:o}"
-                ));
-            }
-        }
-        pos = pos
-            .checked_add(46)
-            .and_then(|v| v.checked_add(name_len))
-            .and_then(|v| v.checked_add(extra_len))
-            .and_then(|v| v.checked_add(comment_len))
-            .ok_or_else(|| "zip central directory entry overflow".to_owned())?;
-    }
-    Ok(())
 }
 
 // =============================================================================
@@ -1035,11 +1175,11 @@ mod tests {
         let cd = cd_off as usize;
         macos_sym[cd + 4..cd + 6].copy_from_slice(&((19u16 << 8) | 20u16).to_le_bytes());
         macos_sym[cd + 38..cd + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
-        assert!(check_zip_central_dir_for_symlinks(&macos_sym).is_err());
+        assert!(parse_zip_central_directory(&macos_sym).is_err());
 
         let mut unix_fifo = dzip.clone();
         unix_fifo[cd + 38..cd + 42].copy_from_slice(&(0o010644u32 << 16).to_le_bytes());
-        assert!(check_zip_central_dir_for_symlinks(&unix_fifo).is_err());
+        assert!(parse_zip_central_directory(&unix_fifo).is_err());
 
         // Corrupt 1 bit of CRC and assert failure
         let mut bad_crc_zip = dzip;

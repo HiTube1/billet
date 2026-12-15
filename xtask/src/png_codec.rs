@@ -329,7 +329,21 @@ fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let has_dict = (flg & 0x20) != 0;
     let start = if has_dict { 6 } else { 2 };
     let payload = data.get(start..data.len() - 4).ok_or("zlib slice OOB")?;
-    inflate_raw(payload, max_out)
+    let adler_bytes = data.get(data.len() - 4..).ok_or("zlib adler OOB")?;
+    let expected_adler = u32::from_be_bytes([
+        adler_bytes[0],
+        adler_bytes[1],
+        adler_bytes[2],
+        adler_bytes[3],
+    ]);
+    let out = inflate_raw(payload, max_out)?;
+    let actual_adler = adler32(&out);
+    if actual_adler != expected_adler {
+        return Err(format!(
+            "zlib Adler-32 mismatch: expected {expected_adler:#010x}, got {actual_adler:#010x}"
+        ));
+    }
+    Ok(out)
 }
 
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
@@ -373,6 +387,16 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
             return Err("truncated PNG chunk".to_string());
         }
         let cdata = bytes.get(data_start..data_end).ok_or("chunk data OOB")?;
+        let crc_bytes = bytes.get(data_end..data_end + 4).ok_or("chunk CRC OOB")?;
+        let expected_crc =
+            u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+        let type_and_data = bytes.get(pos + 4..data_end).ok_or("chunk CRC slice OOB")?;
+        let actual_crc = crc32_ieee(type_and_data);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "PNG chunk CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
         match ctype {
             b"IHDR" => {
                 if cdata.len() != 13 {

@@ -62,12 +62,14 @@ fn opt_func(func: &mut IrFunc) {
                 }
                 IrOp::Cast {
                     src,
+                    from_width,
+                    from_signed,
                     to_width,
                     to_signed,
-                    ..
                 } => {
                     if let (Some(d), Some(&c)) = (inst.dst, consts.get(&src)) {
-                        let folded = normalize_int_width(c, to_width, to_signed);
+                        let src_norm = normalize_int_width(c, from_width, from_signed);
+                        let folded = normalize_int_width(src_norm, to_width, to_signed);
                         inst.op = IrOp::ConstInt(folded);
                         consts.insert(d, folded);
                     }

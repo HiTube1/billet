@@ -233,6 +233,12 @@ fn link_elf_dynamic(
     let plt_funcs: Vec<String> = plt_funcs_set.iter().cloned().collect();
     let mut exported_set: BTreeSet<String> = BTreeSet::new();
     for exp in &obj.exports {
+        crate::validate_c_string_name(exp, "ELF export symbol")?;
+        if plt_funcs_set.contains(exp) {
+            return Err(LinkError::InvalidSymbolName(format!(
+                "duplicate ELF dynamic symbol `{exp}` (both imported and exported)"
+            )));
+        }
         exported_set.insert(exp.clone());
     }
     let exported_funcs: Vec<String> = exported_set.into_iter().collect();
@@ -241,6 +247,7 @@ fn link_elf_dynamic(
     let mut dynstr: Vec<u8> = vec![0];
     let mut needed_offsets: Vec<u64> = Vec::with_capacity(needed_libs.len());
     for lib in needed_libs {
+        crate::validate_c_string_name(lib, "ELF DT_NEEDED library")?;
         let off = u64::try_from(dynstr.len()).map_err(|_| LinkError::ImageOverflow)?;
         needed_offsets.push(off);
         dynstr.extend_from_slice(lib.as_bytes());
@@ -249,6 +256,7 @@ fn link_elf_dynamic(
     let soname_off = if is_shared {
         let off = u64::try_from(dynstr.len()).map_err(|_| LinkError::ImageOverflow)?;
         let name = obj.soname.as_deref().unwrap_or("libbillet_mod.so");
+        crate::validate_c_string_name(name, "ELF DT_SONAME")?;
         dynstr.extend_from_slice(name.as_bytes());
         dynstr.push(0);
         Some(off)
@@ -259,6 +267,7 @@ fn link_elf_dynamic(
     let mut plt_name_offs: Vec<u32> = Vec::with_capacity(plt_funcs.len());
     let mut plt_index_map: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, func) in plt_funcs.iter().enumerate() {
+        crate::validate_c_string_name(func, "ELF PLT import symbol")?;
         let off = u32::try_from(dynstr.len()).map_err(|_| LinkError::ImageOverflow)?;
         plt_name_offs.push(off);
         plt_index_map.insert(func.clone(), idx);

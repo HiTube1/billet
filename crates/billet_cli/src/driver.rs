@@ -21,10 +21,12 @@ pub struct EmitFlags {
 fn write_stdout_safe(text: &str) {
     use std::io::{self, Write as _};
     let mut out = io::stdout().lock();
-    if let Err(e) = out.write_all(text.as_bytes()) {
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         if e.kind() == io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
+        eprintln!("billet: stdout write error: {e}");
+        std::process::exit(1);
     }
 }
 

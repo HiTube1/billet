@@ -118,12 +118,43 @@ pub fn run_test_examples() -> ExitCode {
                     failures.push(format!("copy example project {dir_name}: {e}"));
                     continue;
                 }
-                let out = Command::new(&anvil)
-                    .args(["run"])
+                let mut cmd = Command::new(&anvil);
+                cmd.args(["run"])
                     .env("BILLET_BIN", &billet)
                     .env("BILLET_HOME", &repo_root)
-                    .current_dir(&proj_copy)
-                    .output();
+                    .current_dir(&proj_copy);
+                if dir_name == "ffi_demo" {
+                    let rt_out_dir = tmp.join("rt_lib");
+                    let _ = fs::create_dir_all(&rt_out_dir);
+                    let rt_lib_name = if cfg!(windows) {
+                        "billet_rt.dll"
+                    } else {
+                        "libbillet_rt.so"
+                    };
+                    let rt_lib_path = rt_out_dir.join(rt_lib_name);
+                    let rt_build = Command::new(&billet)
+                        .args(["build", "--emit", "shared"])
+                        .arg(repo_root.join("lib").join("runtime").join("billet_rt.blt"))
+                        .arg("-o")
+                        .arg(&rt_lib_path)
+                        .env("BILLET_HOME", &repo_root)
+                        .output();
+                    if !rt_build.as_ref().is_ok_and(|o| o.status.success()) {
+                        failures
+                            .push("failed to build billet_rt shared library for ffi_demo".into());
+                    }
+                    if cfg!(windows) {
+                        let cur_path = env::var("PATH").unwrap_or_default();
+                        cmd.env("PATH", format!("{};{cur_path}", rt_out_dir.display()));
+                    } else {
+                        let cur_ld = env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                        cmd.env(
+                            "LD_LIBRARY_PATH",
+                            format!("{}:{cur_ld}", rt_out_dir.display()),
+                        );
+                    }
+                }
+                let out = cmd.output();
                 match out {
                     Ok(o) => {
                         let stderr = String::from_utf8_lossy(&o.stderr);

@@ -238,42 +238,50 @@ pub fn run_audit() -> ExitCode {
 
     // Check that temp-executable helpers (`write_unique_temp_exe`, `run_native`) never use `0o755`.
     for temp_exe_path in [
-        Path::new("crates/billet_cli/src/safe_path.rs"),
+        Path::new("bltl/src/safe_path.rs"),
         Path::new("xtask/src/fuzz.rs"),
     ] {
-        if let Ok(text) = fs::read_to_string(temp_exe_path) {
-            let mut in_temp_fn = false;
-            let mut brace_depth: usize = 0;
-            let mut seen_open = false;
-            for (idx, raw_line) in text.lines().enumerate() {
-                let line_no = idx + 1;
-                let (code, _) = strip_comments_and_strings(raw_line);
-                if !in_temp_fn
-                    && (code.contains("fn write_unique_temp_exe(")
-                        || code.contains("let run_native =")
-                        || code.contains("fn run_native("))
-                {
-                    in_temp_fn = true;
-                    brace_depth = 0;
-                    seen_open = false;
+        match fs::read_to_string(temp_exe_path) {
+            Ok(text) => {
+                let mut in_temp_fn = false;
+                let mut brace_depth: usize = 0;
+                let mut seen_open = false;
+                for (idx, raw_line) in text.lines().enumerate() {
+                    let line_no = idx + 1;
+                    let (code, _) = strip_comments_and_strings(raw_line);
+                    if !in_temp_fn
+                        && (code.contains("fn write_unique_temp_exe(")
+                            || code.contains("let run_native =")
+                            || code.contains("fn run_native("))
+                    {
+                        in_temp_fn = true;
+                        brace_depth = 0;
+                        seen_open = false;
+                    }
+                    if in_temp_fn {
+                        let opens = code.chars().filter(|&c| c == '{').count();
+                        let closes = code.chars().filter(|&c| c == '}').count();
+                        if opens > 0 {
+                            seen_open = true;
+                        }
+                        if code.contains("0o755") {
+                            violations.push(format!(
+                                "{}:{line_no}: forbidden `0o755` on temporary executable (use `0o700`)",
+                                temp_exe_path.display()
+                            ));
+                        }
+                        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+                        if seen_open && brace_depth == 0 {
+                            in_temp_fn = false;
+                        }
+                    }
                 }
-                if in_temp_fn {
-                    let opens = code.chars().filter(|&c| c == '{').count();
-                    let closes = code.chars().filter(|&c| c == '}').count();
-                    if opens > 0 {
-                        seen_open = true;
-                    }
-                    if code.contains("0o755") {
-                        violations.push(format!(
-                            "{}:{line_no}: forbidden `0o755` on temporary executable (use `0o700`)",
-                            temp_exe_path.display()
-                        ));
-                    }
-                    brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
-                    if seen_open && brace_depth == 0 {
-                        in_temp_fn = false;
-                    }
-                }
+            }
+            Err(e) => {
+                violations.push(format!(
+                    "audit fail-closed: cannot read `{}` for 0o755 temp-exe check: {e}",
+                    temp_exe_path.display()
+                ));
             }
         }
     }

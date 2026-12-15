@@ -383,7 +383,7 @@ fn emit_os_env(
                     reg,
                 });
             }
-            enc.mov_r32_imm32(Reg::Rax, 4168); // 3*8 + 4168 + rbp(8)+ret(8) = 4208 (16B aligned)
+            enc.mov_r32_imm32(Reg::Rax, 8264); // 3*8 + 8264 + rbp(8)+ret(8) = 8304 (16B aligned)
             let p_chk = enc.call_rel32();
             push_reloc(
                 relocs,
@@ -392,10 +392,10 @@ fn emit_os_env(
                     target_sym: "__billet_chkstk".into(),
                 },
             )?;
-            enc.sub_r64_imm32(Reg::Rsp, 4168);
+            enc.sub_r64_imm32(Reg::Rsp, 8264);
             ops.push(UnwindOp::Alloc {
                 prolog_off: checked_prolog_off(sym_pos(enc)?, start)?,
-                size: 4168,
+                size: 8264,
             });
             enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
             let prolog_end = sym_pos(enc)?;
@@ -434,6 +434,55 @@ fn emit_os_env(
                 },
             )?;
 
+            // If out_len < 4096, query into a 4096-byte scratch buffer at [rbp + 4160]
+            // so exact-length buffers (out_len == value_len) and empty env vars (out_len == 0)
+            // succeed without requiring an extra NUL byte from the caller.
+            enc.cmp_r64_imm32(Reg::R13, 4096);
+            let jae_large = enc.jcc_rel32(CondCode::Ae);
+
+            enc.lea_r64_mem(Reg::Rcx, Reg::Rbp, 64);
+            enc.lea_r64_mem(Reg::Rdx, Reg::Rbp, 4160);
+            enc.mov_r32_imm32(Reg::R8, 4096);
+            let p_env_s = enc.call_rip_rel32();
+            push_reloc(
+                relocs,
+                p_env_s,
+                RelocKind::Win64ImportRipRel32 {
+                    dll: "kernel32.dll".into(),
+                    func: "GetEnvironmentVariableA".into(),
+                },
+            )?;
+            enc.mov_r32_r32(Reg::Rax, Reg::Rax);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_zero_s = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rax, 4096);
+            let jae_small_s1 = enc.jcc_rel32(CondCode::Ae);
+            enc.cmp_r64_r64(Reg::Rax, Reg::R13);
+            let ja_small_s2 = enc.jcc_rel32(CondCode::A);
+            // Copy rax bytes from [rbp + 4160] to R12
+            enc.mov_r64_r64(Reg::R8, Reg::Rax);
+            enc.lea_r64_mem(Reg::R9, Reg::Rbp, 4160);
+            enc.xor_r32_r32(Reg::Rcx, Reg::Rcx);
+            let env_copy_loop = enc.pos();
+            enc.cmp_r64_r64(Reg::Rcx, Reg::R8);
+            let jae_env_copy_done = enc.jcc_rel32(CondCode::Ae);
+            enc.mov_r64_r64(Reg::R10, Reg::R9);
+            enc.add_r64_r64(Reg::R10, Reg::Rcx);
+            enc.movzx_r64_m8(Reg::Rdx, Reg::R10, 0);
+            enc.mov_r64_r64(Reg::R10, Reg::R12);
+            enc.add_r64_r64(Reg::R10, Reg::Rcx);
+            enc.mov_m8_r8(Reg::R10, 0, Reg::Rdx);
+            enc.add_r64_imm32(Reg::Rcx, 1);
+            let j_env_copy = enc.jmp_rel32();
+            enc.patch_rel32_local(j_env_copy, env_copy_loop)?;
+            let env_copy_done = enc.pos();
+            enc.patch_rel32_local(jae_env_copy_done, env_copy_done)?;
+            enc.mov_mem_r64(Reg::R14, 0, Reg::R8);
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            let j_done_s = enc.jmp_rel32();
+
+            let l_large = enc.pos();
+            enc.patch_rel32_local(jae_large, l_large)?;
             enc.lea_r64_mem(Reg::Rcx, Reg::Rbp, 64);
             enc.mov_r64_r64(Reg::Rdx, Reg::R12);
             enc.mov_r64_r64(Reg::R8, Reg::R13);
@@ -462,6 +511,7 @@ fn emit_os_env(
             let j_done = enc.jmp_rel32();
 
             let l_zero = enc.pos();
+            enc.patch_rel32_local(jz_zero_s, l_zero)?;
             enc.patch_rel32_local(jz_zero, l_zero)?;
             let p_le = enc.call_rip_rel32();
             push_reloc(
@@ -493,15 +543,18 @@ fn emit_os_env(
             let j_done3 = enc.jmp_rel32();
 
             let small = enc.pos();
+            enc.patch_rel32_local(jae_small_s1, small)?;
+            enc.patch_rel32_local(ja_small_s2, small)?;
             enc.patch_rel32_local(ja_small, small)?;
             enc.mov_r32_imm32(Reg::Rax, 1); // 1 + BufferTooSmall(0)
 
             let done = enc.pos();
+            enc.patch_rel32_local(j_done_s, done)?;
             enc.patch_rel32_local(j_done, done)?;
             enc.patch_rel32_local(j_done_io, done)?;
             enc.patch_rel32_local(j_done2, done)?;
             enc.patch_rel32_local(j_done3, done)?;
-            enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 4168);
+            enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 8264);
             enc.pop_r64(Reg::R14);
             enc.pop_r64(Reg::R13);
             enc.pop_r64(Reg::R12);
@@ -511,7 +564,7 @@ fn emit_os_env(
                 start,
                 end: sym_pos(enc)?,
                 prolog_size: checked_prolog_off(prolog_end, start)?,
-                stack_alloc: 4168,
+                stack_alloc: 8264,
                 saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13, Reg::R14],
                 ops,
             });
@@ -598,10 +651,161 @@ fn emit_os_env(
             let j_ret = enc.jmp_rel32();
 
             let nf = enc.pos();
-            enc.patch_rel32_local(jz_envp_null, nf)?;
             enc.patch_rel32_local(jz_nf, nf)?;
             enc.mov_r32_imm32(Reg::Rax, 3);
             let j_ret2 = enc.jmp_rel32();
+
+            // SharedLib (.so) fallback when .bss envp == NULL: read /proc/self/environ via raw syscalls.
+            let l_proc_fallback = enc.pos();
+            enc.patch_rel32_local(jz_envp_null, l_proc_fallback)?;
+            enc.push_r64(Reg::Rbx);
+            enc.push_r64(Reg::R15);
+            enc.sub_r64_imm32(Reg::Rsp, 16448);
+            enc.mov_mem_r64(Reg::Rsp, 16416, Reg::R8); // save key_ptr
+            enc.mov_mem_r64(Reg::Rsp, 16424, Reg::R9); // save key_len
+                                                       // Write "/proc/self/environ\0" at [rsp + 0..24]
+            enc.mov_r64_imm64(Reg::Rax, 0x6573_2F63_6F72_702F_i64);
+            enc.mov_mem_r64(Reg::Rsp, 0, Reg::Rax);
+            enc.mov_r64_imm64(Reg::Rax, 0x7269_766E_652F_666C_i64);
+            enc.mov_mem_r64(Reg::Rsp, 8, Reg::Rax);
+            enc.mov_r64_imm64(Reg::Rax, 0x0000_0000_0000_6E6F_i64);
+            enc.mov_mem_r64(Reg::Rsp, 16, Reg::Rax);
+            // SYS_openat(AT_FDCWD=-100, "/proc/self/environ", O_RDONLY=0, 0)
+            enc.mov_r64_imm64(Reg::Rdi, -100);
+            enc.mov_r64_r64(Reg::Rsi, Reg::Rsp);
+            enc.xor_r32_r32(Reg::Rdx, Reg::Rdx);
+            enc.xor_r32_r32(Reg::R10, Reg::R10);
+            enc.mov_r32_imm32(Reg::Rax, 257);
+            enc.syscall();
+            enc.cmp_r64_imm32(Reg::Rax, -4095);
+            let jae_proc_nf = enc.jcc_rel32(CondCode::Ae);
+            enc.mov_r64_r64(Reg::Rbx, Reg::Rax); // fd
+            enc.xor_r32_r32(Reg::R15, Reg::R15); // total read
+            let proc_read_loop = enc.pos();
+            enc.mov_r32_imm32(Reg::Rdx, 16384);
+            enc.sub_r64_r64(Reg::Rdx, Reg::R15);
+            enc.test_r64_r64(Reg::Rdx, Reg::Rdx);
+            let jz_proc_read_done = enc.jcc_rel32(CondCode::E);
+            enc.mov_r64_r64(Reg::Rdi, Reg::Rbx);
+            enc.lea_r64_mem(Reg::Rsi, Reg::Rsp, 32);
+            enc.add_r64_r64(Reg::Rsi, Reg::R15);
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax); // SYS_read
+            enc.syscall();
+            enc.cmp_r64_imm32(Reg::Rax, -4); // -EINTR
+            let je_proc_eintr = enc.jcc_rel32(CondCode::E);
+            enc.patch_rel32_local(je_proc_eintr, proc_read_loop)?;
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jle_proc_read_done = enc.jcc_rel32(CondCode::Le);
+            enc.add_r64_r64(Reg::R15, Reg::Rax);
+            let j_proc_read = enc.jmp_rel32();
+            enc.patch_rel32_local(j_proc_read, proc_read_loop)?;
+            let proc_read_done = enc.pos();
+            enc.patch_rel32_local(jz_proc_read_done, proc_read_done)?;
+            enc.patch_rel32_local(jle_proc_read_done, proc_read_done)?;
+            // SYS_close(fd)
+            enc.mov_r64_r64(Reg::Rdi, Reg::Rbx);
+            enc.mov_r32_imm32(Reg::Rax, 3);
+            enc.syscall();
+            // Restore key_ptr (R8), key_len (R9)
+            enc.mov_r64_mem(Reg::R8, Reg::Rsp, 16416);
+            enc.mov_r64_mem(Reg::R9, Reg::Rsp, 16424);
+            // Scan NUL-separated entries in [rsp+32 .. rsp+32+r15)
+            enc.lea_r64_mem(Reg::R10, Reg::Rsp, 32); // cursor
+            enc.mov_r64_r64(Reg::R11, Reg::R10);
+            enc.add_r64_r64(Reg::R11, Reg::R15); // end
+            let proc_entry_loop = enc.pos();
+            enc.cmp_r64_r64(Reg::R10, Reg::R11);
+            let jae_proc_nf2 = enc.jcc_rel32(CondCode::Ae);
+            enc.xor_r32_r32(Reg::Rcx, Reg::Rcx);
+            let proc_cmp_loop = enc.pos();
+            enc.cmp_r64_r64(Reg::Rcx, Reg::R9);
+            let jae_proc_eq = enc.jcc_rel32(CondCode::Ae);
+            enc.mov_r64_r64(Reg::Rdi, Reg::R10);
+            enc.add_r64_r64(Reg::Rdi, Reg::Rcx);
+            enc.cmp_r64_r64(Reg::Rdi, Reg::R11);
+            let jae_proc_nf3 = enc.jcc_rel32(CondCode::Ae);
+            enc.movzx_r64_m8(Reg::Rax, Reg::Rdi, 0);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_proc_next = enc.jcc_rel32(CondCode::E);
+            enc.mov_r64_r64(Reg::Rsi, Reg::R8);
+            enc.add_r64_r64(Reg::Rsi, Reg::Rcx);
+            enc.movzx_r64_m8(Reg::Rdx, Reg::Rsi, 0);
+            enc.cmp_r64_r64(Reg::Rax, Reg::Rdx);
+            let jne_proc_next = enc.jcc_rel32(CondCode::Ne);
+            enc.add_r64_imm32(Reg::Rcx, 1);
+            let j_proc_cmp = enc.jmp_rel32();
+            enc.patch_rel32_local(j_proc_cmp, proc_cmp_loop)?;
+            let proc_eq = enc.pos();
+            enc.patch_rel32_local(jae_proc_eq, proc_eq)?;
+            enc.mov_r64_r64(Reg::Rdi, Reg::R10);
+            enc.add_r64_r64(Reg::Rdi, Reg::R9);
+            enc.cmp_r64_r64(Reg::Rdi, Reg::R11);
+            let jae_proc_nf4 = enc.jcc_rel32(CondCode::Ae);
+            enc.movzx_r64_m8(Reg::Rax, Reg::Rdi, 0);
+            enc.cmp_r64_imm32(Reg::Rax, 61); // '='
+            let je_proc_found = enc.jcc_rel32(CondCode::E);
+            // Skip to next NUL
+            let proc_next = enc.pos();
+            enc.patch_rel32_local(jz_proc_next, proc_next)?;
+            enc.patch_rel32_local(jne_proc_next, proc_next)?;
+            let proc_skip_loop = enc.pos();
+            enc.cmp_r64_r64(Reg::R10, Reg::R11);
+            let jae_proc_nf5 = enc.jcc_rel32(CondCode::Ae);
+            enc.movzx_r64_m8(Reg::Rax, Reg::R10, 0);
+            enc.add_r64_imm32(Reg::R10, 1);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jnz_proc_skip = enc.jcc_rel32(CondCode::Ne);
+            enc.patch_rel32_local(jnz_proc_skip, proc_skip_loop)?;
+            let j_proc_entry = enc.jmp_rel32();
+            enc.patch_rel32_local(j_proc_entry, proc_entry_loop)?;
+
+            let proc_found = enc.pos();
+            enc.patch_rel32_local(je_proc_found, proc_found)?;
+            enc.add_r64_imm32(Reg::Rdi, 1); // val_ptr
+            enc.xor_r32_r32(Reg::Rcx, Reg::Rcx);
+            let proc_vlen = enc.pos();
+            enc.mov_r64_r64(Reg::Rsi, Reg::Rdi);
+            enc.add_r64_r64(Reg::Rsi, Reg::Rcx);
+            enc.cmp_r64_r64(Reg::Rsi, Reg::R11);
+            let jae_proc_vlen_done = enc.jcc_rel32(CondCode::Ae);
+            enc.movzx_r64_m8(Reg::Rax, Reg::Rsi, 0);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_proc_vlen_done = enc.jcc_rel32(CondCode::E);
+            enc.add_r64_imm32(Reg::Rcx, 1);
+            let j_pvl = enc.jmp_rel32();
+            enc.patch_rel32_local(j_pvl, proc_vlen)?;
+            let proc_vlen_done = enc.pos();
+            enc.patch_rel32_local(jae_proc_vlen_done, proc_vlen_done)?;
+            enc.patch_rel32_local(jz_proc_vlen_done, proc_vlen_done)?;
+            enc.cmp_r64_r64(Reg::Rcx, Reg::R13);
+            let ja_proc_small = enc.jcc_rel32(CondCode::A);
+            enc.mov_mem_r64(Reg::R14, 0, Reg::Rcx);
+            enc.mov_r64_r64(Reg::Rsi, Reg::Rdi);
+            enc.mov_r64_r64(Reg::Rdi, Reg::R12);
+            enc.rep_movsb();
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            let j_proc_done = enc.jmp_rel32();
+
+            let proc_small = enc.pos();
+            enc.patch_rel32_local(ja_proc_small, proc_small)?;
+            enc.mov_r32_imm32(Reg::Rax, 1);
+            let j_proc_done2 = enc.jmp_rel32();
+
+            let proc_nf = enc.pos();
+            enc.patch_rel32_local(jae_proc_nf, proc_nf)?;
+            enc.patch_rel32_local(jae_proc_nf2, proc_nf)?;
+            enc.patch_rel32_local(jae_proc_nf3, proc_nf)?;
+            enc.patch_rel32_local(jae_proc_nf4, proc_nf)?;
+            enc.patch_rel32_local(jae_proc_nf5, proc_nf)?;
+            enc.mov_r32_imm32(Reg::Rax, 3);
+
+            let proc_epilog = enc.pos();
+            enc.patch_rel32_local(j_proc_done, proc_epilog)?;
+            enc.patch_rel32_local(j_proc_done2, proc_epilog)?;
+            enc.add_r64_imm32(Reg::Rsp, 16448);
+            enc.pop_r64(Reg::R15);
+            enc.pop_r64(Reg::Rbx);
+            let j_ret_proc = enc.jmp_rel32();
 
             let small = enc.pos();
             enc.patch_rel32_local(ja_small, small)?;
@@ -610,6 +814,7 @@ fn emit_os_env(
             let done = enc.pos();
             enc.patch_rel32_local(j_ret, done)?;
             enc.patch_rel32_local(j_ret2, done)?;
+            enc.patch_rel32_local(j_ret_proc, done)?;
             enc.pop_r64(Reg::R14);
             enc.pop_r64(Reg::R13);
             enc.pop_r64(Reg::R12);
@@ -637,17 +842,26 @@ fn emit_os_cwd(
                 prolog_off: checked_prolog_off(sym_pos(enc)?, start)?,
                 reg: Reg::Rbp,
             });
-            for reg in [Reg::R12, Reg::R13] {
+            for reg in [Reg::R12, Reg::R13, Reg::R14] {
                 enc.push_r64(reg);
                 ops.push(UnwindOp::PushNonvol {
                     prolog_off: checked_prolog_off(sym_pos(enc)?, start)?,
                     reg,
                 });
             }
-            enc.sub_r64_imm32(Reg::Rsp, 48); // 2*8 + 48 + 8 + 8 = 80 (16B aligned)
+            enc.mov_r32_imm32(Reg::Rax, 4152); // 3*8 + 4152 + rbp(8) + ret(8) = 4192 (16B aligned)
+            let p_chk = enc.call_rel32();
+            push_reloc(
+                relocs,
+                p_chk,
+                RelocKind::TextRel32 {
+                    target_sym: "__billet_chkstk".into(),
+                },
+            )?;
+            enc.sub_r64_imm32(Reg::Rsp, 4152);
             ops.push(UnwindOp::Alloc {
                 prolog_off: checked_prolog_off(sym_pos(enc)?, start)?,
-                size: 48,
+                size: 4152,
             });
             enc.mov_r64_r64(Reg::Rbp, Reg::Rsp);
             let prolog_end = sym_pos(enc)?;
@@ -655,10 +869,58 @@ fn emit_os_cwd(
                 prolog_off: checked_prolog_off(prolog_end, start)?,
             });
 
-            enc.mov_r64_r64(Reg::R12, Reg::Rdx); // out_len
-            enc.mov_r64_r64(Reg::R13, Reg::R8); // out_n_ptr
-            enc.mov_r64_r64(Reg::Rdx, Reg::Rcx); // lpBuffer
-            enc.mov_r64_r64(Reg::Rcx, Reg::R12); // nBufferLength
+            enc.mov_r64_r64(Reg::R12, Reg::Rcx); // out_ptr
+            enc.mov_r64_r64(Reg::R13, Reg::Rdx); // out_len
+            enc.mov_r64_r64(Reg::R14, Reg::R8); // out_n_ptr
+
+            // Use 4096-byte stack scratch buffer at [rbp + 48] when out_len < 4096 so
+            // exact-length buffers (out_len == cwd_len) succeed without needing a trailing NUL.
+            enc.cmp_r64_imm32(Reg::R13, 4096);
+            let jae_large = enc.jcc_rel32(CondCode::Ae);
+
+            enc.mov_r32_imm32(Reg::Rcx, 4096);
+            enc.lea_r64_mem(Reg::Rdx, Reg::Rbp, 48);
+            let p_cwd_s = enc.call_rip_rel32();
+            push_reloc(
+                relocs,
+                p_cwd_s,
+                RelocKind::Win64ImportRipRel32 {
+                    dll: "kernel32.dll".into(),
+                    func: "GetCurrentDirectoryA".into(),
+                },
+            )?;
+            enc.mov_r32_r32(Reg::Rax, Reg::Rax);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_err_s = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rax, 4096);
+            let jae_small_s1 = enc.jcc_rel32(CondCode::Ae);
+            enc.cmp_r64_r64(Reg::Rax, Reg::R13);
+            let ja_small_s2 = enc.jcc_rel32(CondCode::A);
+            enc.mov_r64_r64(Reg::R8, Reg::Rax);
+            enc.lea_r64_mem(Reg::R9, Reg::Rbp, 48);
+            enc.xor_r32_r32(Reg::Rcx, Reg::Rcx);
+            let cwd_copy_loop = enc.pos();
+            enc.cmp_r64_r64(Reg::Rcx, Reg::R8);
+            let jae_cwd_copy_done = enc.jcc_rel32(CondCode::Ae);
+            enc.mov_r64_r64(Reg::R10, Reg::R9);
+            enc.add_r64_r64(Reg::R10, Reg::Rcx);
+            enc.movzx_r64_m8(Reg::Rdx, Reg::R10, 0);
+            enc.mov_r64_r64(Reg::R10, Reg::R12);
+            enc.add_r64_r64(Reg::R10, Reg::Rcx);
+            enc.mov_m8_r8(Reg::R10, 0, Reg::Rdx);
+            enc.add_r64_imm32(Reg::Rcx, 1);
+            let j_cwd_copy = enc.jmp_rel32();
+            enc.patch_rel32_local(j_cwd_copy, cwd_copy_loop)?;
+            let cwd_copy_done = enc.pos();
+            enc.patch_rel32_local(jae_cwd_copy_done, cwd_copy_done)?;
+            enc.mov_mem_r64(Reg::R14, 0, Reg::R8);
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            let j_done_s = enc.jmp_rel32();
+
+            let l_large = enc.pos();
+            enc.patch_rel32_local(jae_large, l_large)?;
+            enc.mov_r64_r64(Reg::Rdx, Reg::R12); // lpBuffer
+            enc.mov_r64_r64(Reg::Rcx, Reg::R13); // nBufferLength
             enc.mov_r64_imm64(Reg::R10, 0x7FFF_FFFF_i64);
             enc.cmp_r64_r64(Reg::Rcx, Reg::R10);
             let jbe_ok = enc.jcc_rel32(CondCode::Be);
@@ -677,25 +939,30 @@ fn emit_os_cwd(
             enc.mov_r32_r32(Reg::Rax, Reg::Rax);
             enc.test_r64_r64(Reg::Rax, Reg::Rax);
             let jz_err = enc.jcc_rel32(CondCode::E);
-            enc.cmp_r64_r64(Reg::Rax, Reg::R12);
+            enc.cmp_r64_r64(Reg::Rax, Reg::R13);
             let ja_small = enc.jcc_rel32(CondCode::Ae);
-            enc.mov_mem_r64(Reg::R13, 0, Reg::Rax);
+            enc.mov_mem_r64(Reg::R14, 0, Reg::Rax);
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
             let j_done = enc.jmp_rel32();
 
             let err = enc.pos();
+            enc.patch_rel32_local(jz_err_s, err)?;
             enc.patch_rel32_local(jz_err, err)?;
             enc.mov_r32_imm32(Reg::Rax, 4); // 1 + IoError(3)
             let j_done2 = enc.jmp_rel32();
 
             let small = enc.pos();
+            enc.patch_rel32_local(jae_small_s1, small)?;
+            enc.patch_rel32_local(ja_small_s2, small)?;
             enc.patch_rel32_local(ja_small, small)?;
             enc.mov_r32_imm32(Reg::Rax, 1); // 1 + BufferTooSmall(0)
 
             let done = enc.pos();
+            enc.patch_rel32_local(j_done_s, done)?;
             enc.patch_rel32_local(j_done, done)?;
             enc.patch_rel32_local(j_done2, done)?;
-            enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 48);
+            enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 4152);
+            enc.pop_r64(Reg::R14);
             enc.pop_r64(Reg::R13);
             enc.pop_r64(Reg::R12);
             enc.pop_r64(Reg::Rbp);
@@ -704,15 +971,64 @@ fn emit_os_cwd(
                 start,
                 end: sym_pos(enc)?,
                 prolog_size: checked_prolog_off(prolog_end, start)?,
-                stack_alloc: 48,
-                saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13],
+                stack_alloc: 4152,
+                saved_regs: vec![Reg::Rbp, Reg::R12, Reg::R13, Reg::R14],
                 ops,
             });
         }
         Target::LinuxX64 => {
             // rdi = out_ptr, rsi = out_len, rdx = out_n_ptr
-            enc.test_r64_r64(Reg::Rsi, Reg::Rsi);
-            let jz_small = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rsi, 4096);
+            let jae_large = enc.jcc_rel32(CondCode::Ae);
+
+            // Scratch path for out_len < 4096 so exact-length buffers (out_len == cwd_len) succeed
+            enc.push_r64(Reg::R12);
+            enc.push_r64(Reg::R13);
+            enc.push_r64(Reg::R14);
+            enc.sub_r64_imm32(Reg::Rsp, 4096);
+            enc.mov_r64_r64(Reg::R12, Reg::Rdi);
+            enc.mov_r64_r64(Reg::R13, Reg::Rsi);
+            enc.mov_r64_r64(Reg::R14, Reg::Rdx);
+            enc.mov_r64_r64(Reg::Rdi, Reg::Rsp);
+            enc.mov_r32_imm32(Reg::Rsi, 4096);
+            enc.mov_r32_imm32(Reg::Rax, 79); // SYS_getcwd
+            enc.syscall();
+            enc.cmp_r64_imm32(Reg::Rax, -34); // -ERANGE
+            let je_small_s = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rax, -4095);
+            let jae_err_s = enc.jcc_rel32(CondCode::Ae);
+            enc.sub_r64_imm32(Reg::Rax, 1); // exclude NUL
+            enc.cmp_r64_r64(Reg::Rax, Reg::R13);
+            let ja_small_s = enc.jcc_rel32(CondCode::A);
+            enc.mov_mem_r64(Reg::R14, 0, Reg::Rax);
+            enc.mov_r64_r64(Reg::Rcx, Reg::Rax);
+            enc.mov_r64_r64(Reg::Rsi, Reg::Rsp);
+            enc.mov_r64_r64(Reg::Rdi, Reg::R12);
+            enc.rep_movsb();
+            enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            let j_done_s = enc.jmp_rel32();
+
+            let small_s = enc.pos();
+            enc.patch_rel32_local(je_small_s, small_s)?;
+            enc.patch_rel32_local(ja_small_s, small_s)?;
+            enc.mov_r32_imm32(Reg::Rax, 1);
+            let j_done_s2 = enc.jmp_rel32();
+
+            let err_s = enc.pos();
+            enc.patch_rel32_local(jae_err_s, err_s)?;
+            enc.mov_r32_imm32(Reg::Rax, 4);
+
+            let done_s = enc.pos();
+            enc.patch_rel32_local(j_done_s, done_s)?;
+            enc.patch_rel32_local(j_done_s2, done_s)?;
+            enc.add_r64_imm32(Reg::Rsp, 4096);
+            enc.pop_r64(Reg::R14);
+            enc.pop_r64(Reg::R13);
+            enc.pop_r64(Reg::R12);
+            enc.ret();
+
+            let l_large = enc.pos();
+            enc.patch_rel32_local(jae_large, l_large)?;
             enc.mov_r64_r64(Reg::R8, Reg::Rdx); // out_n_ptr
             enc.mov_r32_imm32(Reg::Rax, 79); // SYS_getcwd
             enc.syscall();
@@ -726,7 +1042,6 @@ fn emit_os_cwd(
             enc.ret();
 
             let small = enc.pos();
-            enc.patch_rel32_local(jz_small, small)?;
             enc.patch_rel32_local(je_small, small)?;
             enc.mov_r32_imm32(Reg::Rax, 1);
             enc.ret();

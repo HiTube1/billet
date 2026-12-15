@@ -2,7 +2,30 @@
 
 All notable changes to Billet will be documented in this file.
 
-## [0.2.1] - 2026-12-15 (Stable)
+## [0.2.2] - 2026-12-15 (Verified Stable Release)
+
+### Audited Cleanroom Release — 32 Confirmed Fixes (`#1–#32`), 7 Architectural Refactorings, 10 Proactive Defenses & 20 New `xtask` Verification Algorithms (`#32–#51`)
+- **Release Hygiene & Packaging (`#5, #6, #7, #23, #24, #29, #30, #31, #32`):**
+  - Restored release truth: removed `?include_prereleases` from README badge, marked `v0.2.0.98` and `v0.2.1` as `[UNSTABLE]` pre-releases, gated `Verified Stable Release` banner on `IS_STABLE == 1`, and required `billet-${VER}-1.x86_64.rpm` in release checks.
+  - Gated `billet_rt.dll` staging strictly to `windows-x86_64` (never leaking x86_64 DLL into `x86`/`arm64` archives or MSIs).
+  - Quoted `set "PATH=[INSTALLFOLDER]bin;%PATH%"` and `set "BILLET_HOME=[INSTALLFOLDER]"` in `billet.wxs` Developer Prompt; preserved `--archive` basename and quoted `PATH_BLOCK` in `install.sh`.
+  - Added `%dir /usr/lib/billet` and `%config(noreplace) /etc/ld.so.conf.d/billet.conf` in `billet.spec`, `DEBIAN/conffiles` in `build-deb.sh`, and `examples/ffi_demo/anvil.spec` (with automatic `lib/runtime` SDK discovery in `bltl`).
+- **Anvil Supply-Chain & Archive Security (`#1, #2, #3, #4, #22`):**
+  - Rewrote ZIP extraction to Central-Directory-first (`EOCD -> CD -> LFH` cross-validation), rejecting `cd_size == 0`, duplicate/case-colliding entries, and Unix (`3`) / macOS (`19`) symlinks.
+  - Hardened TAR extraction to reject `< 512`B files, empty ZIP `PK\x05\x06`, zero-file archives, duplicates, and case collisions.
+  - Enforced strict `archive_sha256` verification in `verify_seal_strict`, symlink/reparse-point & root-confinement checks in `anvil test`, and unified `is_valid_billet_ident` / `pkg_name_to_ident` (`-` -> `_`).
+- **Compiler Frontend, `bltl` & Sema (`#8, #9, #10, #13, #14, #15`):**
+  - Replaced `bltl` mangling with injective length-prefixed `_B_<len><seg>...__`, added `E0220` for conflicting `use` aliases, and replaced flat local sets with full lexical `ScopeStack` in `AstCloner` and `rewrite_root_use_aliases`.
+  - Fixed `u64` literals above `i64::MAX` in `Resolution::Cast`, unified `top_level_names` collision checks across `const`/`proc`/`data`/`flag`/`extern`, and enforced `TypeContext { Value, Return, Pointee }` rejecting `T!void`.
+- **IR, Optimizer, x86-64 Codegen, Linker & Runtime (`#11, #12, #16, #17, #18, #19, #20, #21`):**
+  - Added `IrOp::may_trap_or_side_effect()` preserving dead trapping ops across `-O0`/`-O2`; normalized narrow integers uniformly across `Cast`, `interp.rs` `eval_binop`/comparisons, `opt.rs`, `inst.rs`, and `abi.rs` call arguments.
+  - Rejected empty/NUL symbol names (`LinkError::InvalidSymbolName`) and duplicate dynamic symbols in ELF; implemented `RelocKind::BssRipRel32` with 4th `.bss` section in PE32+.
+  - Fixed Win64 `os.env`/`os.cwd` and Linux `os.cwd` exact-length (`L`) and empty-var (`""`) handling via 4096B scratch buffers, added Linux `.so` `/proc/self/environ` fallback when `envp == 0`, added `std.fs.read_all` 1-byte overflow probe, and propagated non-`BrokenPipe` stdout flush errors (`ENOSPC`/`EIO`) in `billet`.
+- **Verification & Tooling (`#25, #26, #27, #28` + Algorithms `#32–#51`):**
+  - Verified PNG chunk CRC-32 and zlib Adler-32 in `png_codec.rs`; added `bltl/src/safe_path.rs` to `xtask audit`; switched all `xtask` temp dirs to `create_private_temp_dir`; preserved `target/coverage/billet.profdata` in `cov.rs`.
+  - Added 20 new `xtask` verification algorithms (`diff-ints`, `sema-matrix`, `bltl-scope`, `link-audit`, `rt-boundary`, `anvil-archive-fuzz`, `anvil-seal-mutate`, `anvil-e2e-names`, `verify-arch-matrix`, `sync-version`, `verify-installers`, `self-check`, `opt-trap-preserve`, `win64-stack-probe`, `bltl-graph-stress`, `manifest-roundtrip`, `repro-determinism`, `examples-gate`, `pkg-fhs-lint`, `release-truth-gate`) unified under `cargo xtask verify-all` (24 gates).
+
+## [0.2.1] - 2026-12-15 (Unstable / Pre-release — Superseded by v0.2.2)
 
 ### Audited Stable Release — 33 Confirmed Fixes (`#1–#33`) & 31 Automated Verification Algorithms
 - **Single-Source Versioning (`VERSION` + `xtask version-check`):** Unified version `0.2.1` across `Cargo.toml`, `build.rs`, `billet`/`anvil`, `billet.wxs`, `billet.spec`, `README.md`, `CHANGELOG.md`, `docs/GETTING_STARTED.md`, and `examples/file_io`.

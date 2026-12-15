@@ -15,6 +15,15 @@ export proc read_all(path: byte[], buf: mut byte[]) -> u64!FsErr {
         }
         total = total + n
     }
+    if total == buf.len {
+        var extra: byte[1] = zero
+        val more: u64 = fs.read(h, extra) catch e {
+            trap e
+        }
+        if more > 0 {
+            trap FsErr.IoError
+        }
+    }
     ret total
 }
 

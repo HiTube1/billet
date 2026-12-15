@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 billet_ast = { path = "../crates/billet_ast" }
+billet_bltl = { path = "../bltl" }
 billet_codegen_x64 = { path = "../crates/billet_codegen_x64" }
 billet_diag = { path = "../crates/billet_diag" }
 billet_ir = { path = "../crates/billet_ir" }

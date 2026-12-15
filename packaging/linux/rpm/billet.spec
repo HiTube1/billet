@@ -2,7 +2,7 @@
 %global __os_install_post %{nil}
 
 Name:           billet
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        Billet systems programming language, bltL standard library, and Anvil package manager
 
@@ -65,13 +65,19 @@ fi
 %files
 %{_bindir}/billet
 %{_bindir}/anvil
+%dir /usr/lib/billet
+%dir /usr/lib/billet/lib
+%dir /usr/lib/billet/lib/std
+%dir /usr/lib/billet/lib/sys
+%dir /usr/lib/billet/lib/runtime
+%dir %{_docdir}/%{name}
 /usr/lib/billet/lib/std/*
 /usr/lib/billet/lib/sys/*
 /usr/lib/billet/lib/runtime/*
 /usr/share/mime/packages/billet.xml
 /usr/share/icons/hicolor/256x256/mimetypes/text-x-billet.png
 /usr/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png
-/etc/ld.so.conf.d/billet.conf
+%config(noreplace) /etc/ld.so.conf.d/billet.conf
 %doc %{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/CHANGELOG.md
 %doc %{_docdir}/%{name}/docs

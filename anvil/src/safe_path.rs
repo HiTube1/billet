@@ -40,6 +40,81 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
     )
 }
 
+/// Returns true if `s` is a Billet language keyword (cannot be used as module/package identifier).
+#[must_use]
+pub fn is_billet_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "proc"
+            | "val"
+            | "mut"
+            | "const"
+            | "data"
+            | "flag"
+            | "if"
+            | "else"
+            | "rep"
+            | "for"
+            | "in"
+            | "cmp"
+            | "ret"
+            | "break"
+            | "cont"
+            | "raw"
+            | "at_ret"
+            | "zone"
+            | "catch"
+            | "trap"
+            | "use"
+            | "inc"
+            | "lib"
+            | "export"
+            | "extern"
+            | "as"
+            | "true"
+            | "false"
+            | "void"
+            | "null"
+            | "bool"
+            | "byte"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+    )
+}
+
+/// Shared Billet identifier validator (`[A-Za-z_][A-Za-z0-9_]*` and not a keyword).
+#[must_use]
+pub fn is_valid_billet_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    !is_billet_keyword(s)
+}
+
+/// Normalizes a validated package name (e.g. `my-lib`) into a valid Billet module identifier (`my_lib`).
+#[must_use]
+pub fn pkg_name_to_ident(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 pub fn validate_pkg_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 64 {
         return Err(format!(
@@ -64,6 +139,12 @@ pub fn validate_pkg_name(name: &str) -> Result<(), String> {
     if is_windows_reserved_device_name(name) {
         return Err(format!(
             "invalid package name `{name}`: Windows reserved device name forbidden"
+        ));
+    }
+    let ident = pkg_name_to_ident(name);
+    if !is_valid_billet_ident(&ident) {
+        return Err(format!(
+            "invalid package name `{name}`: collides with Billet keyword `{ident}`"
         ));
     }
     Ok(())

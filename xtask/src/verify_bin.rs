@@ -534,7 +534,8 @@ pub fn verify_pe32_plus(bytes: &[u8], label: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn verify_windows_seh_lookup(pe_bytes: &[u8]) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!("billet_seh_verify_{}.exe", std::process::id()));
+    let tmp_dir = crate::util::create_private_temp_dir("billet_seh_verify")?;
+    let tmp = tmp_dir.join("seh_verify.exe");
     fs::write(&tmp, pe_bytes).map_err(|e| format!("failed to write temp SEH exe: {e}"))?;
 
     // Run the compiled large-stack PE binary to confirm OS loader + __billet_chkstk execute cleanly,
@@ -544,12 +545,12 @@ fn verify_windows_seh_lookup(pe_bytes: &[u8]) -> Result<(), String> {
     let run_ok = match run_out {
         Ok(o) => o.status.success(),
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_dir_all(&tmp_dir);
             return Err(format!("failed to execute SEH test binary: {e}"));
         }
     };
     if !run_ok {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&tmp_dir);
         return Err("SEH large-stack binary exited non-zero".to_owned());
     }
 
@@ -617,7 +618,7 @@ Add-Type -TypeDefinition $code
     let out = Command::new("powershell")
         .args(["-NoProfile", "-Command", &ps_script])
         .output();
-    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_dir_all(&tmp_dir);
 
     let out = out.map_err(|e| format!("failed to spawn powershell for SEH check: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();

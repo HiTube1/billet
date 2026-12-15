@@ -133,6 +133,7 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
                 if !rdata.len().is_multiple_of(2) {
                     rdata.push(0);
                 }
+                crate::validate_c_string_name(func, "PE import symbol")?;
                 let hn_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
                 let hn_rva = rdata_rva
                     .checked_add(hn_off)
@@ -171,6 +172,7 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
                 iat_rva_map.insert((dll.clone(), func.clone()), iat_slot_rva);
             }
 
+            crate::validate_c_string_name(dll, "PE import DLL")?;
             let name_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
             let name_rva = rdata_rva
                 .checked_add(name_off)
@@ -271,10 +273,12 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
             .checked_add(dll_name_off)
             .ok_or(LinkError::ImageOverflow)?;
         let dll_name = obj.soname.as_deref().unwrap_or("billet_mod.dll");
+        crate::validate_c_string_name(dll_name, "PE export DLL")?;
         rdata.extend_from_slice(dll_name.as_bytes());
         rdata.push(0);
 
         for (idx, name) in exp_names.iter().enumerate() {
+            crate::validate_c_string_name(name, "PE export symbol")?;
             let str_off = u32::try_from(rdata.len()).map_err(|_| LinkError::ImageOverflow)?;
             let str_rva = rdata_rva
                 .checked_add(str_off)
@@ -346,9 +350,26 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     } else {
         align_up_u32(pdata_vsize, FILE_ALIGN)?
     };
-    let size_of_image = pdata_rva
+    let has_bss = obj.bss_size > 0
+        || obj
+            .relocs
+            .iter()
+            .any(|r| matches!(r.kind, RelocKind::BssRipRel32 { .. }));
+    let bss_rva = pdata_rva
         .checked_add(align_up_u32(pdata_vsize.max(1), SECTION_ALIGN)?)
         .ok_or(LinkError::ImageOverflow)?;
+    let bss_vsize = if has_bss {
+        u32::try_from(obj.bss_size.max(1)).map_err(|_| LinkError::ImageOverflow)?
+    } else {
+        0
+    };
+    let size_of_image = if has_bss {
+        bss_rva
+            .checked_add(align_up_u32(bss_vsize, SECTION_ALIGN)?)
+            .ok_or(LinkError::ImageOverflow)?
+    } else {
+        bss_rva
+    };
 
     // ASLR invariant: DYNAMIC_BASE (0x0040) without a .reloc table requires 100% RIP-relative
     // relocations and zero absolute (Abs64) fixups.
@@ -389,10 +410,14 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
                     .ok_or(LinkError::ImageOverflow)?;
                 patch_rel32(&mut text, reloc.patch_off, target_rva, next_ip_rva)?;
             }
-            RelocKind::BssRipRel32 { .. } => {
-                return Err(LinkError::UnsupportedReloc(
-                    "BssRipRel32 not supported in PE32+ image".into(),
-                ));
+            RelocKind::BssRipRel32 { bss_off } => {
+                if !has_bss || u64::from(*bss_off) >= obj.bss_size.max(1) {
+                    return Err(LinkError::ImageOverflow);
+                }
+                let target_rva = u64::from(bss_rva)
+                    .checked_add(u64::from(*bss_off))
+                    .ok_or(LinkError::ImageOverflow)?;
+                patch_rel32(&mut text, reloc.patch_off, target_rva, next_ip_rva)?;
             }
             RelocKind::Win64ImportRipRel32 { dll, func } => {
                 let key = (dll.to_ascii_lowercase(), func.clone());
@@ -409,8 +434,9 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         }
     }
 
-    // File offsets
-    let text_file_off = HEADERS_SIZE;
+    // File offsets (4 sections require 0x188 + 4*40 = 0x228 -> align up to 0x400)
+    let headers_size = if has_bss { 0x400 } else { HEADERS_SIZE };
+    let text_file_off = headers_size;
     let rdata_file_off = text_file_off
         .checked_add(text_raw_size)
         .ok_or(LinkError::ImageOverflow)?;
@@ -435,7 +461,8 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         sig.copy_from_slice(b"PE\0\0");
     }
     write_u16_at(&mut image, 0x84, 0x8664); // AMD64
-    write_u16_at(&mut image, 0x86, 3); // NumberOfSections (.text, .rdata, .pdata)
+    let num_sections: u16 = if has_bss { 4 } else { 3 };
+    write_u16_at(&mut image, 0x86, num_sections); // NumberOfSections (.text, .rdata, .pdata[, .bss])
     write_u32_at(&mut image, 0x88, 0); // TimeDateStamp = 0 (deterministic)
     write_u32_at(&mut image, 0x8C, 0); // PointerToSymbolTable
     write_u32_at(&mut image, 0x90, 0); // NumberOfSymbols
@@ -458,7 +485,12 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
             .checked_add(pdata_raw_size)
             .ok_or(LinkError::ImageOverflow)?,
     );
-    write_u32_at(&mut image, opt + 12, 0); // SizeOfUninitializedData
+    let uninit_size = if has_bss {
+        align_up_u32(bss_vsize, SECTION_ALIGN)?
+    } else {
+        0
+    };
+    write_u32_at(&mut image, opt + 12, uninit_size); // SizeOfUninitializedData
     write_u32_at(
         &mut image,
         opt + 16,
@@ -483,7 +515,7 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
     write_u16_at(&mut image, opt + 48, 6); // MajorSubsystemVersion
     write_u16_at(&mut image, opt + 50, 0);
     write_u32_at(&mut image, opt + 56, size_of_image);
-    write_u32_at(&mut image, opt + 60, HEADERS_SIZE);
+    write_u32_at(&mut image, opt + 60, headers_size);
     write_u32_at(&mut image, opt + 64, 0); // CheckSum
     write_u16_at(&mut image, opt + 68, 3); // IMAGE_SUBSYSTEM_WINDOWS_CUI
     write_u16_at(&mut image, opt + 70, 0x8160); // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TSA
@@ -544,6 +576,18 @@ pub fn link_pe(obj: &ObjModule) -> Result<Vec<u8>, LinkError> {
         pdata_file_off,
         0x4000_0040,
     );
+    if has_bss {
+        write_section_header(
+            &mut image,
+            sh + 120,
+            b".bss\0\0\0\0",
+            bss_vsize,
+            bss_rva,
+            0,
+            0,
+            0xC000_0080,
+        );
+    }
 
     // Copy section data
     copy_into(&mut image, text_file_off, &text)?;

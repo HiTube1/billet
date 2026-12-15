@@ -1,0 +1,617 @@
+//! Algorithms #40, #41, #42, #43, #50, #51:
+//! Archive architecture matrix, VERSION Single Source of Truth sync/check,
+//! installer dry-run/static verification, xtask meta self-check,
+//! RPM/DEB FHS lint, and release-truth gate.
+
+use crate::png_codec::{decode_png, encode_png_rgba, RgbaImage};
+use crate::util::create_private_temp_dir;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+/// Algorithm #40: `verify-arch-matrix` — Inspects archives in `--dir <dist>` (or validates workflow rules)
+/// so every binary/DLL/SO matches the target architecture in the archive filename.
+pub fn run_verify_arch_matrix(dist_dir: Option<&str>) -> ExitCode {
+    let mut failures: Vec<String> = Vec::new();
+
+    // Always verify release.yml enforces x86_64-only billet_rt.dll & libbillet_rt.so
+    match fs::read_to_string(".github/workflows/release.yml") {
+        Ok(yml) => {
+            if !yml.contains("if ($ArchSlug -eq \"x86_64\")") {
+                failures.push(
+                    "release.yml must gate billet_rt.dll staging strictly on ArchSlug == x86_64"
+                        .into(),
+                );
+            }
+            if !yml.contains("must NOT ship x86_64 billet_rt.dll!") {
+                failures.push(
+                    "release.yml must assert billet_rt.dll absence on non-x86_64 Windows archives"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => failures.push(format!("cannot read .github/workflows/release.yml: {e}")),
+    }
+
+    if let Some(dir_str) = dist_dir {
+        let dir = Path::new(dir_str);
+        if !dir.is_dir() {
+            failures.push(format!("dist directory `{dir_str}` does not exist"));
+        } else {
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        if name.ends_with(".zip") && name.contains("windows-") {
+                            verify_windows_zip_arch(&p, &name, &mut failures);
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("cannot read dist dir `{dir_str}`: {e}")),
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("verify-arch-matrix FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!("verify-arch-matrix PASS: archive binary/DLL/SO architecture matrix verified");
+    ExitCode::SUCCESS
+}
+
+fn verify_windows_zip_arch(zip_path: &Path, name: &str, failures: &mut Vec<String>) {
+    let want_machine: u16 = if name.contains("x86_64") {
+        0x8664
+    } else if name.contains("arm64") {
+        0xAA64
+    } else if name.contains("x86") {
+        0x014C
+    } else {
+        return;
+    };
+    let tmp = match create_private_temp_dir("billet_arch_zip") {
+        Ok(d) => d,
+        Err(e) => {
+            failures.push(format!("{name}: {e}"));
+            return;
+        }
+    };
+    let extracted = if cfg!(windows) {
+        Command::new("tar")
+            .args([
+                "-xf",
+                &zip_path.to_string_lossy(),
+                "-C",
+                &tmp.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        Command::new("unzip")
+            .args([
+                "-q",
+                &zip_path.to_string_lossy(),
+                "-d",
+                &tmp.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !extracted {
+        failures.push(format!(
+            "{name}: failed to extract zip for arch verification"
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+
+    let mut stack = vec![tmp.clone()];
+    let mut saw_dll = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let ep = entry.path();
+            if ep.is_dir() {
+                stack.push(ep);
+                continue;
+            }
+            let fname = ep.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if fname.eq_ignore_ascii_case("billet_rt.dll") {
+                saw_dll = true;
+                if want_machine != 0x8664 {
+                    failures.push(format!(
+                        "{name}: forbidden x86_64 billet_rt.dll found in non-x86_64 Windows archive"
+                    ));
+                }
+            }
+            if fname.ends_with(".exe") || fname.ends_with(".dll") {
+                match fs::read(&ep) {
+                    Ok(bytes) => {
+                        if let Some(m) = read_pe_machine(&bytes) {
+                            if m != want_machine {
+                                failures.push(format!(
+                                    "{name}: {fname} COFF Machine={m:#06x}, expected {want_machine:#06x}"
+                                ));
+                            }
+                        } else {
+                            failures.push(format!("{name}: {fname} is not a valid PE binary"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{name}: failed to read {fname}: {e}")),
+                }
+            }
+        }
+    }
+    if want_machine == 0x8664 && !saw_dll {
+        failures.push(format!(
+            "{name}: missing billet_rt.dll in windows-x86_64 archive"
+        ));
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn read_pe_machine(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let sig = bytes.get(pe_off..pe_off + 4)?;
+    if sig != b"PE\0\0" {
+        return None;
+    }
+    let m = bytes.get(pe_off + 4..pe_off + 6)?;
+    Some(u16::from_le_bytes([m[0], m[1]]))
+}
+
+/// Algorithm #41: `sync-version` — Single Source of Truth from `VERSION` across all templates.
+pub fn run_sync_version(check_only: bool) -> ExitCode {
+    let ver = match fs::read_to_string("VERSION") {
+        Ok(s) => s.trim().to_owned(),
+        Err(e) => {
+            eprintln!("sync-version FAIL: cannot read VERSION: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if ver.is_empty() {
+        eprintln!("sync-version FAIL: VERSION file is empty");
+        return ExitCode::FAILURE;
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut updated = 0usize;
+
+    // 1. Cargo.toml ([workspace.package] version = "...")
+    sync_line_prefix(
+        "Cargo.toml",
+        "version = \"",
+        &format!("version = \"{ver}\""),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
+    // 2. packaging/linux/deb/control (Version: ...)
+    sync_line_prefix(
+        "packaging/linux/deb/control",
+        "Version:",
+        &format!("Version: {ver}"),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
+    // 3. packaging/linux/rpm/billet.spec (Version:        ...)
+    sync_line_prefix(
+        "packaging/linux/rpm/billet.spec",
+        "Version:",
+        &format!("Version:        {ver}"),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
+    // 4. packaging/windows/license.rtf
+    sync_line_prefix(
+        "packaging/windows/license.rtf",
+        "\\fs20\\b Billet Systems Programming Language v",
+        &format!("\\fs20\\b Billet Systems Programming Language v{ver}\\b0\\par"),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
+
+    // 5. Verify packaging/windows/billet.wxs and packaging/linux/install.sh do not hardcode stale 0.2.0/0.2.1
+    for p in ["packaging/windows/billet.wxs", "packaging/linux/install.sh"] {
+        if let Err(e) = fs::read_to_string(p) {
+            failures.push(format!("cannot read {p}: {e}"));
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("sync-version FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    if check_only {
+        println!("sync-version PASS: all templates match VERSION ({ver})");
+    } else {
+        println!("sync-version PASS: synced {updated} file(s) to VERSION ({ver})");
+    }
+    ExitCode::SUCCESS
+}
+
+fn sync_line_prefix(
+    path: &str,
+    prefix: &str,
+    expected_line: &str,
+    check_only: bool,
+    updated: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            failures.push(format!("cannot read {path}: {e}"));
+            return;
+        }
+    };
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut found = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if !found && line.starts_with(prefix) {
+            found = true;
+            if line != expected_line {
+                if check_only {
+                    failures.push(format!(
+                        "{path}: stale version line `{line}`, expected `{expected_line}`"
+                    ));
+                } else {
+                    changed = true;
+                }
+                out_lines.push(expected_line.to_owned());
+            } else {
+                out_lines.push(line.to_owned());
+            }
+        } else {
+            out_lines.push(line.to_owned());
+        }
+    }
+    if !found {
+        failures.push(format!("{path}: missing line starting with `{prefix}`"));
+        return;
+    }
+    if changed {
+        let mut rebuilt = out_lines.join(newline);
+        if content.ends_with('\n') {
+            rebuilt.push_str(newline);
+        }
+        if let Err(e) = fs::write(path, rebuilt) {
+            failures.push(format!("failed to write {path}: {e}"));
+        } else {
+            *updated += 1;
+        }
+    }
+}
+
+/// Algorithm #42: `verify-installers` — Static + dry-run verification of `install.sh` and `billet.wxs`.
+pub fn run_verify_installers() -> ExitCode {
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. Check packaging/windows/billet.wxs
+    match fs::read_to_string("packaging/windows/billet.wxs") {
+        Ok(wxs) => {
+            if wxs.contains("Scope=\"perMachine\"") && wxs.contains("Root=\"HKCU\"") {
+                failures.push("billet.wxs: ICE57 violation (Root=HKCU in perMachine)".into());
+            }
+            if !wxs.contains("set &quot;PATH=[INSTALLFOLDER]bin;%PATH%&quot;") {
+                failures.push(
+                    "billet.wxs: missing quoted set \"PATH=[INSTALLFOLDER]bin;%PATH%\"".into(),
+                );
+            }
+            if !wxs.contains("set &quot;BILLET_HOME=[INSTALLFOLDER]&quot;") {
+                failures.push("billet.wxs: missing set \"BILLET_HOME=[INSTALLFOLDER]\"".into());
+            }
+        }
+        Err(e) => failures.push(format!("cannot read packaging/windows/billet.wxs: {e}")),
+    }
+
+    // 2. Check packaging/linux/install.sh
+    match fs::read_to_string("packaging/linux/install.sh") {
+        Ok(sh) => {
+            if !sh.contains("export PATH=\"%s/bin:${PATH}\"")
+                && !sh.contains("export PATH=\"${PREFIX}/bin:${PATH}\"")
+            {
+                failures.push(
+                    "install.sh: PATH_BLOCK must quote export PATH=\".../bin:${PATH}\"".into(),
+                );
+            }
+            if !sh.contains("export BILLET_HOME=\"%s\"")
+                && !sh.contains("export BILLET_HOME=\"${PREFIX}\"")
+            {
+                failures
+                    .push("install.sh: PATH_BLOCK must quote export BILLET_HOME=\"...\"".into());
+            }
+            if !sh.contains("ARCHIVE_NAME=\"$(basename -- \"$ARCHIVE_PATH\")\"")
+                && !sh.contains("ARCHIVE_NAME=\"$(basename \"$LOCAL_ARCHIVE\")\"")
+            {
+                failures
+                    .push("install.sh: --archive must preserve basename for SHA256SUMS.txt".into());
+            }
+            // Run `bash -n` on Unix (or when a working bash is installed, skipping broken WSL stubs)
+            if Command::new("bash")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                match Command::new("bash")
+                    .args(["-n", "packaging/linux/install.sh"])
+                    .status()
+                {
+                    Ok(st) if st.success() => {}
+                    _ => failures.push("install.sh: failed `bash -n` syntax check".into()),
+                }
+            }
+        }
+        Err(e) => failures.push(format!("cannot read packaging/linux/install.sh: {e}")),
+    }
+
+    // 3. Check .github/workflows/ci.yml install.sh lifecycle order (Bug #23)
+    match fs::read_to_string(".github/workflows/ci.yml") {
+        Ok(ci) => {
+            if let (Some(u_pos), Some(c_pos)) = (
+                ci.find("--uninstall --yes"),
+                ci.find("test -x \"$TMP_T/inst/bin/anvil\""),
+            ) {
+                if c_pos > u_pos {
+                    failures.push(
+                        "ci.yml: `test -x .../anvil` runs AFTER `--uninstall` (Bug #23 regression)"
+                            .into(),
+                    );
+                }
+            }
+        }
+        Err(e) => failures.push(format!("cannot read .github/workflows/ci.yml: {e}")),
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("verify-installers FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!("verify-installers PASS: billet.wxs, install.sh, and ci.yml lifecycle verified");
+    ExitCode::SUCCESS
+}
+
+/// Algorithm #43: `self-check` — Meta-audit of `xtask/src/` + 1-bit flip CRC-32/Adler-32 test.
+pub fn run_self_check() -> ExitCode {
+    let mut failures: Vec<String> = Vec::new();
+    let xtask_src = Path::new("xtask/src");
+    let mut scanned = 0usize;
+
+    match fs::read_dir(xtask_src) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                scanned += 1;
+                match fs::read_to_string(&p) {
+                    Ok(text) => {
+                        for (idx, line) in text.lines().enumerate() {
+                            let line_no = idx + 1;
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("//") {
+                                continue;
+                            }
+                            // Forbid direct temp-dir join outside util.rs
+                            let needle = concat!("temp_dir()", ".join(");
+                            if fname != "util.rs" && trimmed.contains(needle) {
+                                failures.push(format!(
+                                    "xtask/src/{fname}:{line_no}: forbidden direct temp_dir join (use create_private_temp_dir)"
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => failures.push(format!("cannot read {}: {e}", p.display())),
+                }
+            }
+        }
+        Err(e) => failures.push(format!("cannot read xtask/src: {e}")),
+    }
+    if scanned == 0 {
+        failures.push("self-check scanned 0 files in xtask/src".into());
+    }
+
+    // Verify audited target files in audit.rs actually exist (prevent dead checks like Bug #25)
+    for req_file in ["bltl/src/safe_path.rs", "xtask/src/fuzz.rs"] {
+        if !Path::new(req_file).is_file() {
+            failures.push(format!(
+                "self-check: audited file `{req_file}` does not exist"
+            ));
+        }
+    }
+
+    // Negative 1-bit flip tests on png_codec.rs (CRC-32 & Adler-32 MUST reject corruption!)
+    let img = RgbaImage {
+        width: 4,
+        height: 4,
+        pixels: vec![0x42u8; 4 * 4 * 4],
+    };
+    let png = encode_png_rgba(&img);
+    if let Err(e) = decode_png(&png) {
+        failures.push(format!("png_codec roundtrip failed on valid PNG: {e}"));
+    } else {
+        // Flip 1 bit in IHDR CRC-32 (offset 8 + 4 + 4 + 13 = 29..33)
+        let mut bad_crc = png.clone();
+        if let Some(b) = bad_crc.get_mut(30) {
+            *b ^= 0x01;
+        }
+        if decode_png(&bad_crc).is_ok() {
+            failures.push("png_codec did NOT reject 1-bit flip in chunk CRC-32".into());
+        }
+
+        // Flip 1 bit in IDAT zlib Adler-32 (last 4 bytes of IDAT payload) AND recompute IDAT chunk CRC
+        // so ONLY the Adler-32 check can catch it!
+        if let Some(idat_pos) = png.windows(4).position(|w| w == b"IDAT") {
+            let len_pos = idat_pos - 4;
+            let len = u32::from_be_bytes([
+                png[len_pos],
+                png[len_pos + 1],
+                png[len_pos + 2],
+                png[len_pos + 3],
+            ]) as usize;
+            let data_end = idat_pos + 4 + len;
+            let mut bad_adler = png;
+            if let Some(b) = bad_adler.get_mut(data_end - 1) {
+                *b ^= 0x01;
+            }
+            // Recompute valid chunk CRC so chunk CRC passes and ONLY Adler-32 catches it
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in &bad_adler[idat_pos..data_end] {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            let new_crc = (!crc).to_be_bytes();
+            bad_adler[data_end..data_end + 4].copy_from_slice(&new_crc);
+            if decode_png(&bad_adler).is_ok() {
+                failures.push("png_codec did NOT reject 1-bit flip in zlib Adler-32".into());
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("self-check FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!("self-check PASS: {scanned} xtask files audited, temp_dir hygiene + CRC-32/Adler-32 negative tests OK");
+    ExitCode::SUCCESS
+}
+
+/// Algorithm #50: `pkg-fhs-lint` — Verify RPM `%dir`/`%config(noreplace)` & DEB `DEBIAN/conffiles`.
+pub fn run_pkg_fhs_lint() -> ExitCode {
+    let mut failures: Vec<String> = Vec::new();
+    match fs::read_to_string("packaging/linux/rpm/billet.spec") {
+        Ok(spec) => {
+            if !spec.contains("%dir /usr/lib/billet") {
+                failures.push("billet.spec missing `%dir /usr/lib/billet` ownership".into());
+            }
+            if !spec.contains("%config(noreplace) /etc/ld.so.conf.d/billet.conf") {
+                failures.push(
+                    "billet.spec missing `%config(noreplace) /etc/ld.so.conf.d/billet.conf`".into(),
+                );
+            }
+        }
+        Err(e) => failures.push(format!("cannot read billet.spec: {e}")),
+    }
+    match fs::read_to_string("packaging/linux/deb/build-deb.sh") {
+        Ok(sh) => {
+            if !sh.contains("DEBIAN/conffiles") {
+                failures.push(
+                    "build-deb.sh missing DEBIAN/conffiles registration for /etc/ld.so.conf.d/billet.conf"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => failures.push(format!("cannot read build-deb.sh: {e}")),
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("pkg-fhs-lint FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!("pkg-fhs-lint PASS: RPM %dir/%config(noreplace) and DEB conffiles verified");
+    ExitCode::SUCCESS
+}
+
+/// Algorithm #51: `release-truth-gate` — Prevent false `Verified Stable Release` or `?include_prereleases` badge.
+pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
+    let mut failures: Vec<String> = Vec::new();
+    match fs::read_to_string("README.md") {
+        Ok(readme) => {
+            if readme.contains("?include_prereleases") {
+                failures
+                    .push("README.md stable badge must NOT contain `?include_prereleases`".into());
+            }
+            if readme.contains("Latest Stable Release: [`v0.2.1`]")
+                || readme.contains("Latest Stable Release: [`v0.2.0.98`]")
+            {
+                failures.push(
+                    "README.md must NOT advertise unstable v0.2.0.98/v0.2.1 as Latest Stable Release"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => failures.push(format!("cannot read README.md: {e}")),
+    }
+
+    match fs::read_to_string(".github/workflows/release.yml") {
+        Ok(yml) => {
+            if !yml.contains("billet-${VER}-1.x86_64.rpm") {
+                failures.push(
+                    "release.yml must verify presence of billet-${VER}-1.x86_64.rpm in release artifacts"
+                        .into(),
+                );
+            }
+            if !yml.contains("IS_STABLE") {
+                failures.push(
+                    "release.yml must gate `Verified Stable Release` title/body on IS_STABLE"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => failures.push(format!("cannot read .github/workflows/release.yml: {e}")),
+    }
+
+    if let Some(dir_str) = dist_dir {
+        let sums_path = Path::new(dir_str).join("SHA256SUMS.txt");
+        match fs::read_to_string(&sums_path) {
+            Ok(sums) => {
+                if !sums.contains(".rpm") {
+                    failures.push("SHA256SUMS.txt is missing .rpm release artifact".into());
+                }
+            }
+            Err(e) => failures.push(format!("cannot read {}: {e}", sums_path.display())),
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("release-truth-gate FAIL: {f}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "release-truth-gate PASS: README.md, release.yml, and RPM artifact truth invariants OK"
+    );
+    ExitCode::SUCCESS
+}

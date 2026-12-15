@@ -607,12 +607,14 @@ impl<'a> Machine<'a> {
                     }
                     IrOp::Cast {
                         src,
+                        from_width,
+                        from_signed,
                         to_width,
                         to_signed,
-                        ..
                     } => {
                         let a = get(&regs, src)?;
-                        Some(normalize_int(a, to_width, to_signed))
+                        let src_norm = normalize_int(a, from_width, from_signed);
+                        Some(normalize_int(src_norm, to_width, to_signed))
                     }
                     IrOp::FloatCast { src, kind } => {
                         let a = get(&regs, src)?;
@@ -829,9 +831,9 @@ impl<'a> Machine<'a> {
         let ub_w = u64::from_ne_bytes(b_u.to_ne_bytes());
 
         let res = match op {
-            IrBinOp::Add => a.wrapping_add(b),
-            IrBinOp::Sub => a.wrapping_sub(b),
-            IrBinOp::Mul => a.wrapping_mul(b),
+            IrBinOp::Add => normalize_int(a.wrapping_add(b), width, false),
+            IrBinOp::Sub => normalize_int(a.wrapping_sub(b), width, false),
+            IrBinOp::Mul => normalize_int(a.wrapping_mul(b), width, false),
             IrBinOp::SDiv => {
                 if b_s == 0 {
                     return Err(self.emit_trap(trap_loc, "integer division or modulo by zero"));
@@ -870,40 +872,40 @@ impl<'a> Machine<'a> {
                     false,
                 )
             }
-            IrBinOp::BitAnd => a & b,
-            IrBinOp::BitOr => a | b,
-            IrBinOp::BitXor => a ^ b,
+            IrBinOp::BitAnd => normalize_int(a & b, width, false),
+            IrBinOp::BitOr => normalize_int(a | b, width, false),
+            IrBinOp::BitXor => normalize_int(a ^ b, width, false),
             IrBinOp::Shl => {
-                if ub >= bit_width {
+                if ub_w >= bit_width {
                     return Err(self.emit_trap(trap_loc, "shift count out of range (>= bit width)"));
                 }
-                let sh = u32::try_from(ub).unwrap_or(0);
-                a.wrapping_shl(sh)
+                let sh = u32::try_from(ub_w).unwrap_or(0);
+                normalize_int(a.wrapping_shl(sh), width, false)
             }
             IrBinOp::LShr => {
-                if ub >= bit_width {
+                if ub_w >= bit_width {
                     return Err(self.emit_trap(trap_loc, "shift count out of range (>= bit width)"));
                 }
-                let sh = u32::try_from(ub).unwrap_or(0);
-                i64::from_ne_bytes((ua_w >> sh).to_ne_bytes())
+                let sh = u32::try_from(ub_w).unwrap_or(0);
+                normalize_int(i64::from_ne_bytes((ua_w >> sh).to_ne_bytes()), width, false)
             }
             IrBinOp::AShr => {
-                if ub >= bit_width {
+                if ub_w >= bit_width {
                     return Err(self.emit_trap(trap_loc, "shift count out of range (>= bit width)"));
                 }
-                let sh = u32::try_from(ub).unwrap_or(0);
-                a_s >> sh
+                let sh = u32::try_from(ub_w).unwrap_or(0);
+                normalize_int(a_s >> sh, width, true)
             }
-            IrBinOp::Eq => i64::from(a == b),
-            IrBinOp::Ne => i64::from(a != b),
-            IrBinOp::SLt => i64::from(a < b),
-            IrBinOp::SLe => i64::from(a <= b),
-            IrBinOp::SGt => i64::from(a > b),
-            IrBinOp::SGe => i64::from(a >= b),
-            IrBinOp::ULt => i64::from(ua < ub),
-            IrBinOp::ULe => i64::from(ua <= ub),
-            IrBinOp::UGt => i64::from(ua > ub),
-            IrBinOp::UGe => i64::from(ua >= ub),
+            IrBinOp::Eq => i64::from(a_u == b_u),
+            IrBinOp::Ne => i64::from(a_u != b_u),
+            IrBinOp::SLt => i64::from(a_s < b_s),
+            IrBinOp::SLe => i64::from(a_s <= b_s),
+            IrBinOp::SGt => i64::from(a_s > b_s),
+            IrBinOp::SGe => i64::from(a_s >= b_s),
+            IrBinOp::ULt => i64::from(ua_w < ub_w),
+            IrBinOp::ULe => i64::from(ua_w <= ub_w),
+            IrBinOp::UGt => i64::from(ua_w > ub_w),
+            IrBinOp::UGe => i64::from(ua_w >= ub_w),
             IrBinOp::F32Add => i64::from((fa32 + fb32).to_bits()),
             IrBinOp::F32Sub => i64::from((fa32 - fb32).to_bits()),
             IrBinOp::F32Mul => i64::from((fa32 * fb32).to_bits()),

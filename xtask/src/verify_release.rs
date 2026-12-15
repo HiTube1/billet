@@ -576,11 +576,18 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
                     .into(),
             );
         }
-        if !wxs.contains("set PATH=[INSTALLFOLDER]bin;%PATH%") {
+        if !wxs.contains("set &quot;PATH=[INSTALLFOLDER]bin;%PATH%&quot;")
+            && !wxs.contains("set \"PATH=[INSTALLFOLDER]bin;%PATH%\"")
+        {
             failures.push(
-                "billet.wxs DevPrompt must prepend [INSTALLFOLDER]bin to PATH for PathEnvFeature-off installs"
+                "billet.wxs DevPrompt must quote `set \"PATH=[INSTALLFOLDER]bin;%PATH%\"` for PathEnvFeature-off installs"
                     .into(),
             );
+        }
+        if !wxs.contains("set &quot;BILLET_HOME=[INSTALLFOLDER]&quot;")
+            && !wxs.contains("set \"BILLET_HOME=[INSTALLFOLDER]\"")
+        {
+            failures.push("billet.wxs DevPrompt must export `BILLET_HOME=[INSTALLFOLDER]`".into());
         }
     } else {
         failures.push(format!("missing {}", wxs_path.display()));
@@ -708,42 +715,61 @@ fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
         ));
     }
 
-    // Verify ELF e_machine & exact 256x256 icon PNGs inside the .deb archive.
+    // Verify ELF e_machine & exact 256x256 icon PNGs inside the .deb archive (fail-closed).
     if let Some(want_em) = expected_e_machine {
-        let tmp_dir = std::env::temp_dir().join(format!("billet_deb_check_{name}"));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        if fs::create_dir_all(&tmp_dir).is_ok() {
-            if let Ok(ex) = Command::new("dpkg-deb")
-                .arg("-x")
-                .arg(path)
-                .arg(&tmp_dir)
-                .status()
-            {
-                if ex.success() {
-                    for bin_rel in ["usr/bin/billet", "usr/bin/anvil"] {
-                        let bp = tmp_dir.join(bin_rel);
-                        if let Ok(bytes) = fs::read(&bp) {
-                            if bytes.len() >= 20 && &bytes[0..4] == b"\x7FELF" {
-                                let em = u16::from_le_bytes([bytes[18], bytes[19]]);
-                                if em != want_em {
+        match crate::util::create_private_temp_dir("billet_deb_check") {
+            Ok(tmp_dir) => {
+                match Command::new("dpkg-deb")
+                    .arg("-x")
+                    .arg(path)
+                    .arg(&tmp_dir)
+                    .status()
+                {
+                    Ok(ex) if ex.success() => {
+                        for bin_rel in ["usr/bin/billet", "usr/bin/anvil"] {
+                            let bp = tmp_dir.join(bin_rel);
+                            match fs::read(&bp) {
+                                Ok(bytes) => {
+                                    if bytes.len() >= 20 && &bytes[0..4] == b"\x7FELF" {
+                                        let em = u16::from_le_bytes([bytes[18], bytes[19]]);
+                                        if em != want_em {
+                                            failures.push(format!(
+                                                "{name}: {bin_rel} ELF e_machine={em}, expected {want_em}"
+                                            ));
+                                        }
+                                    } else {
+                                        failures
+                                            .push(format!("{name}: {bin_rel} is not a valid ELF"));
+                                    }
+                                }
+                                Err(e) => {
                                     failures.push(format!(
-                                        "{name}: {bin_rel} ELF e_machine={em}, expected {want_em}"
+                                        "{name}: missing expected binary {bin_rel}: {e}"
                                     ));
                                 }
-                            } else {
-                                failures.push(format!("{name}: {bin_rel} is not a valid ELF"));
                             }
                         }
+                        for icon_rel in [
+                            "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet.png",
+                            "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png",
+                        ] {
+                            verify_png_exact_256(&tmp_dir.join(icon_rel), failures);
+                        }
                     }
-                    for icon_rel in [
-                        "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet.png",
-                        "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png",
-                    ] {
-                        verify_png_exact_256(&tmp_dir.join(icon_rel), failures);
+                    Ok(ex) => {
+                        failures.push(format!("{name}: dpkg-deb -x failed with status {ex}"));
+                    }
+                    Err(e) => {
+                        failures.push(format!("{name}: failed to invoke dpkg-deb -x: {e}"));
                     }
                 }
+                let _ = fs::remove_dir_all(&tmp_dir);
             }
-            let _ = fs::remove_dir_all(&tmp_dir);
+            Err(e) => {
+                failures.push(format!(
+                    "{name}: failed to create private temp dir for deb check: {e}"
+                ));
+            }
         }
     }
 }

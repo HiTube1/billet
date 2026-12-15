@@ -204,11 +204,15 @@ pub(crate) fn emit_inst(
         }
         IrOp::Cast {
             src,
+            from_width,
+            from_signed,
             to_width,
             to_signed,
-            ..
         } => {
             load_vreg(enc, alloc, src, Reg::Rax);
+            if from_width < 8 {
+                normalize_width(enc, from_width, from_signed);
+            }
             normalize_width(enc, to_width, to_signed);
             if let Some(d) = inst.dst {
                 store_vreg(enc, alloc, d, Reg::Rax);

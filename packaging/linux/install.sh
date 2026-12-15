@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.2.2"
 REPO="HiTube1/billet"
 if [[ "$(id -u)" -eq 0 ]]; then
     PREFIX="${BILLET_PREFIX:-/usr/local/lib/billet}"
@@ -19,10 +19,10 @@ CHECKSUMS_PATH=""
 
 usage() {
     cat <<'EOF'
-Billet Linux Installer (v0.2.1)
+Billet Linux Installer (v0.2.2)
 
 Usage: install.sh [OPTIONS]
-  --version VER        Release version to install (default: 0.2.1)
+  --version VER        Release version to install (default: 0.2.2)
   --prefix DIR         Installation directory (default: ~/.billet or /usr/local/lib/billet)
   --no-path            Do not modify ~/.bashrc, ~/.zshrc, or ~/.profile
   --reinstall, --force Overwrite existing installation non-interactively
@@ -271,6 +271,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [[ -n "$ARCHIVE_PATH" ]]; then
+    ARCHIVE_NAME="$(basename -- "$ARCHIVE_PATH")"
     cp "$ARCHIVE_PATH" "${TMP_DIR}/${ARCHIVE_NAME}"
     if [[ -n "$CHECKSUMS_PATH" ]]; then
         cp "$CHECKSUMS_PATH" "${TMP_DIR}/SHA256SUMS.txt"
@@ -392,7 +393,7 @@ chmod 0755 "${PREFIX}/bin/billet-uninstall"
 
 if [[ "$NO_PATH" -eq 0 ]]; then
     remove_path_block
-    PATH_BLOCK="$(printf '# >>> billet PATH >>>\nexport BILLET_HOME=%s\nexport PATH=%s/bin:$PATH\n# <<< billet PATH <<<' "${ESCAPED_PREFIX}" "${ESCAPED_PREFIX}")"
+    PATH_BLOCK="$(printf '# >>> billet PATH >>>\nexport BILLET_HOME="%s"\nexport PATH="%s/bin:${PATH}"\n# <<< billet PATH <<<' "${PREFIX}" "${PREFIX}")"
     for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
         if [[ -e "$rc" ]]; then
             target_rc="$rc"

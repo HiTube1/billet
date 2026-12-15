@@ -4,6 +4,14 @@ use billet_ast::{Expr, ExprId, TypeId, TypeNode, UnaryOp};
 use billet_span::{Span, SymId};
 use std::collections::HashSet;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) enum TypeContext {
+    Value(&'static str),
+    Return,
+    #[allow(dead_code)]
+    Pointee,
+}
+
 impl<'a> Sema<'a> {
     pub(super) fn register_imports(&mut self) {
         let mut loaded_use_paths = HashSet::new();
@@ -37,15 +45,26 @@ impl<'a> Sema<'a> {
         }
     }
 
+    fn register_top_level_name(&mut self, name: SymId, kind: &'static str, span: Span) -> bool {
+        if let Some(&prev) = self.top_level_names.get(&name) {
+            self.error(
+                "E0202",
+                span,
+                format!(
+                    "duplicate top-level declaration `{}` (already declared as {prev})",
+                    self.interner.resolve(name)
+                ),
+            );
+            return false;
+        }
+        self.top_level_names.insert(name, kind);
+        true
+    }
+
     pub(super) fn register_flags(&mut self) {
         self.register_builtin_flags();
         for f in &self.ast.flags {
-            if self.flag_by_name.contains_key(&f.name) || self.data_by_name.contains_key(&f.name) {
-                self.error(
-                    "E0202",
-                    f.span,
-                    format!("duplicate type `{}`", self.interner.resolve(f.name)),
-                );
+            if !self.register_top_level_name(f.name, "flag", f.span) {
                 continue;
             }
             let Some(id) = FlagId::from_index(self.types.flags.len()) else {
@@ -153,17 +172,13 @@ impl<'a> Sema<'a> {
             span,
         });
         self.flag_by_name.insert(name_sym, id);
+        self.top_level_names.entry(name_sym).or_insert("flag");
         Some(id)
     }
 
     pub(super) fn register_datas(&mut self) {
         for d in &self.ast.datas {
-            if self.data_by_name.contains_key(&d.name) || self.flag_by_name.contains_key(&d.name) {
-                self.error(
-                    "E0202",
-                    d.span,
-                    format!("duplicate type `{}`", self.interner.resolve(d.name)),
-                );
+            if !self.register_top_level_name(d.name, "data", d.span) {
                 continue;
             }
             let Some(id) = DataId::from_index(self.types.datas.len()) else {
@@ -186,13 +201,7 @@ impl<'a> Sema<'a> {
             let Some(id) = ProcId::from_index(self.proc_sigs.len()) else {
                 continue;
             };
-            if self.proc_by_name.contains_key(&p.name) {
-                self.error(
-                    "E0202",
-                    p.span,
-                    format!("duplicate procedure `{}`", self.interner.resolve(p.name)),
-                );
-            }
+            let _ = self.register_top_level_name(p.name, "proc", p.span);
             let mut params = Vec::with_capacity(p.params.len());
             let mut seen_params = HashSet::new();
             for param in &p.params {
@@ -268,12 +277,7 @@ impl<'a> Sema<'a> {
                 );
             }
             for ep in &eb.procs {
-                if self.proc_by_name.contains_key(&ep.name) {
-                    self.error(
-                        "E0202",
-                        ep.span,
-                        format!("duplicate procedure `{}`", self.interner.resolve(ep.name)),
-                    );
+                if !self.register_top_level_name(ep.name, "extern proc", ep.span) {
                     continue;
                 }
                 let Some(id) = ProcId::from_index(self.proc_sigs.len()) else {
@@ -365,12 +369,7 @@ impl<'a> Sema<'a> {
 
     pub(super) fn register_consts(&mut self) {
         for c in &self.ast.consts {
-            if self.const_by_name.contains_key(&c.name) || self.proc_by_name.contains_key(&c.name) {
-                self.error(
-                    "E0202",
-                    c.span,
-                    format!("duplicate constant `{}`", self.interner.resolve(c.name)),
-                );
+            if !self.register_top_level_name(c.name, "const", c.span) {
                 continue;
             }
             let ty = self.resolve_type(c.ty);
@@ -579,8 +578,9 @@ impl<'a> Sema<'a> {
                 self.types.ty_error
             }
             TypeNode::ErrorUnion { ok, err } => {
-                let ok_t = self.resolve_type(ok);
-                let err_t = self.resolve_type(err);
+                let ok_t = self.resolve_type_in_ctx(ok, TypeContext::Return);
+                let err_t =
+                    self.resolve_type_in_ctx(err, TypeContext::Value("error union error type"));
                 let eu_ty = self.types.intern(Ty::ErrorUnion {
                     ok: ok_t,
                     err: err_t,
@@ -593,6 +593,21 @@ impl<'a> Sema<'a> {
                 eu_ty
             }
         }
+    }
+
+    pub(super) fn resolve_type_in_ctx(&mut self, id: TypeId, ctx: TypeContext) -> TyId {
+        let ty = self.resolve_type(id);
+        let span = self
+            .ast
+            .type_span(id)
+            .unwrap_or_else(|| Span::new(billet_span::FileId::DUMMY, 0, 0));
+        match ctx {
+            TypeContext::Value(slot) => {
+                self.require_value_type(ty, span, slot);
+            }
+            TypeContext::Return | TypeContext::Pointee => {}
+        }
+        ty
     }
 
     pub(super) fn validate_pending_layouts(&mut self) {

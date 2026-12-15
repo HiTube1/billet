@@ -60,6 +60,10 @@ pub(super) fn emit_write_bytes(
                     func: "GetStdHandle".into(),
                 },
             )?;
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_null_h = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rax, -1);
+            let je_inv_h = enc.jcc_rel32(CondCode::E);
             enc.mov_r64_r64(Reg::R14, Reg::Rax);
 
             // Loop with chunk clamping <= 0x7FFF_FFFF bytes so DWORD never truncates
@@ -100,6 +104,8 @@ pub(super) fn emit_write_bytes(
 
             let done = enc.pos();
             enc.patch_rel32_local(jz_done, done)?;
+            enc.patch_rel32_local(jz_null_h, done)?;
+            enc.patch_rel32_local(je_inv_h, done)?;
             enc.patch_rel32_local(jz_err, done)?;
             enc.patch_rel32_local(jz_zero, done)?;
             enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 72);
@@ -211,6 +217,10 @@ pub(super) fn emit_read_bytes(
                     func: "GetStdHandle".into(),
                 },
             )?;
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_null_in = enc.jcc_rel32(CondCode::E);
+            enc.cmp_r64_imm32(Reg::Rax, -1);
+            let je_inv_in = enc.jcc_rel32(CondCode::E);
             enc.mov_r64_r64(Reg::Rcx, Reg::Rax);
             enc.mov_r64_r64(Reg::Rdx, Reg::R12);
             enc.mov_r64_r64(Reg::R8, Reg::R13);
@@ -242,6 +252,8 @@ pub(super) fn emit_read_bytes(
             let err_pos = enc.pos();
             enc.patch_rel32_local(jz_err, err_pos)?;
             enc.patch_rel32_local(jz_done, err_pos)?;
+            enc.patch_rel32_local(jz_null_in, err_pos)?;
+            enc.patch_rel32_local(je_inv_in, err_pos)?;
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
 
             let done = enc.pos();

@@ -2,7 +2,27 @@
 
 All notable changes to Billet will be documented in this file.
 
-## [0.2.0.98] - 2026-12-15 (Beta / Unverified)
+## [0.2.1] - 2026-12-15 (Stable)
+
+### Audited Stable Release — 33 Confirmed Fixes (`#1–#33`) & 31 Automated Verification Algorithms
+- **Single-Source Versioning (`VERSION` + `xtask version-check`):** Unified version `0.2.1` across `Cargo.toml`, `build.rs`, `billet`/`anvil`, `billet.wxs`, `billet.spec`, `README.md`, `CHANGELOG.md`, `docs/GETTING_STARTED.md`, and `examples/file_io`.
+- **Block A — Installers, Packaging & Icons (`#1, #3, #4, #5, #8, #9, #11, #12`):**
+  - Hardened `packaging/linux/install.sh` with prefix destruction guards, `printf '%q'` quoting, `.billet-install` marker + file-by-file uninstall, and symlink/mode-preserving shell RC updates.
+  - Pure-`std` PNG decoder/box-downscaler (`xtask/src/png_codec.rs`) generating true multi-resolution `16/32/48/256` `.ico` icons and exact `256×256` Linux mimetype icons.
+  - Fixed WiX v5 MSI ICE57 (`HKLM` KeyPath) and self-contained `Billet Developer Prompt` (`PATH=[INSTALLFOLDER]bin;%PATH%`).
+  - Gated `libbillet_rt.so` and `ldconfig` in `.deb` to `amd64` only.
+- **Block B — Anvil, Safe Paths, Archives & Seal (`#2, #6, #10, #13, #15, #29, #30`):**
+  - Caught dangling symlinks (`symlink_metadata`) and Windows NTFS Junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), hardened Windows reserved device name checks (`CON `, `NUL.`, `COM1 .txt`), and rejected non-disk prefixes.
+  - Required ZIP EOCD, rejected macOS (`19`) symlinks/FIFOs/devices, and allowed valid RFC 1951 DEFLATE `HDIST <= 32`.
+  - Replaced unlink-before-rename with atomic rename / backup-swap, enforced duplicate-key rejection, mandatory `files`, `spec.sha256` verification, full tree hashing (`out/`, `.staging-*`), and `archive_sha256` consistency.
+- **Block C — `bltl`, Lexer & Sema (`#7, #18, #23, #25, #26, #28, #32, #33`):**
+  - Scope-aware `bltl` rewriting across `zone` and `catch`; `st.vol`/`ld.vol` stack-escape `E0216`; raw `\r` rejected in string/char literals; `const CharLit` range check; `dfs_cycle` state cleanup; nested `rep`-in-`at_ret` loop depth counter; symmetric comparison type inference & `check_assignable` in `catch`; full `StVol.val` typechecking.
+- **Block D — IR, Optimizer, Verifier, Interpreter & CLI (`#14, #20, #21, #27, #33`):**
+  - Sandboxed IR interpreter (`allow_host_fs: false` by default); unified narrow signed/unsigned semantics across `opt.rs` and `inst.rs`; strict IR verifier (`SysCall` arity, `inst.dst` contract, `Ret` ↔ `ret_mode`, unreachable-block SSA); `lower_cmp` width-accurate loads with zero orphan blocks; `validate_cli_path` allowing POSIX hidden paths (`/.config/...`) and validating implicit `soname`.
+- **Block E — x86-64 Codegen, ABI, Runtime & Stdlib (`#16, #17, #19, #22, #24, #31`):**
+  - Win64 `os.env` `GetLastError() == 0` check; Linux `emit_fs_close` 16-byte stack alignment; overlap-safe `sys.mem.copy`; `std.math.checked_pow_i64` / `wrapping_pow_i64` / `gcd_u64`; FFI ABI narrow integer/bool normalization in `load_incoming_params` and `recv_ret_value`; Win64 `GetStdHandle` `NULL`/`INVALID_HANDLE_VALUE` guards for detached/GUI processes.
+
+## [0.2.0.98] - 2026-12-15 (Unstable / Superseded by v0.2.1)
 
 > [!WARNING]
 > **Beta / Unverified Pre-Release**: Interactive installers, embedded native icons, multi-architecture host builds, and packaging hardening. For the last verified stable release, use `v0.1.5.848`.

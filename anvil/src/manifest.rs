@@ -51,6 +51,7 @@ pub struct DepSpec {
     pub path: Option<String>,
     pub archive: Option<String>,
     pub sha256: Option<String>,
+    pub archive_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -241,6 +242,11 @@ impl Manifest {
                 },
                 "libs" => {
                     validate_pkg_name(key)?;
+                    if dependencies.contains_key(key) {
+                        return Err(format!(
+                            "anvil.spec:{line_no}: duplicate dependency `{key}` in `libs`"
+                        ));
+                    }
                     let spec = parse_dep_inline_table(val, line_no)?;
                     dependencies.insert(key.to_owned(), spec);
                 }
@@ -306,6 +312,9 @@ impl Manifest {
                 if let Some(h) = &spec.sha256 {
                     parts.push(format!("sha256 = {}", format_quoted_str(h)));
                 }
+                if let Some(ah) = &spec.archive_sha256 {
+                    parts.push(format!("archive_sha256 = {}", format_quoted_str(ah)));
+                }
                 let _ = writeln!(out, "    {name} = {{ {} }}", parts.join(", "));
             }
             out.push_str("}\n");
@@ -370,9 +379,16 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
                 let sha256 = cur_sha256.take().ok_or_else(|| {
                     format!("anvil.seal:{line_no}: dep `{name}` missing `sha256`")
                 })?;
-                let files = cur_files.take().unwrap_or(0);
+                let files = cur_files
+                    .take()
+                    .ok_or_else(|| format!("anvil.seal:{line_no}: dep `{name}` missing `files`"))?;
                 let name_owned = name.clone();
                 cur_name = None;
+                if entries.contains_key(&name_owned) {
+                    return Err(format!(
+                        "anvil.seal:{line_no}: duplicate dep entry `{name_owned}`"
+                    ));
+                }
                 entries.insert(
                     name_owned.clone(),
                     SealEntry {
@@ -540,6 +556,7 @@ fn parse_dep_inline_table(val: &str, line_no: usize) -> Result<DepSpec, String> 
     let mut path = None;
     let mut archive = None;
     let mut sha256 = None;
+    let mut archive_sha256 = None;
     let items = split_quote_aware(inner, ',').map_err(|e| format!("anvil.spec:{line_no}: {e}"))?;
     for part in items {
         let p = part.trim();
@@ -561,10 +578,16 @@ fn parse_dep_inline_table(val: &str, line_no: usize) -> Result<DepSpec, String> 
         let s = parse_quoted_str(v, line_no)?;
         match k {
             "path" => {
+                if path.is_some() {
+                    return Err(format!("anvil.spec:{line_no}: duplicate `path` field"));
+                }
                 let _ = validate_rel_path(&s)?;
                 path = Some(s);
             }
             "archive" => {
+                if archive.is_some() {
+                    return Err(format!("anvil.spec:{line_no}: duplicate `archive` field"));
+                }
                 let _ = validate_rel_path(&s)?;
                 archive = Some(s);
             }
@@ -576,12 +599,25 @@ fn parse_dep_inline_table(val: &str, line_no: usize) -> Result<DepSpec, String> 
                 }
                 sha256 = Some(s.to_ascii_lowercase());
             }
+            "archive_sha256" => {
+                if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "anvil.spec:{line_no}: archive_sha256 must be 64 hex characters"
+                    ));
+                }
+                archive_sha256 = Some(s.to_ascii_lowercase());
+            }
             _ => {
                 return Err(format!(
                     "anvil.spec:{line_no}: unknown dependency field `{k}`"
                 ));
             }
         }
+    }
+    if path.is_some() && archive.is_some() {
+        return Err(format!(
+            "anvil.spec:{line_no}: dependency cannot specify both `path` and `archive`"
+        ));
     }
     if path.is_none() && archive.is_none() {
         return Err(format!(
@@ -592,6 +628,7 @@ fn parse_dep_inline_table(val: &str, line_no: usize) -> Result<DepSpec, String> 
         path,
         archive,
         sha256,
+        archive_sha256,
     })
 }
 
@@ -640,6 +677,7 @@ mod tests {
                 path: Some("libs/my, lib".to_owned()),
                 archive: None,
                 sha256: Some("a".repeat(64)),
+                archive_sha256: None,
             },
         );
         let m = Manifest {

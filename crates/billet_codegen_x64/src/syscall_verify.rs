@@ -827,4 +827,59 @@ mod tests {
         };
         assert!(err.contains("R11"), "unexpected error: {err}");
     }
+
+    #[test]
+    fn alg24_linux_runtime_fs_close_stack_aligned_before_call() {
+        let mut rodata = Vec::new();
+        let Ok(rt_ro) = emit_runtime_rodata(&mut rodata) else {
+            panic!("rodata failed");
+        };
+        let mut enc = Encoder::new();
+        let mut symbols = BTreeMap::new();
+        let mut relocs = Vec::new();
+        let mut pdata = Vec::new();
+        assert!(emit_runtime_helpers(
+            Target::LinuxX64,
+            EmitKind::Executable,
+            &mut enc,
+            &mut symbols,
+            &mut relocs,
+            &mut pdata,
+            &rt_ro,
+            "main",
+        )
+        .is_ok());
+
+        let Some(&fs_close_start) = symbols.get("__billet_fs_close") else {
+            panic!("missing __billet_fs_close");
+        };
+        let fs_close_end = symbols
+            .values()
+            .copied()
+            .filter(|&v| v > fs_close_start)
+            .min()
+            .unwrap_or_else(|| u32::try_from(enc.buf.len()).unwrap_or(0));
+        let slice = enc
+            .buf
+            .get(fs_close_start as usize..fs_close_end as usize)
+            .unwrap_or(&[]);
+        // On function entry RSP % 16 == 8; verify `sub rsp, 8` (48 83 EC 08 or 48 81 EC 08 00 00 00)
+        // precedes the `call rel32` (E8) in `__billet_fs_close`.
+        let call_pos = slice.iter().position(|&b| b == 0xE8);
+        assert!(
+            call_pos.is_some(),
+            "__billet_fs_close must call __billet_map_fs_err"
+        );
+        let before_call = slice.get(..call_pos.unwrap_or(0)).unwrap_or(&[]);
+        let has_sub_rsp_8 = before_call
+            .windows(4)
+            .any(|w| w == [0x48, 0x83, 0xEC, 0x08])
+            || before_call
+                .windows(7)
+                .any(|w| w == [0x48, 0x81, 0xEC, 0x08, 0x00, 0x00, 0x00]);
+        assert!(
+            has_sub_rsp_8,
+            "Algorithm #24: __billet_fs_close must align RSP by 8 bytes before CALL"
+        );
+    }
 }

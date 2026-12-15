@@ -472,8 +472,16 @@ fn emit_os_env(
                     func: "GetLastError".into(),
                 },
             )?;
+            enc.mov_r32_r32(Reg::Rax, Reg::Rax);
+            enc.test_r64_r64(Reg::Rax, Reg::Rax);
+            let jz_empty = enc.jcc_rel32(CondCode::E);
             enc.cmp_r64_imm32(Reg::Rax, 203); // ERROR_ENVVAR_NOT_FOUND
             let je_nf = enc.jcc_rel32(CondCode::E);
+            enc.mov_r32_imm32(Reg::Rax, 4); // 1 + IoError(3)
+            let j_done_io = enc.jmp_rel32();
+
+            let l_empty = enc.pos();
+            enc.patch_rel32_local(jz_empty, l_empty)?;
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
             enc.mov_mem_r64(Reg::R14, 0, Reg::Rax);
             let j_done2 = enc.jmp_rel32();
@@ -490,6 +498,7 @@ fn emit_os_env(
 
             let done = enc.pos();
             enc.patch_rel32_local(j_done, done)?;
+            enc.patch_rel32_local(j_done_io, done)?;
             enc.patch_rel32_local(j_done2, done)?;
             enc.patch_rel32_local(j_done3, done)?;
             enc.lea_r64_mem(Reg::Rsp, Reg::Rbp, 4168);

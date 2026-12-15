@@ -1111,10 +1111,20 @@ impl<'a> FnLowerer<'a> {
             None
         };
 
+        let (s_width, s_signed) = match self.typed.types.abi_of(sty) {
+            AbiClass::Scalar { width, signed, .. } => (width, signed),
+            _ => (8, false),
+        };
         let merge_bb = self.new_block();
+        let mut hit_wildcard = false;
         for arm in arms {
             let arm_bb = self.new_block();
-            let next_bb = self.new_block();
+            let is_wildcard = matches!(&arm.pattern, Pattern::Wildcard(_));
+            let next_bb = if is_wildcard {
+                None
+            } else {
+                Some(self.new_block())
+            };
             match &arm.pattern {
                 Pattern::Wildcard(_) => {
                     self.terminate(Terminator::Jump {
@@ -1130,17 +1140,20 @@ impl<'a> FnLowerer<'a> {
                         Some(sv),
                         IrOp::Load {
                             addr: sa,
-                            width: 8,
-                            signed: false,
+                            width: s_width,
+                            signed: s_signed,
                         },
                     );
                     let pv = self.emit_const(pat_val);
-                    let eq = self.emit_binop(IrBinOp::Eq, sv, pv);
+                    let eq = self.emit_binop_w(IrBinOp::Eq, sv, pv, s_width);
+                    let Some(else_bb) = next_bb else {
+                        break;
+                    };
                     self.terminate(Terminator::Branch {
                         cond: eq,
                         then_bb: arm_bb,
                         then_args: vec![],
-                        else_bb: next_bb,
+                        else_bb,
                         else_args: vec![],
                     });
                 }
@@ -1164,9 +1177,14 @@ impl<'a> FnLowerer<'a> {
                 });
             }
 
-            self.switch_block(next_bb);
+            if let Some(nbb) = next_bb {
+                self.switch_block(nbb);
+            } else {
+                hit_wildcard = true;
+                break;
+            }
         }
-        if !self.terminated {
+        if !hit_wildcard && !self.terminated {
             if res_slot.is_some() {
                 self.terminate(Terminator::TrapAbort);
             } else {

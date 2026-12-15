@@ -1,14 +1,7 @@
+inc sys.mem
+
 export proc copy(dst: mut byte[], src: byte[]) -> u64 {
-    var n: u64 = src.len
-    if dst.len < n {
-        n = dst.len
-    }
-    var i: u64 = 0
-    rep i < n {
-        dst[i] = src[i]
-        i = i + 1
-    }
-    ret n
+    ret mem.copy(dst, src)
 }
 
 export proc set(dst: mut byte[], b: byte) -> void {

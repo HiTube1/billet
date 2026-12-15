@@ -2,7 +2,7 @@
 %global __os_install_post %{nil}
 
 Name:           billet
-Version:        0.2.0.98
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Billet systems programming language, bltL standard library, and Anvil package manager
 

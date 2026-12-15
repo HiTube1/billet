@@ -55,8 +55,7 @@ jobs:
       - name: Stage multi-arch Linux SDKs, build libbillet_rt.so, .tar.gz, .deb & .rpm
         run: |
           set -euo pipefail
-          VER="${GITHUB_REF_NAME#v}"
-          if [[ "$VER" == "main" || -z "$VER" ]]; then VER="0.2.0.98"; fi
+          VER="$(tr -d '\r\n' < VERSION)"
           mkdir -p dist
 
           # Build x86_64 libbillet_rt.so once using the native x86_64 billet binary
@@ -82,14 +81,16 @@ jobs:
             chmod 0755 "$stage/bin/billet" "$stage/bin/anvil"
 
             cp -R lib/* "$stage/lib/"
-            cp dist/rt_tmp/libbillet_rt.so "$stage/lib/runtime/libbillet_rt.so"
+            if [[ "$deb_arch" == "amd64" ]]; then
+              cp dist/rt_tmp/libbillet_rt.so "$stage/lib/runtime/libbillet_rt.so"
+            fi
             cp -R docs examples "$stage/"
             cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$stage/"
 
-            # FreeDesktop MIME & icons (no loose assets/ clutter)
+            # FreeDesktop MIME & exact 256x256 icons (no loose assets/ clutter)
             cp packaging/linux/mime/billet.xml "$stage/share/mime/packages/billet.xml"
-            cp assets/billet-icon.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet.png"
-            cp assets/bltl-icon.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png"
+            cp packaging/linux/icons/text-x-billet.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet.png"
+            cp packaging/linux/icons/text-x-billet-library.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png"
 
             # .tar.gz
             tar -C dist -czf "dist/billet-v${VER}-linux-${arch_slug}-musl.tar.gz" "billet-v${VER}-linux-${arch_slug}-musl"
@@ -175,8 +176,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq 'main') { $ver = '0.2.0.98' }
+          $ver = (Get-Content -Raw "VERSION").Trim()
 
           New-Item -ItemType Directory -Force -Path "dist\rt_tmp" | Out-Null
           & "target\x86_64-pc-windows-msvc\release\billet.exe" build --emit shared lib\runtime\billet_rt.blt -o "dist\rt_tmp\billet_rt.dll"
@@ -263,70 +263,74 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish Beta / Unverified Pre-Release & Mark v0.2.0.54 Unstable
+      - name: Publish GitHub Release (Stable Latest for 3-part / Pre-Release for 4-part)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cat > release_notes.md <<'EOF'
-          > [!WARNING]
-          > **Beta / Unverified Build (`v0.2.0.98`)**
-          > This release introduces interactive Windows/Linux installers, embedded native `.ico` icons, multi-architecture host builds, and hardened `.deb`/`.rpm`/`.msi` packaging. For the last verified stable release, use [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848).
+          VER="$(tr -d '\r\n' < VERSION)"
+          if [[ "v${VER}" != "$TAG" ]]; then
+            echo "ERROR: tag $TAG does not match VERSION ($VER)" >&2
+            exit 1
+          fi
 
-          ## What's New in `v0.2.0.98`
-          - **P0 Packaging Fix:** Fixed `.deb` root directory (`./`) `0700` permission bug (now strictly `0755` / `0644` verified by `xtask verify-release`).
-          - **Examples & `anvil.spec` Migration:** Fixed `examples/file_io`, migrated all examples from legacy `billet.toml` to `anvil.spec`, and added the automated `xtask test-examples` CI gate.
-          - **Embedded Native Icons & Zero Loose `assets/` Clutter:** `billet.exe` and `anvil.exe` embed native Windows `.ico` icons and `VS_VERSION_INFO`; Linux `.deb`/`.rpm` install FreeDesktop MIME XML (`text/x-billet`, `text/x-billet-library`) and 256×256 icons without loose `assets/` files.
-          - **Professional Interactive Installers:**
-            - **Windows `.msi` (WiX v5):** Interactive `WixUI_FeatureTree` with custom install path, selectable components (`Core`, `PATH + BILLET_HOME`, `.blt`/`.bltl` file associations, `Docs & Examples`, `Billet Developer Prompt` Start Menu shortcut), Maintenance/Repair/Uninstall mode, and optional post-install prompt launch.
-            - **Linux `install.sh`:** Interactive TTY menu (`Upgrade / Reinstall / Uninstall / Change path`), CLI flags (`--prefix`, `--no-path`, `--uninstall`, `--reinstall`, `--run-check`), fail-closed `SHA256SUMS.txt` verification, and standalone `billet-uninstall`.
+          if echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            IS_STABLE=1
+          else
+            IS_STABLE=0
+          fi
+
+          cat > release_notes.md <<EOF
+          # Billet v${VER} — Verified Stable Release
+
+          **Billet v${VER}** is the audited, hardened stable release of the Billet systems programming language, \`bltL\` native library interface format, and \`Anvil\` package manager — 100% pure Rust \`std\` (\`#![forbid(unsafe_code)]\`, zero external \`crates.io\` dependencies).
+
+          ## Highlights in \`v${VER}\`
+          - **33 Confirmed Security, Compiler, Runtime & Packaging Fixes (\`#1–#33\`):**
+            - **Installers & Icons:** Hardened \`install.sh\` with prefix destruction guards, shell-injection quoting, symlink/mode-preserving RC updates, and \`.billet-install\` manifest; true multi-resolution \`16/32/48/256\` Windows \`.ico\` and exact \`256×256\` Linux icons; MSI ICE57 \`HKLM\` KeyPath and self-contained \`Billet Developer Prompt\`; architecture-gated \`libbillet_rt.so\` in \`.deb\`.
+            - **Anvil Supply Chain & Safe Paths:** Dangling-symlink and Windows NTFS Junction (\`FILE_ATTRIBUTE_REPARSE_POINT\`) confinement, strict ZIP EOCD + macOS symlink + RFC 1951 \`HDIST <= 32\` validation, atomic file replacement without deletion window, mandatory \`files\` & \`spec.sha256\` verification in \`anvil.seal\`, and full tree hashing.
+            - **Compiler, Sema, IR & x86-64 Codegen:** Scope-aware \`bltl\` rewriting (\`zone\`/\`catch\`), \`st.vol\`/\`ld.vol\` stack-escape \`E0216\`, \`const CharLit\` range check, \`dfs_cycle\` recovery, nested \`rep\`-in-\`at_ret\`, symmetric comparison & \`catch\` coercions, sandboxed IR interpreter (\`allow_host_fs = false\`), unified narrow signed/unsigned \`opt\` + \`codegen\` semantics, strict IR verifier, FFI dirty-upper-bits ABI normalization, overlap-safe \`sys.mem.copy\`, \`std.math.checked_pow_i64\` / \`gcd_u64\`, Linux \`emit_fs_close\` 16-byte stack alignment, and Win64 \`os.env\` + detached-console \`GetStdHandle\` guards.
+          - **31 Automated Verification Algorithms (\`#1–#31\`):** Enforced across \`xtask\`, workspace tests, \`ci.yml\`, and \`release.yml\`, anchored by single-source \`VERSION\` + \`xtask version-check\`.
 
           ## Multi-Architecture Downloads
-          > `x86_64` covers **both Intel 64-bit and AMD64**, `x86` covers **32-bit Intel/AMD**, and `arm64` covers **64-bit ARM**. The `billet`/`anvil` CLI runs natively across all listed host architectures; native Billet codegen targets x86-64 PE32+/ELF64.
+          > \`x86_64\` covers **both Intel 64-bit and AMD64**, \`x86\` covers **32-bit Intel/AMD**, and \`arm64\` covers **64-bit ARM**.
 
           | OS | Architecture | Artifacts |
           |---|---|---|
-          | **Windows** | `x86_64` (Intel/AMD 64-bit) | `billet-v0.2.0.98-windows-x86_64.msi`, `billet-v0.2.0.98-windows-x86_64.zip` |
-          | **Windows** | `x86` (Intel/AMD 32-bit) | `billet-v0.2.0.98-windows-x86.msi`, `billet-v0.2.0.98-windows-x86.zip` |
-          | **Windows** | `arm64` (Windows ARM64) | `billet-v0.2.0.98-windows-arm64.zip` |
-          | **Linux (musl)** | `x86_64` (Intel/AMD 64-bit) | `billet-v0.2.0.98-linux-x86_64-musl.tar.gz`, `billet_0.2.0.98_amd64.deb`, `billet-0.2.0.98-1.x86_64.rpm` |
-          | **Linux (musl)** | `x86` (Intel/AMD 32-bit) | `billet-v0.2.0.98-linux-x86-musl.tar.gz`, `billet_0.2.0.98_i386.deb` |
-          | **Linux (musl)** | `arm64` (ARM64 / AArch64) | `billet-v0.2.0.98-linux-arm64-musl.tar.gz`, `billet_0.2.0.98_arm64.deb` |
-          | **Checksums** | All | `SHA256SUMS.txt` |
+          | **Windows** | \`x86_64\` (Intel/AMD 64-bit) | \`billet-v${VER}-windows-x86_64.msi\`, \`billet-v${VER}-windows-x86_64.zip\` |
+          | **Windows** | \`x86\` (Intel/AMD 32-bit) | \`billet-v${VER}-windows-x86.msi\`, \`billet-v${VER}-windows-x86.zip\` |
+          | **Windows** | \`arm64\` (Windows ARM64) | \`billet-v${VER}-windows-arm64.zip\` |
+          | **Linux (musl)** | \`x86_64\` (Intel/AMD 64-bit) | \`billet-v${VER}-linux-x86_64-musl.tar.gz\`, \`billet_${VER}_amd64.deb\`, \`billet-${VER}-1.x86_64.rpm\` |
+          | **Linux (musl)** | \`x86\` (Intel/AMD 32-bit) | \`billet-v${VER}-linux-x86-musl.tar.gz\`, \`billet_${VER}_i386.deb\` |
+          | **Linux (musl)** | \`arm64\` (ARM64 / AArch64) | \`billet-v${VER}-linux-arm64-musl.tar.gz\`, \`billet_${VER}_arm64.deb\` |
+          | **Checksums** | All | \`SHA256SUMS.txt\` |
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" \
-              --title "[BETA / UNVERIFIED] Billet $TAG" \
-              --notes-file release_notes.md \
-              --prerelease \
-              --latest=false
-            gh release upload "$TAG" release-assets/* --clobber
+          if [[ "$IS_STABLE" -eq 1 ]]; then
+            TITLE="Billet $TAG"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease=false --latest
+              gh release upload "$TAG" release-assets/* --clobber
+            else
+              gh release create "$TAG" release-assets/* --title "$TITLE" --notes-file release_notes.md --latest
+            fi
+
+            # Mark prior v0.2.0 beta releases as [UNSTABLE / SUPERSEDED]
+            for old_tag in v0.2.0.98 v0.2.0.54 v0.2.0; do
+              if gh release view "$old_tag" >/dev/null 2>&1; then
+                gh release edit "$old_tag" \
+                  --title "[UNSTABLE / SUPERSEDED] Billet ${old_tag}" \
+                  --prerelease \
+                  --latest=false
+              fi
+            done
           else
-            gh release create "$TAG" release-assets/* \
-              --title "[BETA / UNVERIFIED] Billet $TAG" \
-              --notes-file release_notes.md \
-              --prerelease \
-              --latest=false
-          fi
-
-          # Mark v0.2.0.54 as Unstable / Minor Vulnerabilities (keeping v0.1.5.848 as Latest)
-          if gh release view "v0.2.0.54" >/dev/null 2>&1; then
-            cat > v02054_notes.md <<'EOF'
-          > [!CAUTION]
-          > **Unstable Beta (`v0.2.0.54`) — Known Packaging & Example Issues (Not Recommended)**
-          > Core compiler security fixes are present, but `billet_0.2.0.54_amd64.deb` has a `0700` root directory permission bug (`./`) and `examples/file_io` fails to compile. Usable for local testing via `.tar.gz`/`.zip`, but **not recommended**. Use [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848) (stable) or [v0.2.0.98](https://github.com/HiTube1/billet/releases/tag/v0.2.0.98) (newer beta).
-
-          ## Highlights (Historical)
-          - Standalone `bltl/` (`billet_bltl`) & `anvil/` (`anvil_cli`) workspace architecture
-          - Real `lib/sys/*` OS wrappers and zero `inc sys.*` in `lib/std/*`
-          - Native `anvil.spec`, cryptographic `anvil.seal`, `out/` build dir, `app|bltl|dylib`, and pure-`std` DEFLATE `.zip`
-          - Full ELF64 `PT_GNU_RELRO` + `DF_BIND_NOW`, static Linux `musl` builds (zero `GLIBC_*`), FHS `.deb`/`.rpm`, WiX `.msi`, and fail-closed `install.sh`
-          EOF
-            gh release edit "v0.2.0.54" \
-              --title "[UNSTABLE / MINOR VULNERABILITIES] Billet v0.2.0.54" \
-              --notes-file v02054_notes.md \
-              --prerelease \
-              --latest=false
+            TITLE="[BETA / UNVERIFIED] Billet $TAG"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease --latest=false
+              gh release upload "$TAG" release-assets/* --clobber
+            else
+              gh release create "$TAG" release-assets/* --title "$TITLE" --notes-file release_notes.md --prerelease --latest=false
+            fi
           fi

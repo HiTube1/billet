@@ -88,22 +88,27 @@ fn opt_func(func: &mut IrFunc) {
                             }
                         }
                     } else if let Some(b) = rc {
-                        // Algebraic identity simplifications (integer only; never fold float or trapping ops)
-                        match (op, b) {
-                            (IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitOr | IrBinOp::BitXor, 0)
-                            | (IrBinOp::Mul, 1) => {
-                                inst.op = IrOp::Copy(lhs);
-                                if let Some(d) = inst.dst {
-                                    copies.insert(d, lhs);
+                        // Algebraic identity simplifications (64-bit integer only so narrow widths preserve normalization)
+                        if width == 8 {
+                            match (op, b) {
+                                (
+                                    IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitOr | IrBinOp::BitXor,
+                                    0,
+                                )
+                                | (IrBinOp::Mul, 1) => {
+                                    inst.op = IrOp::Copy(lhs);
+                                    if let Some(d) = inst.dst {
+                                        copies.insert(d, lhs);
+                                    }
                                 }
-                            }
-                            (IrBinOp::Mul | IrBinOp::BitAnd, 0) => {
-                                inst.op = IrOp::ConstInt(0);
-                                if let Some(d) = inst.dst {
-                                    consts.insert(d, 0);
+                                (IrBinOp::Mul | IrBinOp::BitAnd, 0) => {
+                                    inst.op = IrOp::ConstInt(0);
+                                    if let Some(d) = inst.dst {
+                                        consts.insert(d, 0);
+                                    }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -224,11 +229,11 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
         IrBinOp::BitOr => Some(normalize_int_width(a | b, width, false)),
         IrBinOp::BitXor => Some(normalize_int_width(a ^ b, width, false)),
         IrBinOp::Shl => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
+            let sh = u32::try_from(b_u).ok().filter(|&s| s < bit_width)?;
             Some(normalize_int_width(a.wrapping_shl(sh), width, false))
         }
         IrBinOp::LShr => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
+            let sh = u32::try_from(b_u).ok().filter(|&s| s < bit_width)?;
             let ua = u64::from_ne_bytes(a_u.to_ne_bytes());
             Some(normalize_int_width(
                 i64::from_ne_bytes((ua >> sh).to_ne_bytes()),
@@ -237,7 +242,7 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64, width: u8) -> Option<i64> {
             ))
         }
         IrBinOp::AShr => {
-            let sh = u32::try_from(b).ok().filter(|&s| s < bit_width)?;
+            let sh = u32::try_from(b_u).ok().filter(|&s| s < bit_width)?;
             Some(normalize_int_width(a_s >> sh, width, true))
         }
         IrBinOp::Eq => Some(i64::from(a_u == b_u)),

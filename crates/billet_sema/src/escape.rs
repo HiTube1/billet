@@ -600,13 +600,15 @@ impl<'a> Sema<'a> {
                     }
                 }
             }
+            Expr::LdVol(p) => {
+                out.extend(self.expr_backing_locals(*p, backing_locals));
+            }
             Expr::IntLit(_)
             | Expr::FloatLit(_)
             | Expr::BoolLit(_)
             | Expr::CharLit(_)
             | Expr::StrLit(_)
             | Expr::Zero
-            | Expr::LdVol(_)
             | Expr::StVol { .. }
             | Expr::SizeOf(_)
             | Expr::AlignOf(_) => {}
@@ -693,13 +695,13 @@ impl<'a> Sema<'a> {
                     .block_tail_expr(b)
                     .is_some_and(|e| self.expr_is_stack_derived(e, stack_derived)),
             }),
+            Expr::LdVol(p) => self.expr_is_stack_derived(*p, stack_derived),
             Expr::IntLit(_)
             | Expr::FloatLit(_)
             | Expr::BoolLit(_)
             | Expr::CharLit(_)
             | Expr::StrLit(_)
             | Expr::Zero
-            | Expr::LdVol(_)
             | Expr::StVol { .. }
             | Expr::SizeOf(_)
             | Expr::AlignOf(_) => false,
@@ -896,6 +898,20 @@ impl<'a> Sema<'a> {
             Expr::StVol { ptr, val } => {
                 self.verify_no_escape_expr(ptr, state);
                 self.verify_no_escape_expr(val, state);
+                if (self.coerce_array_to_slice.contains(&val)
+                    || self.ty_can_contain_ref(self.expr_ty_of(val)))
+                    && self.expr_is_stack_derived(val, &state.stack_derived)
+                    && (self.expr_is_caller_escaping(ptr, state)
+                        || !self.expr_is_stack_derived(ptr, &state.stack_derived))
+                {
+                    if let Some(span) = self.ast.expr_span(expr_id) {
+                        self.error(
+                            "E0216",
+                            span,
+                            "cannot store slice or pointer referencing local stack memory via `st.vol` into non-local pointer (use-after-return)",
+                        );
+                    }
+                }
             }
         }
     }

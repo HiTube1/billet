@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.2.0.98";
+const VERSION: &str = env!("BILLET_VERSION");
 
 fn unique_nonce() -> u128 {
     let nanos = SystemTime::now()
@@ -89,30 +89,40 @@ fn load_manifest(root: &Path) -> Result<Manifest, String> {
     Manifest::parse(&src)
 }
 
+fn resolve_dep_dir(root: &Path, dep_name: &str, spec: &DepSpec) -> Result<PathBuf, String> {
+    validate_pkg_name(dep_name)?;
+    let rel_str = spec
+        .path
+        .clone()
+        .unwrap_or_else(|| format!("libs/{dep_name}"));
+    let rel = validate_rel_path(&rel_str)?;
+    confine_under_root(root, &rel)
+}
+
 fn collect_include_dirs(root: &Path, manifest: &Manifest) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::new();
     let inc = root.join("include");
     if inc.is_dir() {
         dirs.push(inc);
     }
-    for dep_name in manifest.dependencies.keys() {
-        validate_pkg_name(dep_name)?;
-        let dep_inc = root.join("libs").join(dep_name).join("include");
+    for (dep_name, spec) in &manifest.dependencies {
+        let dep_root = resolve_dep_dir(root, dep_name, spec)?;
+        let dep_inc = dep_root.join("include");
         if dep_inc.is_dir() {
             dirs.push(dep_inc);
-        } else {
-            let dep_root = root.join("libs").join(dep_name);
-            if dep_root.is_dir() {
-                dirs.push(dep_root);
-            }
+        } else if dep_root.is_dir() {
+            dirs.push(dep_root);
         }
     }
     Ok(dirs)
 }
 
-fn hash_dir_deterministic(dir: &Path) -> Result<(String, usize), String> {
+fn hash_dir_deterministic(
+    dir: &Path,
+    include_all_entries: bool,
+) -> Result<(String, usize), String> {
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    collect_files_rec(dir, dir, &mut files)?;
+    collect_files_rec(dir, dir, &mut files, include_all_entries)?;
     let mut hasher = Sha256::new();
     for (rel, data) in &files {
         hasher.update(rel.as_bytes());
@@ -127,6 +137,7 @@ fn collect_files_rec(
     base: &Path,
     cur: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
+    include_all_entries: bool,
 ) -> Result<(), String> {
     let entries = fs::read_dir(cur)
         .map_err(|e| format!("failed to read directory `{}`: {e}", cur.display()))?;
@@ -146,12 +157,14 @@ fn collect_files_rec(
             ));
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, "out" | "target" | ".git" | ".anvil-tmp") || name.starts_with(".staging-")
+        if !include_all_entries
+            && (matches!(name, "out" | "target" | ".git" | ".anvil-tmp")
+                || name.starts_with(".staging-"))
         {
             continue;
         }
         if meta.is_dir() {
-            collect_files_rec(base, &path, out)?;
+            collect_files_rec(base, &path, out, include_all_entries)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(base)
@@ -167,7 +180,7 @@ fn collect_files_rec(
 
 fn copy_dir_safe(src: &Path, dst: &Path) -> Result<usize, String> {
     let mut files = BTreeMap::new();
-    collect_files_rec(src, src, &mut files)?;
+    collect_files_rec(src, src, &mut files, false)?;
     fs::create_dir_all(dst).map_err(|e| format!("failed to create `{}`: {e}", dst.display()))?;
     for (rel, data) in &files {
         let rel_path = validate_rel_path(rel)?;
@@ -209,28 +222,53 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("failed to write temp file `{}`: {e}", tmp_path.display()))?;
         let _ = f.sync_all();
     }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
+    #[cfg(unix)]
+    {
+        fs::rename(&tmp_path, dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("failed to atomically replace `{}`: {e}", dest.display())
+        })?;
     }
-    fs::rename(&tmp_path, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed to move temp file into `{}`: {e}", dest.display())
-    })?;
+    #[cfg(not(unix))]
+    {
+        if fs::rename(&tmp_path, dest).is_err() {
+            let bak_path = parent.join(format!(".{fname}.bak-{}", unique_nonce()));
+            let had_dest = fs::symlink_metadata(dest).is_ok();
+            if had_dest {
+                fs::rename(dest, &bak_path).map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    format!("failed to back up `{}`: {e}", dest.display())
+                })?;
+            }
+            if let Err(e) = fs::rename(&tmp_path, dest) {
+                if had_dest {
+                    let _ = fs::rename(&bak_path, dest);
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "failed to move temp file into `{}`: {e}",
+                    dest.display()
+                ));
+            }
+            if had_dest {
+                let _ = fs::remove_file(&bak_path);
+            }
+        }
+    }
     Ok(())
 }
 
 fn write_seal(root: &Path, manifest: &Manifest) -> Result<usize, String> {
     let mut entries = Vec::new();
     for (name, spec) in &manifest.dependencies {
-        validate_pkg_name(name)?;
-        let dep_dir = root.join("libs").join(name);
+        let dep_dir = resolve_dep_dir(root, name, spec)?;
         if !dep_dir.is_dir() {
             return Err(format!(
                 "dependency `{name}` missing at `{}`",
                 dep_dir.display()
             ));
         }
-        let (digest, file_count) = hash_dir_deterministic(&dep_dir)?;
+        let (digest, file_count) = hash_dir_deterministic(&dep_dir, true)?;
         let source = spec
             .archive
             .clone()
@@ -248,7 +286,7 @@ fn write_seal(root: &Path, manifest: &Manifest) -> Result<usize, String> {
     Ok(entries.len())
 }
 
-/// Strictly verifies `anvil.seal` against `manifest.dependencies` and on-disk `libs/<name>` contents.
+/// Strictly verifies `anvil.seal` against `manifest.dependencies` and on-disk dependency contents.
 fn verify_seal_strict(root: &Path, manifest: &Manifest) -> Result<(), String> {
     if manifest.dependencies.is_empty() {
         return Ok(());
@@ -264,14 +302,13 @@ fn verify_seal_strict(root: &Path, manifest: &Manifest) -> Result<(), String> {
     let src = String::from_utf8(bytes).map_err(|_| "anvil.seal is not valid UTF-8".to_owned())?;
     let sealed = parse_seal(&src)?;
 
-    for name in manifest.dependencies.keys() {
-        validate_pkg_name(name)?;
+    for (name, spec) in &manifest.dependencies {
+        let dep_dir = resolve_dep_dir(root, name, spec)?;
         let Some(entry) = sealed.get(name) else {
             return Err(format!(
                 "dependency `{name}` is declared in `anvil.spec` but missing from `anvil.seal`"
             ));
         };
-        let dep_dir = root.join("libs").join(name);
         if !dep_dir.is_dir() {
             return Err(format!(
                 "sealed dependency `{name}` directory missing at `{}`",
@@ -284,14 +321,21 @@ fn verify_seal_strict(root: &Path, manifest: &Manifest) -> Result<(), String> {
                 dep_dir.display()
             ));
         }
-        let (actual_hash, actual_files) = hash_dir_deterministic(&dep_dir)?;
+        let (actual_hash, actual_files) = hash_dir_deterministic(&dep_dir, true)?;
         if actual_hash != entry.sha256 {
             return Err(format!(
                 "seal verification FAILED for dependency `{name}`: expected sha256 {}, found {} (tampering or unsealed edits detected)",
                 entry.sha256, actual_hash
             ));
         }
-        if entry.files != 0 && actual_files != entry.files {
+        if let Some(spec_sha) = &spec.sha256 {
+            if &actual_hash != spec_sha || &entry.sha256 != spec_sha {
+                return Err(format!(
+                    "seal verification FAILED for dependency `{name}`: anvil.spec sha256 ({spec_sha}) disagrees with sealed/on-disk digest ({actual_hash})"
+                ));
+            }
+        }
+        if actual_files != entry.files {
             return Err(format!(
                 "seal verification FAILED for dependency `{name}`: expected {} files, found {}",
                 entry.files, actual_files
@@ -541,10 +585,12 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 }
             }
             let _ = extract_archive_safe(&bytes, &staging_dir)?;
+            let (tree_sha, _) = hash_dir_deterministic(&staging_dir, true)?;
             Ok(DepSpec {
                 path: Some(format!("libs/{dep_name}")),
                 archive: None,
-                sha256: Some(actual_sha),
+                sha256: Some(tree_sha),
+                archive_sha256: Some(actual_sha),
             })
         } else if let Some(sp) = &src_path {
             let src_p = validate_cli_path(sp)?;
@@ -552,7 +598,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 return Err(format!("dependency path `{sp}` is not a directory"));
             }
             let _ = copy_dir_safe(&src_p, &staging_dir)?;
-            let (actual_sha, _) = hash_dir_deterministic(&staging_dir)?;
+            let (actual_sha, _) = hash_dir_deterministic(&staging_dir, true)?;
             if let Some(exp) = &expected_sha {
                 if &actual_sha != exp {
                     return Err(format!(
@@ -564,6 +610,7 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
                 path: Some(format!("libs/{dep_name}")),
                 archive: None,
                 sha256: Some(actual_sha),
+                archive_sha256: None,
             })
         } else {
             Err("usage: anvil add <path|archive.zip> [--name <id>] [--sha256 <hex>]".into())
@@ -580,7 +627,14 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
 
     // Atomic swap: move old `libs/<dep>` to backup, move staging to `libs/<dep>`, remove backup.
     let backup_dir = libs_dir.join(format!(".backup-{dep_name}-{}", unique_nonce()));
-    let had_existing = dest_dir.exists();
+    let had_existing = fs::symlink_metadata(&dest_dir).is_ok();
+    if had_existing && is_symlink_or_reparse(&dest_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!(
+            "refusing symlink or reparse point at destination `{}`",
+            dest_dir.display()
+        ));
+    }
     if had_existing {
         fs::rename(&dest_dir, &backup_dir).map_err(|e| {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -904,7 +958,7 @@ fn cmd_pkg(args: &[String]) -> Result<(), String> {
             .join(format!("{}-{}.zip", manifest.name, manifest.version))
     });
     let mut files = BTreeMap::new();
-    collect_files_rec(&root, &root, &mut files)?;
+    collect_files_rec(&root, &root, &mut files, false)?;
     let archive_bytes = if dest.extension().and_then(|e| e.to_str()) == Some("tar") {
         build_tar(&files)?
     } else {

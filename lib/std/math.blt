@@ -40,7 +40,7 @@ export proc clamp(v: i64, lo: i64, hi: i64) -> i64 {
     ret v
 }
 
-export proc pow_i64(base: i64, exp: u64) -> i64 {
+export proc wrapping_pow_i64(base: i64, exp: u64) -> i64 {
     var result: i64 = 1
     var b: i64 = base
     var e: u64 = exp
@@ -56,7 +56,52 @@ export proc pow_i64(base: i64, exp: u64) -> i64 {
     ret result
 }
 
-export proc gcd(a: i64, b: i64) -> i64 {
+export proc pow_i64(base: i64, exp: u64) -> i64 {
+    ret wrapping_pow_i64(base, exp)
+}
+
+proc checked_mul_i64(a: i64, b: i64) -> i64!MathErr {
+    if a == 0 || b == 0 {
+        ret 0
+    }
+    val neg: bool = (a < 0) != (b < 0)
+    val ua: u64 = abs_u64(a)
+    val ub: u64 = abs_u64(b)
+    val limit: u64 = if_limit(neg)
+    if ua > limit / ub {
+        trap MathErr.Overflow
+    }
+    val prod: u64 = ua * ub
+    if neg {
+        ret i64(0 - prod)
+    }
+    ret i64(prod)
+}
+
+proc if_limit(neg: bool) -> u64 {
+    if neg {
+        ret 9223372036854775808
+    }
+    ret 9223372036854775807
+}
+
+export proc checked_pow_i64(base: i64, exp: u64) -> i64!MathErr {
+    var result: i64 = 1
+    var b: i64 = base
+    var e: u64 = exp
+    rep e > 0 {
+        if (e & 1) == 1 {
+            result = checked_mul_i64(result, b) catch err { trap err }
+        }
+        e = e >> 1
+        if e > 0 {
+            b = checked_mul_i64(b, b) catch err { trap err }
+        }
+    }
+    ret result
+}
+
+export proc gcd_u64(a: i64, b: i64) -> u64 {
     var x: u64 = abs_u64(a)
     var y: u64 = abs_u64(b)
     rep y != 0 {
@@ -64,6 +109,11 @@ export proc gcd(a: i64, b: i64) -> i64 {
         x = y
         y = t
     }
+    ret x
+}
+
+export proc gcd(a: i64, b: i64) -> i64 {
+    val x: u64 = gcd_u64(a, b)
     if x > 9223372036854775807 {
         ret 9223372036854775807
     }

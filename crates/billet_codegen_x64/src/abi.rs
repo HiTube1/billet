@@ -116,7 +116,11 @@ pub(crate) fn load_incoming_params(
     let locs = assign_arg_locs(target, params);
     for (param, loc) in params.iter().zip(locs) {
         match loc {
-            ArgLoc::Gpr(reg) => store_vreg(enc, alloc, param.vreg, reg),
+            ArgLoc::Gpr(reg) => {
+                enc.mov_r64_r64(Reg::Rax, reg);
+                normalize_narrow_reg(enc, Reg::Rax, param.mode);
+                store_vreg(enc, alloc, param.vreg, Reg::Rax);
+            }
             ArgLoc::Xmm { xmm, width } => {
                 if width == 4 {
                     enc.movd_r32_xmm(Reg::Rax, xmm);
@@ -135,6 +139,7 @@ pub(crate) fn load_incoming_params(
                 let disp = i32::try_from(byte_off)
                     .map_err(|_| "incoming stack arg disp overflow".to_owned())?;
                 enc.mov_r64_mem(Reg::Rax, Reg::Rbp, disp);
+                normalize_narrow_reg(enc, Reg::Rax, param.mode);
                 store_vreg(enc, alloc, param.vreg, Reg::Rax);
             }
         }
@@ -266,11 +271,18 @@ pub(crate) fn recv_ret_value(
         } else {
             enc.movq_r64_xmm(Reg::Rax, 0);
         }
+    } else {
+        // Normalize narrow integer / bool returns from C/extern "C" calls where upper bits may be dirty.
+        normalize_narrow_ret(enc, ret_mode);
     }
     store_vreg(enc, alloc, dst, Reg::Rax);
 }
 
 fn normalize_narrow_ret(enc: &mut Encoder, mode: PassMode) {
+    normalize_narrow_reg(enc, Reg::Rax, mode);
+}
+
+fn normalize_narrow_reg(enc: &mut Encoder, reg: Reg, mode: PassMode) {
     if let PassMode::DirectReg {
         width,
         signed,
@@ -278,12 +290,12 @@ fn normalize_narrow_ret(enc: &mut Encoder, mode: PassMode) {
     } = mode
     {
         match (width, signed) {
-            (1, false) => enc.movzx_r64_r8(Reg::Rax, Reg::Rax),
-            (1, true) => enc.movsx_r64_r8(Reg::Rax, Reg::Rax),
-            (2, false) => enc.movzx_r64_r16(Reg::Rax, Reg::Rax),
-            (2, true) => enc.movsx_r64_r16(Reg::Rax, Reg::Rax),
-            (4, false) => enc.mov_r32_r32(Reg::Rax, Reg::Rax),
-            (4, true) => enc.movsxd_r64_r32(Reg::Rax, Reg::Rax),
+            (1, false) => enc.movzx_r64_r8(reg, reg),
+            (1, true) => enc.movsx_r64_r8(reg, reg),
+            (2, false) => enc.movzx_r64_r16(reg, reg),
+            (2, true) => enc.movsx_r64_r16(reg, reg),
+            (4, false) => enc.mov_r32_r32(reg, reg),
+            (4, true) => enc.movsxd_r64_r32(reg, reg),
             _ => {}
         }
     }

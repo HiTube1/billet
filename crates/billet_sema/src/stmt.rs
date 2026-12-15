@@ -145,7 +145,13 @@ impl<'a> Sema<'a> {
                     }
                 }
                 self.in_loop_depth += 1;
+                if self.in_at_ret {
+                    self.loop_depth_since_at_ret += 1;
+                }
                 let _ = self.check_block(body, None);
+                if self.in_at_ret {
+                    self.loop_depth_since_at_ret = self.loop_depth_since_at_ret.saturating_sub(1);
+                }
                 self.in_loop_depth -= 1;
                 self.scopes.pop_scope();
                 self.types.ty_void
@@ -185,7 +191,9 @@ impl<'a> Sema<'a> {
             }
             Stmt::AtRet(body) => {
                 let prev = self.in_at_ret;
+                let prev_loop = self.loop_depth_since_at_ret;
                 self.in_at_ret = true;
+                self.loop_depth_since_at_ret = 0;
                 match body {
                     AtRetBody::Block(b) => {
                         let _ = self.check_block(b, None);
@@ -195,6 +203,7 @@ impl<'a> Sema<'a> {
                     }
                 }
                 self.in_at_ret = prev;
+                self.loop_depth_since_at_ret = prev_loop;
                 self.types.ty_void
             }
             Stmt::Trap(expr) => {
@@ -230,7 +239,7 @@ impl<'a> Sema<'a> {
                 self.types.ty_void
             }
             Stmt::Break | Stmt::Continue => {
-                if self.in_at_ret {
+                if self.in_at_ret && self.loop_depth_since_at_ret == 0 {
                     self.error(
                         "E0209",
                         span,

@@ -138,6 +138,7 @@ pub fn check(ast: &AstModule, interner: &StringInterner, diags: &mut DiagBag) ->
         in_raw_depth: 0,
         in_loop_depth: 0,
         in_at_ret: false,
+        loop_depth_since_at_ret: 0,
         type_depth: 0,
         pending_layout_checks: Vec::new(),
         fs_err_ty: ty_err,
@@ -173,6 +174,7 @@ struct Sema<'a> {
     in_raw_depth: u32,
     in_loop_depth: u32,
     in_at_ret: bool,
+    loop_depth_since_at_ret: usize,
     type_depth: usize,
     pending_layout_checks: Vec<(TyId, Span)>,
     fs_err_ty: TyId,
@@ -227,6 +229,7 @@ impl<'a> Sema<'a> {
             self.in_raw_depth = u32::from(sig.is_raw);
             self.in_loop_depth = 0;
             self.in_at_ret = false;
+            self.loop_depth_since_at_ret = 0;
 
             for &(pname, pty) in &sig.params {
                 if let Some(lid) = self.alloc_local(pname, pty, false, true) {

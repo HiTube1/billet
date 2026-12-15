@@ -230,10 +230,6 @@ fn verify_func(
             let Some(&(def_bb, def_pos)) = def_site.get(&v) else {
                 return Err(err(format!("use of undefined vreg {:?}", v)));
             };
-            if !is_reachable {
-                // Unreachable blocks are dead; only require that vreg exists somewhere.
-                return Ok(());
-            }
             if def_bb == bi {
                 if def_pos >= use_pos && !param_vregs.contains(&v) {
                     return Err(err(format!(
@@ -242,7 +238,7 @@ fn verify_func(
                         bb.id.raw()
                     )));
                 }
-            } else if !dominates(def_bb, bi, &idom) {
+            } else if is_reachable && !dominates(def_bb, bi, &idom) {
                 return Err(err(format!(
                     "vreg {:?} defined in bb{} does not dominate use in bb{}",
                     v,
@@ -260,6 +256,7 @@ fn verify_func(
                     return Err(err("trap_loc rodata id out of bounds".into()));
                 }
             }
+            verify_inst_dst_contract(inst.op, inst.dst, &err)?;
             match inst.op {
                 IrOp::ConstInt(_) => {}
                 IrOp::ConstRodata(rid) => {
@@ -351,17 +348,29 @@ fn verify_func(
                     check_args(func, args_start, args_len, |v| check_use(v, use_pos), &err)?;
                 }
                 IrOp::SysCall {
+                    kind,
                     args_start,
                     args_len,
-                    ..
                 } => {
+                    let expected = expected_syscall_arity(kind);
+                    if usize::from(args_len) != expected {
+                        return Err(err(format!(
+                            "syscall {kind:?} expects {expected} args, got {args_len}"
+                        )));
+                    }
                     check_args(func, args_start, args_len, |v| check_use(v, use_pos), &err)?;
                 }
             }
         }
 
         let term_pos = bb.insts.len() + 1;
-        verify_term(bb, &block_param_counts, |v| check_use(v, term_pos), &err)?;
+        verify_term(
+            bb,
+            func.ret_mode,
+            &block_param_counts,
+            |v| check_use(v, term_pos),
+            &err,
+        )?;
     }
 
     Ok(())
@@ -388,8 +397,72 @@ fn check_args(
     Ok(())
 }
 
+fn verify_inst_dst_contract(
+    op: IrOp,
+    dst: Option<VReg>,
+    err: &impl Fn(String) -> VerifyError,
+) -> Result<(), VerifyError> {
+    match op {
+        IrOp::ConstInt(_)
+        | IrOp::ConstRodata(_)
+        | IrOp::Copy(_)
+        | IrOp::StackAddr(_)
+        | IrOp::Load { .. }
+        | IrOp::LoadVol { .. }
+        | IrOp::BinOp { .. }
+        | IrOp::Unary { .. }
+        | IrOp::Cast { .. }
+        | IrOp::FloatCast { .. } => {
+            if dst.is_none() {
+                return Err(err(format!(
+                    "value-producing op {op:?} requires `dst: Some(_)`"
+                )));
+            }
+        }
+        IrOp::Store { .. }
+        | IrOp::StoreVol { .. }
+        | IrOp::Memcpy { .. }
+        | IrOp::Memzero { .. }
+        | IrOp::BoundsCheck { .. } => {
+            if dst.is_some() {
+                return Err(err(format!("side-effect op {op:?} forbids `dst: Some(_)`")));
+            }
+        }
+        IrOp::Call { .. } | IrOp::SysCall { .. } => {}
+    }
+    Ok(())
+}
+
+const fn expected_syscall_arity(kind: crate::SysCallKind) -> usize {
+    use crate::SysCallKind;
+    match kind {
+        SysCallKind::IoWriteNewline { .. } | SysCallKind::OsArgsCount => 0,
+        SysCallKind::IoWriteInt { .. }
+        | SysCallKind::IoWriteFloat { .. }
+        | SysCallKind::IoWriteBool { .. }
+        | SysCallKind::OsExit
+        | SysCallKind::FsClose => 1,
+        SysCallKind::IoWriteBytes { .. }
+        | SysCallKind::IoRead
+        | SysCallKind::MemZeroDyn
+        | SysCallKind::FsExists
+        | SysCallKind::FsRemove
+        | SysCallKind::FsMkdir => 2,
+        SysCallKind::FsOpenRead
+        | SysCallKind::FsOpenWrite
+        | SysCallKind::OsEnv
+        | SysCallKind::OsCwd => 3,
+        SysCallKind::MemCopyDyn
+        | SysCallKind::MemEqDyn
+        | SysCallKind::FsRead
+        | SysCallKind::FsWrite
+        | SysCallKind::OsArg => 4,
+    }
+}
+
 fn verify_term(
     bb: &IrBlock,
+    ret_mode: billet_sema::ty::PassMode,
     block_param_counts: &HashMap<BlockId, usize>,
     check_vreg: impl Fn(VReg) -> Result<(), VerifyError>,
     err: &impl Fn(String) -> VerifyError,
@@ -434,11 +507,29 @@ fn verify_term(
                 }
             }
         }
-        Terminator::Ret(vopt) => {
-            if let Some(v) = *vopt {
+        Terminator::Ret(vopt) => match (ret_mode, *vopt) {
+            (
+                billet_sema::ty::PassMode::DirectReg { .. }
+                | billet_sema::ty::PassMode::IndirectPtr { .. },
+                Some(v),
+            ) => {
                 check_vreg(v)?;
             }
-        }
+            (billet_sema::ty::PassMode::DirectReg { .. }, None) => {
+                return Err(err(
+                    "DirectReg function returned `Ret(None)` without a value".into(),
+                ));
+            }
+            (billet_sema::ty::PassMode::IndirectPtr { .. }, None) => {
+                return Err(err(
+                    "IndirectPtr function returned `Ret(None)` without sret pointer".into(),
+                ));
+            }
+            (billet_sema::ty::PassMode::Void, None) => {}
+            (billet_sema::ty::PassMode::Void, Some(_)) => {
+                return Err(err("Void function returned `Ret(Some(_))`".into()));
+            }
+        },
         Terminator::TrapAbort => {}
     }
     Ok(())

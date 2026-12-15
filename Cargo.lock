@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "anvil_cli"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 
 [[package]]
 name = "billet_ast"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_span",
 ]
 
 [[package]]
 name = "billet_bltl"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "billet_cli"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_bltl",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "billet_codegen_x64"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_diag",
  "billet_ir",
@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "billet_diag"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_span",
 ]
 
 [[package]]
 name = "billet_ir"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "billet_lexer"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_diag",
  "billet_span",
@@ -81,14 +81,14 @@ dependencies = [
 
 [[package]]
 name = "billet_linker"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_codegen_x64",
 ]
 
 [[package]]
 name = "billet_parser"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "billet_sema"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_diag",
@@ -109,11 +109,11 @@ dependencies = [
 
 [[package]]
 name = "billet_span"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 
 [[package]]
 name = "xtask"
-version = "0.2.0-beta.98"
+version = "0.2.1"
 dependencies = [
  "billet_ast",
  "billet_codegen_x64",

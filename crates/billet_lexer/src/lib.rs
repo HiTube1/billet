@@ -479,6 +479,14 @@ impl<'a> Lexer<'a> {
                     ));
                     return;
                 }
+                b'\r' => {
+                    diags.push(Diagnostic::error(
+                        "E0006",
+                        self.span(start, self.pos + 1),
+                        "raw carriage return in string literal; use `\\r` escape",
+                    ));
+                    return;
+                }
                 _ => {
                     out.push(c);
                     self.pos += 1;
@@ -518,12 +526,13 @@ impl<'a> Lexer<'a> {
                 ));
                 0
             }
-            Some(b'\'' | b'\n') | None => {
-                diags.push(Diagnostic::error(
-                    "E0007",
-                    self.span(start, self.pos),
-                    "empty or unterminated character literal",
-                ));
+            Some(b'\'' | b'\n' | b'\r') | None => {
+                let msg = if self.peek() == Some(b'\r') {
+                    "raw carriage return in character literal; use `\\r` escape"
+                } else {
+                    "empty or unterminated character literal"
+                };
+                diags.push(Diagnostic::error("E0007", self.span(start, self.pos), msg));
                 if self.peek() == Some(b'\'') {
                     self.pos += 1;
                 }
@@ -1013,5 +1022,22 @@ mod tests {
         let (_, d3) = lex_src(br#"val c = "\u{110000}""#);
         assert!(d3.has_errors(), "out-of-range \\u{{110000}} must fail");
         assert!(d3.items().iter().any(|d| d.code == "E0005"));
+    }
+
+    #[test]
+    fn alg17_rejects_raw_cr_in_string_and_char_allows_crlf_between_tokens() {
+        let (_, d_str) = lex_src(b"val s = \"hello\rworld\"");
+        assert!(d_str.has_errors(), "raw \\r in string literal must fail");
+        assert!(d_str.items().iter().any(|d| d.code == "E0006"));
+
+        let (_, d_chr) = lex_src(b"val c = '\r'");
+        assert!(d_chr.has_errors(), "raw \\r in char literal must fail");
+        assert!(d_chr.items().iter().any(|d| d.code == "E0007"));
+
+        let (_, d_ok) = lex_src(b"val a = \"ok\\r\"\r\nval b = '\\r'\r\n");
+        assert!(
+            !d_ok.has_errors(),
+            "CRLF between tokens and escaped \\r must pass"
+        );
     }
 }

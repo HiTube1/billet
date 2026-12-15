@@ -131,6 +131,14 @@ impl<'a> Sema<'a> {
                         }
                         let hty = self.check_block(handler, Some(ok));
                         self.scopes.pop_scope();
+                        let tail_expr = self
+                            .ast
+                            .block(handler)
+                            .and_then(|b| b.stmts.last().copied())
+                            .and_then(|sid| match self.ast.stmt(sid) {
+                                Some(billet_ast::Stmt::Expr(eid)) => Some(*eid),
+                                _ => None,
+                            });
                         if ok != self.types.ty_void && ok != self.types.ty_error {
                             let diverges = self.block_always_diverges(handler);
                             if hty == self.types.ty_void && !diverges {
@@ -139,15 +147,16 @@ impl<'a> Sema<'a> {
                                     span,
                                     "`catch` handler must return a value matching ok type or diverge",
                                 );
-                            } else if hty != self.types.ty_void
-                                && hty != ok
-                                && hty != self.types.ty_error
-                            {
-                                self.error(
-                                    "E0207",
-                                    span,
-                                    "`catch` handler result type does not match ok type",
-                                );
+                            } else if hty != self.types.ty_void && hty != self.types.ty_error {
+                                if let Some(te) = tail_expr {
+                                    self.check_assignable(ok, hty, te, span);
+                                } else if hty != ok {
+                                    self.error(
+                                        "E0207",
+                                        span,
+                                        "`catch` handler result type does not match ok type",
+                                    );
+                                }
                             }
                         } else if hty != self.types.ty_void
                             && hty != ok
@@ -235,9 +244,12 @@ impl<'a> Sema<'a> {
                         let vty = self.check_expr(val, Some(elem));
                         self.check_assignable(elem, vty, val, span);
                     }
-                    Ty::Error => {}
+                    Ty::Error => {
+                        let _ = self.check_expr(val, None);
+                    }
                     _ => {
                         self.error("E0207", span, "`st.vol` requires a pointer `T*`");
+                        let _ = self.check_expr(val, None);
                     }
                 }
                 self.types.ty_void
@@ -408,8 +420,7 @@ impl<'a> Sema<'a> {
                 self.types.ty_bool
             }
             BinaryOp::Eq | BinaryOp::Ne => {
-                let lt = self.check_expr(lhs, None);
-                let rt = self.check_expr(rhs, Some(lt));
+                let (lt, rt) = self.check_binary_pair(lhs, rhs, None);
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "comparison operand types do not match");
                 } else if lt != self.types.ty_error && !self.types.is_equatable(lt) {
@@ -431,8 +442,7 @@ impl<'a> Sema<'a> {
                 self.types.ty_bool
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                let lt = self.check_expr(lhs, None);
-                let rt = self.check_expr(rhs, Some(lt));
+                let (lt, rt) = self.check_binary_pair(lhs, rhs, None);
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "comparison operand types do not match");
                 } else if lt != self.types.ty_error && !self.types.is_ordered(lt) {
@@ -445,6 +455,27 @@ impl<'a> Sema<'a> {
                 self.types.ty_bool
             }
             BinaryOp::Add | BinaryOp::Sub => {
+                if expected.is_none()
+                    && self.is_untyped_numeric_lit(lhs)
+                    && !self.is_untyped_numeric_lit(rhs)
+                {
+                    let rt = self.check_expr(rhs, None);
+                    let lt = self.check_expr(lhs, Some(rt));
+                    if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
+                        self.error(
+                            "E0207",
+                            span,
+                            "binary arithmetic operand types do not match",
+                        );
+                    } else if lt != self.types.ty_error && !self.types.is_numeric(lt) {
+                        self.error(
+                            "E0207",
+                            span,
+                            "binary arithmetic operator requires numeric operands",
+                        );
+                    }
+                    return lt;
+                }
                 let lt = self.check_expr(lhs, expected);
                 if self.types.is_ptr(lt) {
                     if self.in_raw_depth == 0 {
@@ -477,8 +508,7 @@ impl<'a> Sema<'a> {
                 lt
             }
             BinaryOp::Mul | BinaryOp::Div => {
-                let lt = self.check_expr(lhs, expected);
-                let rt = self.check_expr(rhs, Some(lt));
+                let (lt, rt) = self.check_binary_pair(lhs, rhs, expected);
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "binary operand types do not match");
                 } else if lt != self.types.ty_error && !self.types.is_numeric(lt) {
@@ -496,8 +526,7 @@ impl<'a> Sema<'a> {
             | BinaryOp::BitXor
             | BinaryOp::Shl
             | BinaryOp::Shr => {
-                let lt = self.check_expr(lhs, expected);
-                let rt = self.check_expr(rhs, Some(lt));
+                let (lt, rt) = self.check_binary_pair(lhs, rhs, expected);
                 if lt != rt && lt != self.types.ty_error && rt != self.types.ty_error {
                     self.error("E0207", span, "binary operand types do not match");
                 } else if lt != self.types.ty_error && !self.types.is_int(lt) {
@@ -509,6 +538,40 @@ impl<'a> Sema<'a> {
                 }
                 lt
             }
+        }
+    }
+
+    fn is_untyped_numeric_lit(&self, eid: ExprId) -> bool {
+        match self.ast.expr(eid) {
+            Some(Expr::IntLit(_) | Expr::FloatLit(_)) => true,
+            Some(Expr::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            }) => matches!(
+                self.ast.expr(*operand),
+                Some(Expr::IntLit(_) | Expr::FloatLit(_))
+            ),
+            _ => false,
+        }
+    }
+
+    fn check_binary_pair(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        expected: Option<TyId>,
+    ) -> (TyId, TyId) {
+        if expected.is_none()
+            && self.is_untyped_numeric_lit(lhs)
+            && !self.is_untyped_numeric_lit(rhs)
+        {
+            let rt = self.check_expr(rhs, None);
+            let lt = self.check_expr(lhs, Some(rt));
+            (lt, rt)
+        } else {
+            let lt = self.check_expr(lhs, expected);
+            let rt = self.check_expr(rhs, Some(lt));
+            (lt, rt)
         }
     }
 

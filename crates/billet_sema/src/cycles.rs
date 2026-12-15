@@ -181,15 +181,24 @@ impl<'a> Sema<'a> {
             *s = VisitState::Visiting;
         }
         stack.push(idx);
+        let mut first_err: Option<usize> = None;
         if let Some(children) = deps.get(idx) {
             for &child in children {
-                Self::dfs_cycle(child.index(), deps, state, stack, cyclic)?;
+                if let Err(c) = Self::dfs_cycle(child.index(), deps, state, stack, cyclic) {
+                    if first_err.is_none() {
+                        first_err = Some(c);
+                    }
+                }
             }
         }
         let _ = stack.pop();
         if let Some(s) = state.get_mut(idx) {
             *s = VisitState::Visited;
         }
-        Ok(())
+        if let Some(c) = first_err {
+            Err(c)
+        } else {
+            Ok(())
+        }
     }
 }

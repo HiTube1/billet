@@ -396,6 +396,7 @@ impl<'a> Sema<'a> {
             }
             Expr::CharLit(b) => {
                 if self.types.is_int(ty) {
+                    self.check_const_fits(i128::from(b), ty, span);
                     self.set_expr_ty(expr_id, ty);
                     Some(ConstVal::Int(u64::from(b)))
                 } else {

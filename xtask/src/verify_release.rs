@@ -1,31 +1,62 @@
+use crate::png_codec::{decode_png, encode_png_rgba, png_ihdr_dimensions, resize_rgba_box};
 use crate::verify_bin::verify_elf64;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+/// Writes a spec-compliant multi-frame Vista+ PNG-in-ICO file containing 16x16, 32x32,
+/// 48x48, and 256x256 downscaled RGBA PNG frames (every frame <= 256x256).
 fn write_png_in_ico(png_path: &Path, ico_path: &Path) -> Result<usize, String> {
     let png_bytes =
         fs::read(png_path).map_err(|e| format!("failed to read {}: {e}", png_path.display()))?;
-    if png_bytes.len() < 24 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(format!("{} is not a valid PNG", png_path.display()));
-    }
-    let png_len = u32::try_from(png_bytes.len())
-        .map_err(|_| format!("{} exceeds u32 size", png_path.display()))?;
+    let src = decode_png(&png_bytes)
+        .map_err(|e| format!("failed to decode {}: {e}", png_path.display()))?;
 
-    // ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + PNG payload (Vista+ PNG-in-ICO format).
-    let mut ico = Vec::with_capacity(22 + png_bytes.len());
+    let sizes: [u32; 4] = [16, 32, 48, 256];
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+    for sz in sizes {
+        let resized = resize_rgba_box(&src, sz, sz);
+        let encoded = encode_png_rgba(&resized);
+        frames.push((sz, encoded));
+    }
+
+    let count = u16::try_from(frames.len()).map_err(|_| "frame count overflow".to_string())?;
+    let header_size = 6usize + frames.len() * 16;
+    let total_payload: usize = frames.iter().map(|(_, b)| b.len()).sum();
+    let mut ico = Vec::with_capacity(header_size + total_payload);
+
+    // ICONDIR (6 bytes)
     ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
     ico.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (ICO)
-    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
-    ico.push(0); // width (0 = 256+)
-    ico.push(0); // height (0 = 256+)
-    ico.push(0); // color count
-    ico.push(0); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // color planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
-    ico.extend_from_slice(&png_len.to_le_bytes()); // image size
-    ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
-    ico.extend_from_slice(&png_bytes);
+    ico.extend_from_slice(&count.to_le_bytes()); // image count = 4
+
+    // ICONDIRENTRY table (16 bytes each)
+    let mut offset =
+        u32::try_from(header_size).map_err(|_| "ICO header offset overflow".to_string())?;
+    for (sz, frame_bytes) in &frames {
+        let dim_byte = if *sz >= 256 {
+            0u8
+        } else {
+            u8::try_from(*sz).map_err(|_| "icon dim overflow".to_string())?
+        };
+        let frame_len =
+            u32::try_from(frame_bytes.len()).map_err(|_| "ICO frame exceeds u32".to_string())?;
+        ico.push(dim_byte); // width (0 = 256)
+        ico.push(dim_byte); // height (0 = 256)
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        ico.extend_from_slice(&frame_len.to_le_bytes()); // image size
+        ico.extend_from_slice(&offset.to_le_bytes()); // image offset
+        offset = offset
+            .checked_add(frame_len)
+            .ok_or_else(|| "ICO offset overflow".to_string())?;
+    }
+
+    for (_, frame_bytes) in &frames {
+        ico.extend_from_slice(frame_bytes);
+    }
 
     if let Some(parent) = ico_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -33,6 +64,21 @@ fn write_png_in_ico(png_path: &Path, ico_path: &Path) -> Result<usize, String> {
     fs::write(ico_path, &ico)
         .map_err(|e| format!("failed to write {}: {e}", ico_path.display()))?;
     Ok(ico.len())
+}
+
+fn write_png_256(src_path: &Path, dst_path: &Path) -> Result<usize, String> {
+    let png_bytes =
+        fs::read(src_path).map_err(|e| format!("failed to read {}: {e}", src_path.display()))?;
+    let src = decode_png(&png_bytes)
+        .map_err(|e| format!("failed to decode {}: {e}", src_path.display()))?;
+    let resized = resize_rgba_box(&src, 256, 256);
+    let encoded = encode_png_rgba(&resized);
+    if let Some(parent) = dst_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(dst_path, &encoded)
+        .map_err(|e| format!("failed to write {}: {e}", dst_path.display()))?;
+    Ok(encoded.len())
 }
 
 /// Pure-Rust 24-bit uncompressed Windows BMP writer for WiX UI banners/dialogs.
@@ -182,19 +228,110 @@ pub fn run_gen_ico() -> ExitCode {
         }
     }
 
+    // Generate exact 256x256 PNGs for Linux FreeDesktop hicolor/256x256/mimetypes.
+    let linux_icons = [
+        (
+            "assets/billet-icon.png",
+            "packaging/linux/icons/text-x-billet.png",
+        ),
+        (
+            "assets/bltl-icon.png",
+            "packaging/linux/icons/text-x-billet-library.png",
+        ),
+    ];
+    for (src, dst) in linux_icons {
+        match write_png_256(Path::new(src), Path::new(dst)) {
+            Ok(sz) => println!("xtask gen-ico: wrote {dst} ({sz} bytes, 256x256 PNG)"),
+            Err(e) => {
+                eprintln!("xtask gen-ico FAIL: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     ExitCode::SUCCESS
 }
 
 fn verify_ico_file(path: &Path, failures: &mut Vec<String>) {
     match fs::read(path) {
         Ok(bytes) => {
-            if bytes.len() < 30
-                || &bytes[0..6] != b"\x00\x00\x01\x00\x01\x00"
-                || &bytes[22..30] != b"\x89PNG\r\n\x1a\n"
-            {
-                failures.push(format!("{} has invalid ICO/PNG header", path.display()));
+            if bytes.len() < 22 || &bytes[0..4] != b"\x00\x00\x01\x00" {
+                failures.push(format!("{} has invalid ICO header", path.display()));
+                return;
+            }
+            let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+            if count < 4 || bytes.len() < 6 + count * 16 {
+                failures.push(format!(
+                    "{}: expected >= 4 multi-size frames (16/32/48/256), got {count}",
+                    path.display()
+                ));
+                return;
+            }
+            let mut found_sizes: Vec<u32> = Vec::new();
+            for i in 0..count {
+                let ent = 6 + i * 16;
+                let w_byte = bytes[ent];
+                let h_byte = bytes[ent + 1];
+                let expected_w = if w_byte == 0 { 256 } else { u32::from(w_byte) };
+                let expected_h = if h_byte == 0 { 256 } else { u32::from(h_byte) };
+                let img_sz = u32::from_le_bytes([
+                    bytes[ent + 8],
+                    bytes[ent + 9],
+                    bytes[ent + 10],
+                    bytes[ent + 11],
+                ]) as usize;
+                let img_off = u32::from_le_bytes([
+                    bytes[ent + 12],
+                    bytes[ent + 13],
+                    bytes[ent + 14],
+                    bytes[ent + 15],
+                ]) as usize;
+                let Some(slice) = bytes.get(img_off..img_off.saturating_add(img_sz)) else {
+                    failures.push(format!(
+                        "{}: frame {i} offset/size out of bounds",
+                        path.display()
+                    ));
+                    continue;
+                };
+                match png_ihdr_dimensions(slice) {
+                    Some((w, h)) => {
+                        if w > 256 || h > 256 || w != expected_w || h != expected_h {
+                            failures.push(format!(
+                                "{}: frame {i} PNG IHDR {w}x{h} violates <=256x256 or entry {expected_w}x{expected_h}",
+                                path.display()
+                            ));
+                        } else {
+                            found_sizes.push(w);
+                        }
+                    }
+                    None => {
+                        failures.push(format!("{}: frame {i} is not a valid PNG", path.display()))
+                    }
+                }
+            }
+            for req in [16u32, 32, 48, 256] {
+                if !found_sizes.contains(&req) {
+                    failures.push(format!(
+                        "{}: missing required {req}x{req} frame",
+                        path.display()
+                    ));
+                }
             }
         }
+        Err(e) => failures.push(format!("missing {}: {e}", path.display())),
+    }
+}
+
+fn verify_png_exact_256(path: &Path, failures: &mut Vec<String>) {
+    match fs::read(path) {
+        Ok(bytes) => match png_ihdr_dimensions(&bytes) {
+            Some((256, 256)) => {}
+            Some((w, h)) => failures.push(format!(
+                "{}: expected exact 256x256 PNG for FreeDesktop hicolor, got {w}x{h}",
+                path.display()
+            )),
+            None => failures.push(format!("{} is not a valid PNG", path.display())),
+        },
         Err(e) => failures.push(format!("missing {}: {e}", path.display())),
     }
 }
@@ -286,13 +423,19 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
         Err(e) => failures.push(format!("failed to read {}: {e}", install_sh.display())),
     }
 
-    // 2. Verify all 3 official `.ico` icons and 2 WiX UI `.bmp` banners.
+    // 2. Verify all 3 official multi-frame `.ico` icons, 2 exact 256x256 Linux PNGs, and 2 WiX `.bmp` banners.
     for ico in [
         "packaging/windows/icons/billet.ico",
         "packaging/windows/icons/anvil.ico",
         "packaging/windows/icons/bltl.ico",
     ] {
         verify_ico_file(Path::new(ico), &mut failures);
+    }
+    for linux_png in [
+        "packaging/linux/icons/text-x-billet.png",
+        "packaging/linux/icons/text-x-billet-library.png",
+    ] {
+        verify_png_exact_256(Path::new(linux_png), &mut failures);
     }
     verify_bmp_file(
         Path::new("packaging/windows/icons/wix_banner.bmp"),
@@ -424,6 +567,25 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
         }
     }
 
+    // Algorithm #5: MSI ICE57 (no HKCU KeyPath inside perMachine) & DevPrompt PATH guard.
+    let wxs_path = Path::new("packaging/windows/billet.wxs");
+    if let Ok(wxs) = fs::read_to_string(wxs_path) {
+        if wxs.contains("Scope=\"perMachine\"") && wxs.contains("Root=\"HKCU\"") {
+            failures.push(
+                "billet.wxs violates MSI ICE57: Root=\"HKCU\" used inside Scope=\"perMachine\""
+                    .into(),
+            );
+        }
+        if !wxs.contains("set PATH=[INSTALLFOLDER]bin;%PATH%") {
+            failures.push(
+                "billet.wxs DevPrompt must prepend [INSTALLFOLDER]bin to PATH for PathEnvFeature-off installs"
+                    .into(),
+            );
+        }
+    } else {
+        failures.push(format!("missing {}", wxs_path.display()));
+    }
+
     // 5. If a dist directory is provided, inspect staged binaries, `.deb` permissions, and archives.
     if let Some(dir_str) = dist_dir {
         let dir = Path::new(dir_str);
@@ -492,6 +654,17 @@ fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
         ));
         return;
     }
+    let is_amd64 = name.contains("_amd64.deb");
+    let expected_e_machine: Option<u16> = if name.contains("_amd64.deb") {
+        Some(62) // EM_X86_64
+    } else if name.contains("_i386.deb") {
+        Some(3) // EM_386
+    } else if name.contains("_arm64.deb") {
+        Some(183) // EM_AARCH64
+    } else {
+        None
+    };
+
     let listing = String::from_utf8_lossy(&out.stdout);
     let mut saw_mime = false;
     let mut saw_icon = false;
@@ -510,6 +683,13 @@ fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
                 "{name}: loose assets clutter leaked into package: {line}"
             ));
         }
+        if !is_amd64
+            && (line.contains("libbillet_rt.so") || line.contains("/etc/ld.so.conf.d/billet.conf"))
+        {
+            failures.push(format!(
+                "{name}: non-amd64 .deb must not ship x86_64 libbillet_rt.so or ld.so.conf.d: {line}"
+            ));
+        }
         if line.contains("billet.toml") {
             failures.push(format!(
                 "{name}: legacy billet.toml found in package: {line}"
@@ -526,5 +706,44 @@ fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
         failures.push(format!(
             "{name}: missing FreeDesktop MIME/icons (mime={saw_mime}, icon={saw_icon})"
         ));
+    }
+
+    // Verify ELF e_machine & exact 256x256 icon PNGs inside the .deb archive.
+    if let Some(want_em) = expected_e_machine {
+        let tmp_dir = std::env::temp_dir().join(format!("billet_deb_check_{name}"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if fs::create_dir_all(&tmp_dir).is_ok() {
+            if let Ok(ex) = Command::new("dpkg-deb")
+                .arg("-x")
+                .arg(path)
+                .arg(&tmp_dir)
+                .status()
+            {
+                if ex.success() {
+                    for bin_rel in ["usr/bin/billet", "usr/bin/anvil"] {
+                        let bp = tmp_dir.join(bin_rel);
+                        if let Ok(bytes) = fs::read(&bp) {
+                            if bytes.len() >= 20 && &bytes[0..4] == b"\x7FELF" {
+                                let em = u16::from_le_bytes([bytes[18], bytes[19]]);
+                                if em != want_em {
+                                    failures.push(format!(
+                                        "{name}: {bin_rel} ELF e_machine={em}, expected {want_em}"
+                                    ));
+                                }
+                            } else {
+                                failures.push(format!("{name}: {bin_rel} is not a valid ELF"));
+                            }
+                        }
+                    }
+                    for icon_rel in [
+                        "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet.png",
+                        "usr/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png",
+                    ] {
+                        verify_png_exact_256(&tmp_dir.join(icon_rel), failures);
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

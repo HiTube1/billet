@@ -976,6 +976,9 @@ fn merge_dep_into_root(
 }
 
 fn rewrite_type_refs_in_module(ast: &mut AstModule, map: &HashMap<SymId, SymId>) {
+    if map.is_empty() {
+        return;
+    }
     for tn in &mut ast.types {
         if let TypeNode::Named(sym) = tn {
             if let Some(&mapped) = map.get(sym) {
@@ -988,11 +991,6 @@ fn rewrite_type_refs_in_module(ast: &mut AstModule, map: &HashMap<SymId, SymId>)
             Expr::StructLit { name, .. } => {
                 if let Some(&mapped) = map.get(name) {
                     *name = mapped;
-                }
-            }
-            Expr::Ident(sym) => {
-                if let Some(&mapped) = map.get(sym) {
-                    *sym = mapped;
                 }
             }
             Expr::CmpExpr { arms, .. } => {
@@ -1017,6 +1015,201 @@ fn rewrite_type_refs_in_module(ast: &mut AstModule, map: &HashMap<SymId, SymId>)
                 }
             }
         }
+    }
+    let proc_entries: Vec<(Vec<SymId>, Option<BlockId>)> = ast
+        .procs
+        .iter()
+        .map(|p| (p.params.iter().map(|pa| pa.name).collect(), p.body))
+        .collect();
+    for (params, body_opt) in proc_entries {
+        if let Some(body) = body_opt {
+            let mut locals: BTreeSet<SymId> = params.into_iter().collect();
+            rewrite_type_refs_in_block(ast, body, map, &mut locals);
+        }
+    }
+    let const_inits: Vec<ExprId> = ast.consts.iter().map(|c| c.init).collect();
+    let empty_locals = BTreeSet::new();
+    for init_id in const_inits {
+        rewrite_type_refs_in_expr(ast, init_id, map, &empty_locals);
+    }
+}
+
+fn rewrite_type_refs_in_block(
+    ast: &mut AstModule,
+    bid: BlockId,
+    map: &HashMap<SymId, SymId>,
+    outer_locals: &mut BTreeSet<SymId>,
+) {
+    let Some(stmts) = ast.block(bid).map(|b| b.stmts.clone()) else {
+        return;
+    };
+    let mut locals = outer_locals.clone();
+    for sid in stmts {
+        rewrite_type_refs_in_stmt(ast, sid, map, &mut locals);
+    }
+}
+
+fn rewrite_type_refs_in_stmt(
+    ast: &mut AstModule,
+    sid: StmtId,
+    map: &HashMap<SymId, SymId>,
+    locals: &mut BTreeSet<SymId>,
+) {
+    let Some(stmt) = ast.stmt(sid).cloned() else {
+        return;
+    };
+    match stmt {
+        Stmt::Val { name, init, .. } | Stmt::Var { name, init, .. } => {
+            rewrite_type_refs_in_expr(ast, init, map, locals);
+            locals.insert(name);
+        }
+        Stmt::Assign { target, value, .. } => {
+            rewrite_type_refs_in_expr(ast, target, map, locals);
+            rewrite_type_refs_in_expr(ast, value, map, locals);
+        }
+        Stmt::Expr(e) | Stmt::Trap(e) => {
+            rewrite_type_refs_in_expr(ast, e, map, locals);
+        }
+        Stmt::Ret(Some(e)) => {
+            rewrite_type_refs_in_expr(ast, e, map, locals);
+        }
+        Stmt::Ret(None) | Stmt::Break | Stmt::Continue => {}
+        Stmt::If {
+            cond,
+            then_blk,
+            else_branch,
+        } => {
+            rewrite_type_refs_in_expr(ast, cond, map, locals);
+            rewrite_type_refs_in_block(ast, then_blk, map, locals);
+            match else_branch {
+                Some(ElseBranch::If(s)) => {
+                    let mut nested = locals.clone();
+                    rewrite_type_refs_in_stmt(ast, s, map, &mut nested);
+                }
+                Some(ElseBranch::Block(b)) => {
+                    rewrite_type_refs_in_block(ast, b, map, locals);
+                }
+                None => {}
+            }
+        }
+        Stmt::Rep { kind, body } => {
+            let mut loop_locals = locals.clone();
+            match kind {
+                RepKind::Cond(c) => rewrite_type_refs_in_expr(ast, c, map, locals),
+                RepKind::ForIn { binding, iter } => {
+                    rewrite_type_refs_in_expr(ast, iter, map, locals);
+                    loop_locals.insert(binding);
+                }
+                RepKind::Forever => {}
+            }
+            rewrite_type_refs_in_block(ast, body, map, &mut loop_locals);
+        }
+        Stmt::Cmp { scrutinee, arms } => {
+            rewrite_type_refs_in_expr(ast, scrutinee, map, locals);
+            for arm in arms {
+                match arm.body {
+                    CmpArmBody::Block(b) => rewrite_type_refs_in_block(ast, b, map, locals),
+                    CmpArmBody::Expr(e) => rewrite_type_refs_in_expr(ast, e, map, locals),
+                }
+            }
+        }
+        Stmt::AtRet(AtRetBody::Expr(e)) => {
+            rewrite_type_refs_in_expr(ast, e, map, locals);
+        }
+        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) => {
+            rewrite_type_refs_in_block(ast, b, map, locals);
+        }
+        Stmt::Zone { body, .. } => {
+            rewrite_type_refs_in_block(ast, body, map, locals);
+        }
+    }
+}
+
+fn rewrite_type_refs_in_expr(
+    ast: &mut AstModule,
+    eid: ExprId,
+    map: &HashMap<SymId, SymId>,
+    locals: &BTreeSet<SymId>,
+) {
+    let Some(expr) = ast.expr(eid).cloned() else {
+        return;
+    };
+    match expr {
+        Expr::Ident(sym) => {
+            if !locals.contains(&sym) {
+                if let Some(&mapped) = map.get(&sym) {
+                    if let Some(slot) = ast.exprs.get_mut(eid.index()) {
+                        *slot = Expr::Ident(mapped);
+                    }
+                }
+            }
+        }
+        Expr::Unary { operand, .. } | Expr::LdVol(operand) | Expr::Field { base: operand, .. } => {
+            rewrite_type_refs_in_expr(ast, operand, map, locals);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rewrite_type_refs_in_expr(ast, lhs, map, locals);
+            rewrite_type_refs_in_expr(ast, rhs, map, locals);
+        }
+        Expr::Call { callee, args } => {
+            rewrite_type_refs_in_expr(ast, callee, map, locals);
+            for a in args {
+                rewrite_type_refs_in_expr(ast, a, map, locals);
+            }
+        }
+        Expr::Index { base, index } => {
+            rewrite_type_refs_in_expr(ast, base, map, locals);
+            rewrite_type_refs_in_expr(ast, index, map, locals);
+        }
+        Expr::Slice { base, start, end } => {
+            rewrite_type_refs_in_expr(ast, base, map, locals);
+            rewrite_type_refs_in_expr(ast, start, map, locals);
+            rewrite_type_refs_in_expr(ast, end, map, locals);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v, _) in fields {
+                rewrite_type_refs_in_expr(ast, v, map, locals);
+            }
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems {
+                rewrite_type_refs_in_expr(ast, e, map, locals);
+            }
+        }
+        Expr::Catch {
+            expr,
+            err_binding,
+            handler,
+        } => {
+            rewrite_type_refs_in_expr(ast, expr, map, locals);
+            let mut catch_locals = locals.clone();
+            catch_locals.insert(err_binding);
+            rewrite_type_refs_in_block(ast, handler, map, &mut catch_locals);
+        }
+        Expr::CmpExpr { scrutinee, arms } => {
+            rewrite_type_refs_in_expr(ast, scrutinee, map, locals);
+            for arm in arms {
+                match arm.body {
+                    CmpArmBody::Block(b) => {
+                        let mut arm_locals = locals.clone();
+                        rewrite_type_refs_in_block(ast, b, map, &mut arm_locals);
+                    }
+                    CmpArmBody::Expr(e) => rewrite_type_refs_in_expr(ast, e, map, locals),
+                }
+            }
+        }
+        Expr::StVol { ptr, val } => {
+            rewrite_type_refs_in_expr(ast, ptr, map, locals);
+            rewrite_type_refs_in_expr(ast, val, map, locals);
+        }
+        Expr::IntLit(_)
+        | Expr::FloatLit(_)
+        | Expr::BoolLit(_)
+        | Expr::CharLit(_)
+        | Expr::StrLit(_)
+        | Expr::Zero
+        | Expr::SizeOf(_)
+        | Expr::AlignOf(_) => {}
     }
 }
 
@@ -1409,14 +1602,27 @@ fn collect_stmt_locals(ast: &AstModule, sid: StmtId, out: &mut BTreeSet<SymId>) 
         return;
     };
     match stmt {
-        Stmt::Val { name, .. } | Stmt::Var { name, .. } => {
+        Stmt::Val { name, init, .. } | Stmt::Var { name, init, .. } => {
+            collect_expr_locals(ast, init, out);
             out.insert(name);
         }
+        Stmt::Assign { target, value, .. } => {
+            collect_expr_locals(ast, target, out);
+            collect_expr_locals(ast, value, out);
+        }
+        Stmt::Expr(e) | Stmt::Trap(e) => {
+            collect_expr_locals(ast, e, out);
+        }
+        Stmt::Ret(Some(e)) => {
+            collect_expr_locals(ast, e, out);
+        }
+        Stmt::Ret(None) | Stmt::Break | Stmt::Continue => {}
         Stmt::If {
+            cond,
             then_blk,
             else_branch,
-            ..
         } => {
+            collect_expr_locals(ast, cond, out);
             collect_block_locals(ast, then_blk, out);
             match else_branch {
                 Some(ElseBranch::If(s)) => collect_stmt_locals(ast, s, out),
@@ -1425,23 +1631,102 @@ fn collect_stmt_locals(ast: &AstModule, sid: StmtId, out: &mut BTreeSet<SymId>) 
             }
         }
         Stmt::Rep { kind, body } => {
-            if let RepKind::ForIn { binding, .. } = kind {
-                out.insert(binding);
+            match kind {
+                RepKind::ForIn { binding, iter } => {
+                    collect_expr_locals(ast, iter, out);
+                    out.insert(binding);
+                }
+                RepKind::Cond(c) => collect_expr_locals(ast, c, out),
+                RepKind::Forever => {}
             }
             collect_block_locals(ast, body, out);
         }
-        Stmt::Cmp { arms, .. } => {
+        Stmt::Cmp { scrutinee, arms } => {
+            collect_expr_locals(ast, scrutinee, out);
             for arm in arms {
-                if let CmpArmBody::Block(b) = arm.body {
-                    collect_block_locals(ast, b, out);
+                match arm.body {
+                    CmpArmBody::Block(b) => collect_block_locals(ast, b, out),
+                    CmpArmBody::Expr(e) => collect_expr_locals(ast, e, out),
                 }
             }
         }
-        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) => {
+        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) | Stmt::Zone { body: b, .. } => {
             collect_block_locals(ast, b, out);
         }
-        Stmt::AtRet(AtRetBody::Expr(_)) => {}
-        _ => {}
+        Stmt::AtRet(AtRetBody::Expr(e)) => {
+            collect_expr_locals(ast, e, out);
+        }
+    }
+}
+
+fn collect_expr_locals(ast: &AstModule, eid: ExprId, out: &mut BTreeSet<SymId>) {
+    let Some(expr) = ast.expr(eid).cloned() else {
+        return;
+    };
+    match expr {
+        Expr::Catch {
+            expr,
+            err_binding,
+            handler,
+        } => {
+            collect_expr_locals(ast, expr, out);
+            out.insert(err_binding);
+            collect_block_locals(ast, handler, out);
+        }
+        Expr::Unary { operand, .. } | Expr::LdVol(operand) | Expr::Field { base: operand, .. } => {
+            collect_expr_locals(ast, operand, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_locals(ast, lhs, out);
+            collect_expr_locals(ast, rhs, out);
+        }
+        Expr::Call { callee, args } => {
+            collect_expr_locals(ast, callee, out);
+            for a in args {
+                collect_expr_locals(ast, a, out);
+            }
+        }
+        Expr::Index { base, index } => {
+            collect_expr_locals(ast, base, out);
+            collect_expr_locals(ast, index, out);
+        }
+        Expr::Slice { base, start, end } => {
+            collect_expr_locals(ast, base, out);
+            collect_expr_locals(ast, start, out);
+            collect_expr_locals(ast, end, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v, _) in fields {
+                collect_expr_locals(ast, v, out);
+            }
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems {
+                collect_expr_locals(ast, e, out);
+            }
+        }
+        Expr::CmpExpr { scrutinee, arms } => {
+            collect_expr_locals(ast, scrutinee, out);
+            for arm in arms {
+                match arm.body {
+                    CmpArmBody::Block(b) => collect_block_locals(ast, b, out),
+                    CmpArmBody::Expr(e) => collect_expr_locals(ast, e, out),
+                }
+            }
+        }
+        Expr::StVol { ptr, val } => {
+            collect_expr_locals(ast, ptr, out);
+            collect_expr_locals(ast, val, out);
+        }
+        Expr::IntLit(_)
+        | Expr::FloatLit(_)
+        | Expr::BoolLit(_)
+        | Expr::CharLit(_)
+        | Expr::StrLit(_)
+        | Expr::Zero
+        | Expr::Ident(_)
+        | Expr::SizeOf(_)
+        | Expr::AlignOf(_) => {}
     }
 }
 

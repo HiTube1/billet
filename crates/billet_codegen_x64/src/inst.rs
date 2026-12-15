@@ -310,13 +310,17 @@ pub(crate) fn emit_inst(
 }
 
 fn normalize_width(enc: &mut Encoder, width: u8, signed: bool) {
+    normalize_reg(enc, Reg::Rax, width, signed);
+}
+
+fn normalize_reg(enc: &mut Encoder, reg: Reg, width: u8, signed: bool) {
     match (width, signed) {
-        (1, false) => enc.movzx_r64_r8(Reg::Rax, Reg::Rax),
-        (1, true) => enc.movsx_r64_r8(Reg::Rax, Reg::Rax),
-        (2, false) => enc.movzx_r64_r16(Reg::Rax, Reg::Rax),
-        (2, true) => enc.movsx_r64_r16(Reg::Rax, Reg::Rax),
-        (4, false) => enc.mov_r32_r32(Reg::Rax, Reg::Rax),
-        (4, true) => enc.movsxd_r64_r32(Reg::Rax, Reg::Rax),
+        (1, false) => enc.movzx_r64_r8(reg, reg),
+        (1, true) => enc.movsx_r64_r8(reg, reg),
+        (2, false) => enc.movzx_r64_r16(reg, reg),
+        (2, true) => enc.movsx_r64_r16(reg, reg),
+        (4, false) => enc.mov_r32_r32(reg, reg),
+        (4, true) => enc.movsxd_r64_r32(reg, reg),
         _ => {}
     }
 }
@@ -467,6 +471,7 @@ fn emit_binop(
         IrBinOp::BitOr => enc.or_r64_r64(Reg::Rax, Reg::R10),
         IrBinOp::BitXor => enc.xor_r64_r64(Reg::Rax, Reg::R10),
         IrBinOp::Shl | IrBinOp::LShr | IrBinOp::AShr => {
+            normalize_reg(enc, Reg::R10, width, false);
             let bit_width = i32::from(width).saturating_mul(8);
             enc.cmp_r64_imm32(Reg::R10, bit_width);
             let jb_ok = enc.jcc_rel32(CondCode::B);
@@ -484,12 +489,20 @@ fn emit_binop(
             enc.mov_r64_r64(Reg::Rcx, Reg::R10);
             match op {
                 IrBinOp::Shl => enc.shl_r64_cl(Reg::Rax),
-                IrBinOp::LShr => enc.shr_r64_cl(Reg::Rax),
-                IrBinOp::AShr => enc.sar_r64_cl(Reg::Rax),
+                IrBinOp::LShr => {
+                    normalize_reg(enc, Reg::Rax, width, false);
+                    enc.shr_r64_cl(Reg::Rax);
+                }
+                IrBinOp::AShr => {
+                    normalize_reg(enc, Reg::Rax, width, true);
+                    enc.sar_r64_cl(Reg::Rax);
+                }
                 _ => unreachable!(),
             }
         }
         IrBinOp::SDiv | IrBinOp::SMod => {
+            normalize_reg(enc, Reg::Rax, width, true);
+            normalize_reg(enc, Reg::R10, width, true);
             enc.test_r64_r64(Reg::R10, Reg::R10);
             let jne_nz = enc.jcc_rel32(CondCode::Ne);
             emit_trap_call(
@@ -529,6 +542,8 @@ fn emit_binop(
             }
         }
         IrBinOp::UDiv | IrBinOp::UMod => {
+            normalize_reg(enc, Reg::Rax, width, false);
+            normalize_reg(enc, Reg::R10, width, false);
             enc.test_r64_r64(Reg::R10, Reg::R10);
             let jne_ok = enc.jcc_rel32(CondCode::Ne);
             emit_trap_call(
@@ -558,6 +573,12 @@ fn emit_binop(
         | IrBinOp::ULe
         | IrBinOp::UGt
         | IrBinOp::UGe => {
+            let is_signed_cmp = matches!(
+                op,
+                IrBinOp::SLt | IrBinOp::SLe | IrBinOp::SGt | IrBinOp::SGe
+            );
+            normalize_reg(enc, Reg::Rax, width, is_signed_cmp);
+            normalize_reg(enc, Reg::R10, width, is_signed_cmp);
             enc.cmp_r64_r64(Reg::Rax, Reg::R10);
             let cc = match op {
                 IrBinOp::Eq => CondCode::E,

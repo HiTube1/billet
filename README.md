@@ -27,9 +27,9 @@
   </a>
 </p>
 
-> [!WARNING]
-> **Current Pre-Release (`v0.2.0.98` — Beta / Unverified)**
-> `v0.2.0.98` adds interactive Windows `.msi` and Linux `install.sh` installers, embedded native `.ico` icons (`billet.exe`/`anvil.exe`), multi-architecture host builds (`x86_64`, `x86`, `arm64`), FreeDesktop MIME/icon registration, and hardened `.deb`/`.rpm` packaging. For the last verified stable release, see [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848).
+> [!TIP]
+> **Latest Stable Release: [`v0.2.1`](https://github.com/HiTube1/billet/releases/tag/v0.2.1)**
+> Audited, hardened stable release with 33 security/compiler/packaging fixes, 31 automated verification algorithms, native `bltL` library interfaces, `Anvil` package manager (`anvil.spec`/`anvil.seal`), interactive Windows `.msi` & Linux `install.sh` installers, and multi-architecture (`x86_64`, `x86`, `arm64`) binaries.
 
 **Billet** is a cleanroom, zero-dependency, memory-safe x86-64 systems programming language built entirely in `#![forbid(unsafe_code)]` Rust (`std`-only, zero `crates.io` dependencies). It compiles directly to native Windows PE32+ (`.exe`, `.dll`) and Linux ELF64 (static/dynamic executables and `.so` shared libraries) without LLVM, GCC, or external linkers.
 

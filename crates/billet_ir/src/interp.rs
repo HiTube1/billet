@@ -44,6 +44,21 @@ enum StepResult {
     Exited(i32),
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct InterpConfig {
+    pub max_steps: usize,
+    pub allow_host_fs: bool,
+}
+
+impl Default for InterpConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 2_000_000,
+            allow_host_fs: false,
+        }
+    }
+}
+
 struct Machine<'a> {
     module: &'a IrModule,
     allocs: Vec<Alloc>, // index 0 unused (null); 1..=rodata.len() are rodata; rest are stack slots
@@ -52,18 +67,32 @@ struct Machine<'a> {
     stderr: String,
     steps: usize,
     max_steps: usize,
+    allow_host_fs: bool,
     call_depth: usize,
     open_files: BTreeMap<u64, std::fs::File>,
     next_fd: u64,
 }
 
 pub fn interpret(verified: &VerifiedIr) -> Result<InterpOutcome, InterpError> {
-    interpret_with_limit(verified, 2_000_000)
+    interpret_with_config(verified, InterpConfig::default())
 }
 
 pub fn interpret_with_limit(
     verified: &VerifiedIr,
     max_steps: usize,
+) -> Result<InterpOutcome, InterpError> {
+    interpret_with_config(
+        verified,
+        InterpConfig {
+            max_steps,
+            allow_host_fs: false,
+        },
+    )
+}
+
+pub fn interpret_with_config(
+    verified: &VerifiedIr,
+    config: InterpConfig,
 ) -> Result<InterpOutcome, InterpError> {
     let module = verified.module();
     let entry_id = module.entry_proc.ok_or(InterpError::MissingEntry)?;
@@ -97,7 +126,8 @@ pub fn interpret_with_limit(
         stdout: String::new(),
         stderr: String::new(),
         steps: 0,
-        max_steps,
+        max_steps: config.max_steps,
+        allow_host_fs: config.allow_host_fs,
         call_depth: 0,
         open_files: BTreeMap::new(),
         next_fd: 3,
@@ -1005,6 +1035,9 @@ impl<'a> Machine<'a> {
                 Ok(Err(StepResult::Exited(code)))
             }
             SysCallKind::FsOpenRead | SysCallKind::FsOpenWrite => {
+                if !self.allow_host_fs {
+                    return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
+                }
                 let ptr = arg_u64(0);
                 let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
                 let out_ptr = arg_u64(2);
@@ -1083,6 +1116,9 @@ impl<'a> Machine<'a> {
                 }
             }
             SysCallKind::FsExists => {
+                if !self.allow_host_fs {
+                    return Ok(Ok(Some(0)));
+                }
                 let ptr = arg_u64(0);
                 let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
                 if len >= 4096 {
@@ -1098,6 +1134,9 @@ impl<'a> Machine<'a> {
                 Ok(Ok(Some(i64::from(std::path::Path::new(path_str).exists()))))
             }
             SysCallKind::FsRemove => {
+                if !self.allow_host_fs {
+                    return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
+                }
                 let ptr = arg_u64(0);
                 let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
                 if len >= 4096 {
@@ -1116,6 +1155,9 @@ impl<'a> Machine<'a> {
                 }
             }
             SysCallKind::FsMkdir => {
+                if !self.allow_host_fs {
+                    return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
+                }
                 let ptr = arg_u64(0);
                 let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
                 if len >= 4096 {

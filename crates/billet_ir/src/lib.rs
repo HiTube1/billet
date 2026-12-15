@@ -473,4 +473,163 @@ proc main() : i32 {
         };
         assert!(verify::verify_ir(module).is_err());
     }
+
+    #[test]
+    fn alg14_strict_ir_verifier_dst_arity_ret_mode_and_unreachable_ssa() {
+        let Some(v1) = VReg::from_index(0) else {
+            panic!("v1")
+        };
+        let Some(v2) = VReg::from_index(1) else {
+            panic!("v2")
+        };
+        let Some(bb0) = BlockId::from_index(0) else {
+            panic!("bb0")
+        };
+        let Some(bb1) = BlockId::from_index(1) else {
+            panic!("bb1")
+        };
+        let Some(pid) = ProcId::from_index(0) else {
+            panic!("pid")
+        };
+
+        let make_mod = |ret_mode: PassMode, blocks: Vec<IrBlock>, call_args: Vec<VReg>| IrModule {
+            funcs: vec![IrFunc {
+                id: pid,
+                name: "f".into(),
+                is_export: false,
+                params: vec![],
+                has_sret: false,
+                ret_mode,
+                slots: vec![],
+                blocks,
+                call_args,
+                next_vreg: 2,
+            }],
+            extern_funcs: vec![],
+            rodata: vec![],
+            entry_proc: Some(pid),
+        };
+
+        // 1. Value-producing op missing dst
+        let m1 = make_mod(
+            PassMode::Void,
+            vec![IrBlock {
+                id: bb0,
+                params: vec![],
+                insts: vec![IrInst {
+                    dst: None,
+                    op: IrOp::ConstInt(1),
+                    trap_loc: None,
+                }],
+                term: Terminator::Ret(None),
+            }],
+            vec![],
+        );
+        assert!(verify::verify_ir(m1).is_err());
+
+        // 2. Wrong SysCall arity (FsClose expects 1, given 0)
+        let m2 = make_mod(
+            PassMode::Void,
+            vec![IrBlock {
+                id: bb0,
+                params: vec![],
+                insts: vec![IrInst {
+                    dst: Some(v1),
+                    op: IrOp::SysCall {
+                        kind: SysCallKind::FsClose,
+                        args_start: 0,
+                        args_len: 0,
+                    },
+                    trap_loc: None,
+                }],
+                term: Terminator::Ret(None),
+            }],
+            vec![],
+        );
+        assert!(verify::verify_ir(m2).is_err());
+
+        // 3. DirectReg function returning Ret(None)
+        let m3 = make_mod(
+            PassMode::DirectReg {
+                width: 8,
+                signed: true,
+                is_float: false,
+            },
+            vec![IrBlock {
+                id: bb0,
+                params: vec![],
+                insts: vec![],
+                term: Terminator::Ret(None),
+            }],
+            vec![],
+        );
+        assert!(verify::verify_ir(m3).is_err());
+
+        // 4. Use-before-def inside unreachable block
+        let m4 = make_mod(
+            PassMode::Void,
+            vec![
+                IrBlock {
+                    id: bb0,
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Ret(None),
+                },
+                IrBlock {
+                    id: bb1,
+                    params: vec![],
+                    insts: vec![
+                        IrInst {
+                            dst: Some(v1),
+                            op: IrOp::Copy(v2),
+                            trap_loc: None,
+                        },
+                        IrInst {
+                            dst: Some(v2),
+                            op: IrOp::ConstInt(7),
+                            trap_loc: None,
+                        },
+                    ],
+                    term: Terminator::Ret(None),
+                },
+            ],
+            vec![],
+        );
+        assert!(verify::verify_ir(m4).is_err());
+    }
+
+    #[test]
+    fn alg15_sandboxed_ir_interpreter_blocks_host_fs() {
+        let probe =
+            std::env::temp_dir().join(format!("billet_alg15_probe_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&probe);
+        let probe_esc = probe.display().to_string().replace('\\', "\\\\");
+        let src = format!(
+            "use sys.fs\nproc main() -> i32 {{\n    val h: u64 = fs.open_write(\"{probe_esc}\") catch e {{ ret 77 }}\n    fs.close(h) catch e {{ ret 1 }}\n    ret 0\n}}\n"
+        );
+        let mut diags = billet_diag::DiagBag::new();
+        let mut interner = billet_span::StringInterner::new();
+        let Some(fid) = billet_span::FileId::from_index(0) else {
+            panic!("fid");
+        };
+        let ts = billet_lexer::lex(fid, src.as_bytes(), &mut interner, &mut diags);
+        let ast = billet_parser::parse(&ts, &interner, &mut diags);
+        let typed = billet_sema::check(&ast, &interner, &mut diags);
+        assert!(!diags.has_errors(), "sema errors: {:?}", diags.items());
+        let ir = lower::lower(&ast, &typed, &interner);
+        let Ok(verified) = verify::verify_ir(ir) else {
+            panic!("verify failed");
+        };
+        let Ok(out) = interp::interpret(&verified) else {
+            panic!("interp failed");
+        };
+        assert_eq!(
+            out.exit_code, 77,
+            "sandboxed interp must return PermissionDenied"
+        );
+        assert!(
+            !probe.exists(),
+            "sandboxed interp must NOT create host files"
+        );
+    }
 }

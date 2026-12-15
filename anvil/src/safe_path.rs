@@ -1,11 +1,17 @@
 use std::fs;
 use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 
 pub fn is_windows_reserved_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name);
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -141,7 +147,15 @@ pub fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
                     ));
                 }
             }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::Prefix(pref) => match pref.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                _ => {
+                    return Err(format!(
+                        "non-disk Windows path prefix (UNC/DeviceNS) forbidden in `{raw}`"
+                    ));
+                }
+            },
+            Component::RootDir | Component::CurDir => {}
         }
     }
     Ok(p.to_path_buf())
@@ -149,7 +163,16 @@ pub fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
 
 pub fn is_symlink_or_reparse(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) => meta.file_type().is_symlink(),
+        Ok(meta) => {
+            #[cfg(windows)]
+            {
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return true;
+                }
+            }
+            meta.file_type().is_symlink()
+        }
         Err(_) => false,
     }
 }
@@ -157,13 +180,13 @@ pub fn is_symlink_or_reparse(path: &Path) -> bool {
 pub fn confine_under_root(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("failed to canonicalize root `{}`: {e}", root.display()))?;
-    // Walk existing prefix to ensure no symlink escapes root
+    // Walk every component using symlink_metadata so dangling symlinks and NTFS junctions are caught.
     let mut cur = canon_root.clone();
     for comp in rel.components() {
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                if cur.exists() {
+                if fs::symlink_metadata(&cur).is_ok() {
                     if is_symlink_or_reparse(&cur) {
                         return Err(format!("symlink escape forbidden at `{}`", cur.display()));
                     }
@@ -218,4 +241,43 @@ pub fn read_file_capped(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alg8_windows_reserved_device_name_matrix() {
+        for bad in [
+            "CON",
+            "CON ",
+            "NUL.",
+            "COM1 .txt",
+            "LPT9.blt",
+            "prn..txt",
+            "aux   ",
+            "\\\\?\\C:\\evil",
+            "\\\\.\\PhysicalDrive0",
+            "\\\\server\\share\\pkg",
+        ] {
+            assert!(
+                validate_rel_path(bad).is_err(),
+                "expected validate_rel_path to reject `{bad}`"
+            );
+        }
+        assert!(validate_rel_path("src/main.blt").is_ok());
+        assert!(validate_rel_path("include/con_helper.bltl").is_ok());
+    }
+
+    #[test]
+    fn alg6_confinement_rejects_escape_and_non_relative() {
+        let tmp = std::env::temp_dir().join(format!("billet_alg6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(fs::create_dir_all(tmp.join("sub")).is_ok());
+        assert!(confine_under_root(&tmp, Path::new("sub/ok.blt")).is_ok());
+        assert!(confine_under_root(&tmp, Path::new("../escape")).is_err());
+        assert!(confine_under_root(&tmp, Path::new("/abs/escape")).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

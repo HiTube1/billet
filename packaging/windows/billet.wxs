@@ -3,7 +3,7 @@
   <Package
     Name="Billet Systems Programming Language"
     Manufacturer="Billet Contributors"
-    Version="0.2.0.98"
+    Version="0.2.1.0"
     UpgradeCode="8E3C6C62-6E45-4A77-9C51-5A8D1D91A204"
     Scope="perMachine">
 
@@ -26,7 +26,7 @@
     <CustomAction
       Id="LaunchDevPrompt"
       Directory="INSTALLFOLDER"
-      ExeCommand='[SystemFolder]cmd.exe /k "title Billet 0.2.0.98 &amp;&amp; billet --version &amp;&amp; anvil --version"'
+      ExeCommand='[SystemFolder]cmd.exe /k "set PATH=[INSTALLFOLDER]bin;%PATH% &amp; title Billet 0.2.1 &amp; billet --version &amp; anvil --version"'
       Execute="immediate"
       Impersonate="yes"
       Return="asyncNoWait" />
@@ -124,11 +124,11 @@
         Name="Billet Developer Prompt"
         Description="Open a command prompt with Billet and Anvil ready"
         Target="[SystemFolder]cmd.exe"
-        Arguments='/k "title Billet 0.2.0.98 &amp;&amp; billet --version &amp;&amp; anvil --version"'
+        Arguments='/k "set PATH=[INSTALLFOLDER]bin;%PATH% &amp; title Billet 0.2.1 &amp; billet --version &amp; anvil --version"'
         WorkingDirectory="INSTALLFOLDER"
         Icon="BilletIcon.ico" />
       <RemoveFolder Id="RemoveBilletMenuDir" On="uninstall" />
-      <RegistryValue Root="HKCU" Key="Software\Billet\Toolchain" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
     <ComponentGroup Id="BilletCoreComponents" Directory="BinDir">

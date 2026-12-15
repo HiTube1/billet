@@ -573,6 +573,7 @@ fn emit_fs_close(
 
             let l_err = enc.pos();
             enc.patch_rel32_local(jae_err, l_err)?;
+            enc.sub_r64_imm32(Reg::Rsp, 8);
             enc.mov_r64_r64(Reg::Rdi, Reg::Rax);
             let p_map = enc.call_rel32();
             push_reloc(
@@ -582,6 +583,7 @@ fn emit_fs_close(
                     target_sym: "__billet_map_fs_err".into(),
                 },
             )?;
+            enc.add_r64_imm32(Reg::Rsp, 8);
             enc.ret();
         }
     }

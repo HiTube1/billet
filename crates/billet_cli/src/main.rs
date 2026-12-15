@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const VERSION: &str = "0.2.0.98";
+const VERSION: &str = env!("BILLET_VERSION");
 
 fn host_target() -> Target {
     if cfg!(windows) {
@@ -92,15 +92,21 @@ fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("illegal control character in path `{raw}`"));
     }
     // Normalize `/` -> `\` before checking UNC (`\\server\share`, `\/server\share`, `/\server\share`)
-    // and Windows Device Namespace (`\\.\`, `\\?\`, `/./`, `/?/`).
+    // and Windows Device Namespace (`\\.\`, `\\?\`, `/./`, `/?/`), while allowing POSIX hidden paths
+    // like `/.config/billet/foo.blt`.
     let norm = raw.replace('/', "\\");
-    if norm.starts_with("\\\\") || norm.starts_with("\\?") || norm.starts_with("\\.") {
+    if norm.starts_with("\\\\")
+        || norm.starts_with("\\?\\")
+        || norm.starts_with("\\.\\")
+        || norm == "\\?"
+        || norm == "\\."
+    {
         return Err(format!(
             "UNC or Windows device namespace path is forbidden: `{raw}`"
         ));
     }
     let p = Path::new(raw);
-    if p.is_absolute() {
+    if p.is_absolute() || p.has_root() {
         for comp in p.components() {
             match comp {
                 std::path::Component::ParentDir => {
@@ -303,14 +309,17 @@ fn validate_soname(val: &str) -> Result<String, String> {
     if val.is_empty() {
         return Err("`--soname` cannot be empty".into());
     }
-    if val.contains('/') || val.contains('\\') || val.contains("..") {
+    if val.contains('/') || val.contains('\\') || val.contains("..") || val.starts_with('.') {
         return Err(format!(
             "invalid `--soname` `{val}`: must be a bare filename without path separators or `..`"
         ));
     }
-    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
         return Err(format!(
-            "invalid `--soname` `{val}`: contains control characters or NUL byte"
+            "invalid `--soname` `{val}`: only ASCII `[A-Za-z0-9._+-]` characters are allowed"
         ));
     }
     Ok(val.to_owned())
@@ -438,12 +447,19 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
 
-    let soname = soname_opt.or_else(|| {
-        out_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_owned)
-    });
+    let soname = match soname_opt {
+        Some(s) => Some(s),
+        None if kind == EmitKind::SharedLib => {
+            let inferred = out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    format!("cannot derive valid soname from `{}`", out_path.display())
+                })?;
+            Some(validate_soname(inferred)?)
+        }
+        None => None,
+    };
     let src = read_source_capped(&in_path)?;
     let bytes = driver::compile_bytes_with_options(
         &in_path.display().to_string(),
@@ -800,6 +816,32 @@ mod tests {
             elf.windows(b"libcustom_soname_test.so".len())
                 .any(|w| w == b"libcustom_soname_test.so"),
             "expected ELF64 shared library to contain custom DT_SONAME"
+        );
+
+        // Algorithm #21: hidden POSIX path `/.config/billet/foo.blt` is allowed;
+        // `..` is rejected; implicit soname from `-o` with bad chars is rejected.
+        assert!(
+            validate_cli_path("/.config/billet/foo.blt").is_ok(),
+            "hidden POSIX path must be allowed"
+        );
+        assert!(validate_cli_path("/home/user/.cache/foo.blt").is_ok());
+        assert!(validate_cli_path("../evil.blt").is_err());
+
+        let bad_out = tmp.join("bad;soname.so");
+        let _bad_guard = TempFileGuard(bad_out.clone());
+        let bad_soname_args = vec![
+            "build".into(),
+            "--target".into(),
+            "linux-x64".into(),
+            "--emit".into(),
+            "shared".into(),
+            src_path.display().to_string(),
+            "-o".into(),
+            bad_out.display().to_string(),
+        ];
+        assert!(
+            run_cli(&bad_soname_args).is_err(),
+            "implicit soname derived from `-o` with `;` must be rejected"
         );
     }
 }

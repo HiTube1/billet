@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.0.98"
+VERSION="0.2.1"
 REPO="HiTube1/billet"
 if [[ "$(id -u)" -eq 0 ]]; then
     PREFIX="${BILLET_PREFIX:-/usr/local/lib/billet}"
@@ -19,29 +19,89 @@ CHECKSUMS_PATH=""
 
 usage() {
     cat <<'EOF'
-Billet Linux Installer (v0.2.0.98)
+Billet Linux Installer (v0.2.1)
 
 Usage: install.sh [OPTIONS]
-  --version VER       Release version to install (default: 0.2.0.98)
-  --prefix DIR        Installation directory (default: ~/.billet or /usr/local/lib/billet)
-  --no-path           Do not modify ~/.bashrc, ~/.zshrc, or ~/.profile
+  --version VER        Release version to install (default: 0.2.1)
+  --prefix DIR         Installation directory (default: ~/.billet or /usr/local/lib/billet)
+  --no-path            Do not modify ~/.bashrc, ~/.zshrc, or ~/.profile
   --reinstall, --force Overwrite existing installation non-interactively
-  --uninstall         Remove Billet installation and PATH block
-  --run-check         Run `billet --version && anvil --version` after install
-  --archive FILE      Install from a local .tar.gz archive
-  --checksums FILE    Verify local archive against a local SHA256SUMS.txt file
-  --allow-unverified  Allow install without SHA256SUMS.txt (not recommended)
-  -h, --help          Show this help
+  --uninstall          Remove Billet installation and PATH block
+  --run-check          Run `billet --version && anvil --version` after install
+  --archive FILE       Install from a local .tar.gz archive
+  --checksums FILE     Verify local archive against a local SHA256SUMS.txt file
+  --allow-unverified   Allow install without SHA256SUMS.txt (not recommended)
+  -h, --help           Show this help
 EOF
+}
+
+require_arg() {
+    if [[ "$2" -lt 2 ]]; then
+        echo "error: missing value for $1" >&2
+        exit 2
+    fi
+}
+
+validate_prefix() {
+    local p="$1"
+    if [[ -z "$p" ]]; then
+        echo "error: --prefix cannot be empty" >&2
+        exit 2
+    fi
+    # Reject control characters and shell metacharacters that could enable injection.
+    if [[ "$p" == *$'\n'* || "$p" == *$'\r'* || "$p" == *$'\t'* ]]; then
+        echo "error: unsafe whitespace/control character in --prefix" >&2
+        exit 2
+    fi
+    case "$p" in
+        *'`'*|*'$'*|*'"'*|*"'"*|*';'*|*'|'*|*'&'*)
+            echo "error: unsafe shell metacharacter in --prefix: $p" >&2
+            exit 2
+            ;;
+    esac
+
+    local norm="$p"
+    if command -v realpath >/dev/null 2>&1; then
+        norm="$(realpath -m -- "$p")"
+    else
+        while [[ "$norm" != "/" && "$norm" == */ ]]; do
+            norm="${norm%/}"
+        done
+    fi
+
+    local home_norm="${HOME:-}"
+    if [[ -n "$home_norm" ]]; then
+        if command -v realpath >/dev/null 2>&1; then
+            home_norm="$(realpath -m -- "$home_norm")"
+        else
+            while [[ "$home_norm" != "/" && "$home_norm" == */ ]]; do
+                home_norm="${home_norm%/}"
+            done
+        fi
+    fi
+
+    case "$norm" in
+        ""|"/"|"/usr"|"/usr/local"|"/opt"|"/bin"|"/sbin"|"/etc"|"/var"|"/home"|"/root"|"/tmp")
+            echo "error: refusing dangerous --prefix path: $norm" >&2
+            exit 2
+            ;;
+    esac
+    if [[ -n "$home_norm" && "$norm" == "$home_norm" ]]; then
+        echo "error: refusing to target HOME directory directly as --prefix: $norm" >&2
+        exit 2
+    fi
+    PREFIX="$norm"
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --version)
+            require_arg "$1" "$#"
             VERSION="$2"
             shift 2
             ;;
         --prefix)
+            require_arg "$1" "$#"
             PREFIX="$2"
             PREFIX_SET=1
             shift 2
@@ -63,10 +123,12 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --archive)
+            require_arg "$1" "$#"
             ARCHIVE_PATH="$2"
             shift 2
             ;;
         --checksums)
+            require_arg "$1" "$#"
             CHECKSUMS_PATH="$2"
             shift 2
             ;;
@@ -85,28 +147,55 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+validate_prefix "$PREFIX"
+
+# Symlink- and mode-preserving removal of the Billet PATH block from shell rc files.
 remove_path_block() {
-    local rc
+    local rc target_rc tmp_rc
     for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
-        if [[ -f "$rc" ]] && grep -q "# >>> billet PATH >>>" "$rc"; then
-            local tmp_rc
+        if [[ -e "$rc" ]] && grep -q "# >>> billet PATH >>>" "$rc"; then
+            target_rc="$rc"
+            if [[ -L "$rc" ]] && command -v readlink >/dev/null 2>&1; then
+                target_rc="$(readlink -f -- "$rc")"
+            fi
             tmp_rc="$(mktemp)"
             awk '
                 /# >>> billet PATH >>>/ { skip=1; next }
                 /# <<< billet PATH <<</ { skip=0; next }
                 !skip { print }
-            ' "$rc" > "$tmp_rc"
-            mv -f "$tmp_rc" "$rc"
+            ' "$target_rc" > "$tmp_rc"
+            cat "$tmp_rc" > "$target_rc"
+            rm -f "$tmp_rc"
         fi
     done
 }
 
 do_uninstall() {
+    validate_prefix "$PREFIX"
+    if [[ ! -f "${PREFIX}/.billet-install" ]]; then
+        echo "error: refusing to uninstall from ${PREFIX}: missing .billet-install marker" >&2
+        exit 1
+    fi
     echo "Uninstalling Billet from ${PREFIX}..."
     remove_path_block
-    if [[ -d "$PREFIX" ]]; then
-        rm -rf "$PREFIX"
-    fi
+
+    rm -f \
+        "${PREFIX}/bin/billet" \
+        "${PREFIX}/bin/anvil" \
+        "${PREFIX}/bin/billet-uninstall" \
+        "${PREFIX}/README.md" \
+        "${PREFIX}/LICENSE-MIT" \
+        "${PREFIX}/LICENSE-APACHE" \
+        "${PREFIX}/CHANGELOG.md" \
+        "${PREFIX}/.billet-install"
+    rm -rf \
+        "${PREFIX}/lib" \
+        "${PREFIX}/docs" \
+        "${PREFIX}/examples" \
+        "${PREFIX}/share/billet"
+    rmdir "${PREFIX}/bin" 2>/dev/null || true
+    rmdir "${PREFIX}/share" 2>/dev/null || true
+    rmdir "${PREFIX}" 2>/dev/null || true
     echo "Billet uninstalled cleanly."
 }
 
@@ -134,7 +223,7 @@ if [[ -t 0 && "$REINSTALL" -ne 1 ]]; then
                 printf "Enter new install directory [%s]: " "$PREFIX"
                 read -r custom_dir
                 if [[ -n "$custom_dir" ]]; then
-                    PREFIX="$custom_dir"
+                    validate_prefix "$custom_dir"
                     PREFIX_SET=1
                 fi
                 ;;
@@ -145,7 +234,7 @@ if [[ -t 0 && "$REINSTALL" -ne 1 ]]; then
             printf "Install directory [%s]: " "$PREFIX"
             read -r custom_dir
             if [[ -n "$custom_dir" ]]; then
-                PREFIX="$custom_dir"
+                validate_prefix "$custom_dir"
             fi
         fi
         if [[ "$NO_PATH" -eq 0 ]]; then
@@ -248,38 +337,69 @@ for docf in README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md; do
     fi
 done
 
-# Generate standalone uninstaller at $PREFIX/bin/billet-uninstall
-cat > "${PREFIX}/bin/billet-uninstall" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-for rc in "\${HOME}/.bashrc" "\${HOME}/.zshrc" "\${HOME}/.profile"; do
-    if [[ -f "\$rc" ]] && grep -q "# >>> billet PATH >>>" "\$rc"; then
-        tmp_rc="\$(mktemp)"
+# Write installation marker & manifest so uninstall never deletes arbitrary user directories.
+cat > "${PREFIX}/.billet-install" <<EOF
+version=${VERSION}
+prefix=${PREFIX}
+files=bin/billet,bin/anvil,bin/billet-uninstall,lib,docs,examples
+EOF
+chmod 0644 "${PREFIX}/.billet-install"
+
+# Generate standalone uninstaller at $PREFIX/bin/billet-uninstall using shell-escaped PREFIX.
+ESCAPED_PREFIX="$(printf '%q' "${PREFIX}")"
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'set -euo pipefail'
+    printf 'PREFIX=%s\n' "${ESCAPED_PREFIX}"
+    cat <<'UNINST_BODY'
+if [[ ! -f "${PREFIX}/.billet-install" ]]; then
+    echo "error: refusing to uninstall from ${PREFIX}: missing .billet-install marker" >&2
+    exit 1
+fi
+for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
+    if [[ -e "$rc" ]] && grep -q "# >>> billet PATH >>>" "$rc"; then
+        target_rc="$rc"
+        if [[ -L "$rc" ]] && command -v readlink >/dev/null 2>&1; then
+            target_rc="$(readlink -f -- "$rc")"
+        fi
+        tmp_rc="$(mktemp)"
         awk '
             /# >>> billet PATH >>>/ { skip=1; next }
             /# <<< billet PATH <<</ { skip=0; next }
             !skip { print }
-        ' "\$rc" > "\$tmp_rc"
-        mv -f "\$tmp_rc" "\$rc"
+        ' "$target_rc" > "$tmp_rc"
+        cat "$tmp_rc" > "$target_rc"
+        rm -f "$tmp_rc"
     fi
 done
-rm -rf "${PREFIX}"
+rm -f \
+    "${PREFIX}/bin/billet" \
+    "${PREFIX}/bin/anvil" \
+    "${PREFIX}/bin/billet-uninstall" \
+    "${PREFIX}/README.md" \
+    "${PREFIX}/LICENSE-MIT" \
+    "${PREFIX}/LICENSE-APACHE" \
+    "${PREFIX}/CHANGELOG.md" \
+    "${PREFIX}/.billet-install"
+rm -rf "${PREFIX}/lib" "${PREFIX}/docs" "${PREFIX}/examples" "${PREFIX}/share/billet"
+rmdir "${PREFIX}/bin" 2>/dev/null || true
+rmdir "${PREFIX}/share" 2>/dev/null || true
+rmdir "${PREFIX}" 2>/dev/null || true
 echo "Billet uninstalled from ${PREFIX}."
-EOF
+UNINST_BODY
+} > "${PREFIX}/bin/billet-uninstall"
 chmod 0755 "${PREFIX}/bin/billet-uninstall"
 
 if [[ "$NO_PATH" -eq 0 ]]; then
     remove_path_block
-    PATH_BLOCK="$(cat <<EOF
-# >>> billet PATH >>>
-export BILLET_HOME="${PREFIX}"
-export PATH="${PREFIX}/bin:\$PATH"
-# <<< billet PATH <<<
-EOF
-)"
+    PATH_BLOCK="$(printf '# >>> billet PATH >>>\nexport BILLET_HOME=%s\nexport PATH=%s/bin:$PATH\n# <<< billet PATH <<<' "${ESCAPED_PREFIX}" "${ESCAPED_PREFIX}")"
     for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
-        if [[ -f "$rc" ]]; then
-            printf '\n%s\n' "$PATH_BLOCK" >> "$rc"
+        if [[ -e "$rc" ]]; then
+            target_rc="$rc"
+            if [[ -L "$rc" ]] && command -v readlink >/dev/null 2>&1; then
+                target_rc="$(readlink -f -- "$rc")"
+            fi
+            printf '\n%s\n' "$PATH_BLOCK" >> "$target_rc"
         fi
     done
 fi

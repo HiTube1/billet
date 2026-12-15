@@ -2,14 +2,17 @@
 
 mod anvil_fuzz;
 mod audit;
+mod audit_anvil_seal;
 mod cov;
 mod ffi_matrix;
 mod fuzz;
+mod png_codec;
 mod stdlib_test;
 mod test_examples;
 mod util;
 mod verify_bin;
 mod verify_release;
+mod version_check;
 
 use std::env;
 use std::process::{Command, ExitCode};
@@ -56,6 +59,8 @@ fn main() -> ExitCode {
                 anvil_fuzz::run_anvil_fuzz(),
                 ffi_matrix::run_ffi_matrix(),
                 test_examples::run_test_examples(),
+                version_check::run_version_check(),
+                audit_anvil_seal::run_audit_anvil_seal(),
                 verify_release::run_verify_release(None),
             ] {
                 if step_rc != ExitCode::SUCCESS {
@@ -71,6 +76,8 @@ fn main() -> ExitCode {
         Some("anvil-fuzz") => anvil_fuzz::run_anvil_fuzz(),
         Some("ffi-matrix") => ffi_matrix::run_ffi_matrix(),
         Some("test-examples") => test_examples::run_test_examples(),
+        Some("version-check") => version_check::run_version_check(),
+        Some("audit-anvil-seal") => audit_anvil_seal::run_audit_anvil_seal(),
         Some("gen-ico") => verify_release::run_gen_ico(),
         Some("verify-release") => {
             let mut dist_dir: Option<&str> = None;

@@ -464,7 +464,7 @@ fn check_zip_central_dir_for_symlinks(bytes: &[u8]) -> Result<(), String> {
         }
     }
     let Some(eocd) = eocd_pos else {
-        return Ok(());
+        return Err("zip archive missing End of Central Directory (EOCD)".into());
     };
     let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
     let cd_off = read_u32_le(bytes, eocd + 16)? as usize;
@@ -484,10 +484,13 @@ fn check_zip_central_dir_for_symlinks(bytes: &[u8]) -> Result<(), String> {
         let extra_len = read_u16_le(bytes, pos + 30)? as usize;
         let comment_len = read_u16_le(bytes, pos + 32)? as usize;
         let ext_attr = read_u32_le(bytes, pos + 38)?;
-        if (version_made_by >> 8) == 3 {
+        let creator_os = version_made_by >> 8;
+        if creator_os == 3 || creator_os == 19 {
             let unix_mode = (ext_attr >> 16) & 0o170000;
-            if unix_mode == 0o120000 {
-                return Err("zip archive contains forbidden symlink entry".into());
+            if !matches!(unix_mode, 0 | 0o100000 | 0o040000) {
+                return Err(format!(
+                    "zip archive contains forbidden symlink or special file mode 0o{unix_mode:o}"
+                ));
             }
         }
         pos = pos
@@ -680,7 +683,7 @@ fn dynamic_huffman_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTabl
     let hlit = br.read_bits(5)? as usize + 257;
     let hdist = br.read_bits(5)? as usize + 1;
     let hclen = br.read_bits(4)? as usize + 4;
-    if hlit > 286 || hdist > 30 {
+    if hlit > 286 || hdist > 32 {
         return Err("invalid dynamic Huffman header counts".into());
     }
     let mut cl_lens = [0u8; 19];
@@ -984,12 +987,59 @@ mod tests {
         dzip.extend_from_slice(name);
         dzip.extend_from_slice(hello_deflate);
 
+        // Algorithm #7: ZIP without EOCD must be rejected!
+        let tmp_noeocd = std::env::temp_dir().join(format!("anvil_noeocd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_noeocd);
+        assert!(extract_archive_safe(&dzip, &tmp_noeocd).is_err());
+        let _ = fs::remove_dir_all(&tmp_noeocd);
+
+        // Append valid Central Directory + EOCD
+        let cd_off = dzip.len() as u32;
+        dzip.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        dzip.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // Unix
+        dzip.extend_from_slice(&20u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&8u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&crc.to_le_bytes());
+        dzip.extend_from_slice(&(hello_deflate.len() as u32).to_le_bytes());
+        dzip.extend_from_slice(&5u32.to_le_bytes());
+        dzip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+        dzip.extend_from_slice(&0u32.to_le_bytes());
+        dzip.extend_from_slice(name);
+        let cd_size = (dzip.len() as u32) - cd_off;
+        dzip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+        dzip.extend_from_slice(&1u16.to_le_bytes());
+        dzip.extend_from_slice(&1u16.to_le_bytes());
+        dzip.extend_from_slice(&cd_size.to_le_bytes());
+        dzip.extend_from_slice(&cd_off.to_le_bytes());
+        dzip.extend_from_slice(&0u16.to_le_bytes());
+
         let tmp3 = std::env::temp_dir().join(format!("anvil_dzip_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp3);
         let n3 = extract_archive_safe(&dzip, &tmp3).expect("extract deflate zip");
         assert_eq!(n3, 1);
         assert_eq!(fs::read(tmp3.join("hello.txt")).expect("read"), b"hello");
         let _ = fs::remove_dir_all(&tmp3);
+
+        // Algorithm #7: macOS (19) symlink and Unix FIFO must be rejected
+        let mut macos_sym = dzip.clone();
+        let cd = cd_off as usize;
+        macos_sym[cd + 4..cd + 6].copy_from_slice(&((19u16 << 8) | 20u16).to_le_bytes());
+        macos_sym[cd + 38..cd + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        assert!(check_zip_central_dir_for_symlinks(&macos_sym).is_err());
+
+        let mut unix_fifo = dzip.clone();
+        unix_fifo[cd + 38..cd + 42].copy_from_slice(&(0o010644u32 << 16).to_le_bytes());
+        assert!(check_zip_central_dir_for_symlinks(&unix_fifo).is_err());
 
         // Corrupt 1 bit of CRC and assert failure
         let mut bad_crc_zip = dzip;

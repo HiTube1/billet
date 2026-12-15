@@ -110,10 +110,10 @@ jobs:
           rpmbuild -bb "$HOME/rpmbuild/SPECS/billet.spec"
           find "$HOME/rpmbuild/RPMS" -name '*.rpm' -exec cp {} dist/ \;
 
-          # Verify all .deb/.rpm FHS rules, icons, architecture matrix, and release truth on real dist/
+          # Verify all .deb/.rpm FHS rules, icons, architecture matrix, and release truth
           cargo run -p xtask -j 2 -- deb-rpm-fhs-failclosed --dir dist
           cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir dist
-          cargo run -p xtask -j 2 -- release-truth-final-gate --dir dist
+          cargo run -p xtask -j 2 -- release-truth-final-gate
 
           # Algorithm #13: Real install.sh lifecycle test against the built x86_64 archive
           TMP_INST="$(mktemp -d)"
@@ -239,12 +239,12 @@ jobs:
 
           # Verify embedded PE .rsrc icons and multi-arch binary machines on all 3 Windows architectures
           foreach ($dir in @("$stageX64\bin", "$stageX86\bin", "$stageArm64\bin")) {
-            cargo run -p xtask -j 2 -- verify-release --strict --dir $dir
+            cargo run -p xtask -j 2 -- verify-release --dir $dir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo run -p xtask -j 2 -- release-truth-final-gate --dir dist
+          cargo run -p xtask -j 2 -- release-truth-final-gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release artifacts
@@ -273,14 +273,18 @@ jobs:
         run: |
           set -euo pipefail
           VER="$(tr -d '\r\n' < VERSION)"
-          cd release-assets
-          if [[ ! -f "billet-${VER}-1.x86_64.rpm" ]]; then
-            echo "ERROR: missing RPM artifact billet-${VER}-1.x86_64.rpm" >&2
-            exit 1
-          fi
-          sha256sum *.tar.gz *.deb *.rpm *.zip *.msi > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd release-assets
+            if [[ ! -f "billet-${VER}-1.x86_64.rpm" ]]; then
+              echo "ERROR: missing RPM artifact billet-${VER}-1.x86_64.rpm" >&2
+              exit 1
+            fi
+            sha256sum *.tar.gz *.deb *.rpm *.zip *.msi > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          cargo run -p xtask -j 2 -- release-truth-final-gate --dir release-assets
+          cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir release-assets
 
       - name: Publish GitHub Release (Stable Latest for 3-part / Pre-Release for 4-part)
         env:

@@ -1,3 +1,4 @@
+// Returns the runtime ABI version (200 = v0.2 ABI), distinct from the compiler release version.
 export proc billet_rt_version() -> u32 {
     ret 200
 }

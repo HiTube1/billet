@@ -1,12 +1,12 @@
 use std.io
 use std.str
-use runtime.billet_rt
+use billet_rt
 
 extern "C" ("kernel32.dll", "libc.so.6") {
-    export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "time"
+    export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "getpid"
 }
 
-proc main() -> i32 {
+proc main() : i32 {
     var ver: u32 = 0
     var sum: i64 = 0
     var tick: u64 = 0
@@ -16,9 +16,12 @@ proc main() -> i32 {
         tick = get_tick_ms()
     }
     var buf: byte[32] = zero
-    val n: u64 = str.format_i64(sum, buf)
+    val n: u64 = str.format_i64(sum, buf) catch e {
+        io.eprintln("format failed")
+        ret 2
+    }
     io.println(buf[0..n])
-    if ver > 0 && sum == 42 && tick >= 0 {
+    if ver == 200 && sum == 42 && tick > 0 {
         ret 0
     }
     ret 1

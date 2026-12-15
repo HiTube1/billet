@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="text/x-billet">
+    <comment>Billet Source File</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.blt"/>
+  </mime-type>
+  <mime-type type="text/x-billet-library">
+    <comment>Billet bltL Library Interface</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.bltl"/>
+  </mime-type>
+</mime-info>

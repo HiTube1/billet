@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.2.0.54";
+const VERSION: &str = "0.2.0.98";
 
 fn unique_nonce() -> u128 {
     let nanos = SystemTime::now()

@@ -14,66 +14,118 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux (musl .tar.gz, .deb, .rpm)
+    name: Build Linux Multi-Arch (musl .tar.gz, .deb, .rpm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust & musl targets
+      - name: Install Rust & Linux musl targets (x86_64, i686, aarch64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl, i686-unknown-linux-musl, aarch64-unknown-linux-musl
 
-      - name: Install musl-tools, rpm, dpkg-dev
+      - name: Install musl-tools, cross linkers, rpm, dpkg-dev
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools rpm dpkg-dev
+          sudo apt-get install -y musl-tools rpm dpkg-dev gcc-aarch64-linux-gnu gcc-i686-linux-gnu
 
-      - name: Build static musl release binaries
-        run: |
-          cargo build --release --target x86_64-unknown-linux-musl -j 2 --bin billet --bin anvil
-
-      - name: Verify zero GLIBC dependencies on musl binaries
+      - name: Build static musl release binaries (x86_64, x86, arm64)
+        env:
+          CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER: i686-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
           set -euo pipefail
-          for bin in target/x86_64-unknown-linux-musl/release/billet target/x86_64-unknown-linux-musl/release/anvil; do
-            if readelf -d "$bin" 2>/dev/null | grep -qi "GLIBC"; then
-              echo "ERROR: $bin references GLIBC!" >&2
-              exit 1
-            fi
-          done
-          echo "PASS: musl binaries have zero GLIBC dependencies"
+          cargo build --release --target x86_64-unknown-linux-musl -j 2 --bin billet --bin anvil
+          cargo build --release --target i686-unknown-linux-musl -j 2 --bin billet --bin anvil
+          cargo build --release --target aarch64-unknown-linux-musl -j 2 --bin billet --bin anvil
 
-      - name: Stage Linux SDK & build libbillet_rt.so
+      - name: Verify zero GLIBC dependencies on all musl binaries
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl i686-unknown-linux-musl aarch64-unknown-linux-musl; do
+            for bin in "target/${target}/release/billet" "target/${target}/release/anvil"; do
+              if readelf -d "$bin" 2>/dev/null | grep -qi "GLIBC"; then
+                echo "ERROR: $bin references GLIBC!" >&2
+                exit 1
+              fi
+            done
+          done
+          echo "PASS: all 6 Linux musl binaries have zero GLIBC dependencies"
+
+      - name: Stage multi-arch Linux SDKs, build libbillet_rt.so, .tar.gz, .deb & .rpm
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
-          if [[ "$VER" == "main" || -z "$VER" ]]; then VER="0.2.0.54"; fi
-          STAGE="dist/billet-v${VER}-x86_64-unknown-linux-musl"
-          mkdir -p "$STAGE/bin" "$STAGE/lib"
-          cp target/x86_64-unknown-linux-musl/release/billet "$STAGE/bin/billet"
-          cp target/x86_64-unknown-linux-musl/release/anvil "$STAGE/bin/anvil"
-          chmod 0755 "$STAGE/bin/billet" "$STAGE/bin/anvil"
-          cp -R lib/* "$STAGE/lib/"
-          "$STAGE/bin/billet" build --emit shared --soname libbillet_rt.so lib/runtime/billet_rt.blt -o "$STAGE/lib/runtime/libbillet_rt.so"
-          cp -R assets docs examples "$STAGE/"
-          cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
+          if [[ "$VER" == "main" || -z "$VER" ]]; then VER="0.2.0.98"; fi
+          mkdir -p dist
 
-          # .tar.gz
-          tar -C dist -czf "dist/billet-v${VER}-x86_64-unknown-linux-musl.tar.gz" "billet-v${VER}-x86_64-unknown-linux-musl"
+          # Build x86_64 libbillet_rt.so once using the native x86_64 billet binary
+          mkdir -p dist/rt_tmp
+          target/x86_64-unknown-linux-musl/release/billet build --emit shared --soname libbillet_rt.so \
+            lib/runtime/billet_rt.blt -o dist/rt_tmp/libbillet_rt.so
 
-          # .deb (FHS)
-          bash packaging/linux/deb/build-deb.sh "$VER" "$STAGE" "dist/billet_${VER}_amd64.deb"
+          stage_linux() {
+            local rust_target="$1"
+            local arch_slug="$2"
+            local deb_arch="$3"
+            local stage="dist/billet-v${VER}-linux-${arch_slug}-musl"
 
-          # .rpm
+            rm -rf "$stage"
+            mkdir -p \
+              "$stage/bin" \
+              "$stage/lib" \
+              "$stage/share/mime/packages" \
+              "$stage/share/icons/hicolor/256x256/mimetypes"
+
+            cp "target/${rust_target}/release/billet" "$stage/bin/billet"
+            cp "target/${rust_target}/release/anvil" "$stage/bin/anvil"
+            chmod 0755 "$stage/bin/billet" "$stage/bin/anvil"
+
+            cp -R lib/* "$stage/lib/"
+            cp dist/rt_tmp/libbillet_rt.so "$stage/lib/runtime/libbillet_rt.so"
+            cp -R docs examples "$stage/"
+            cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$stage/"
+
+            # FreeDesktop MIME & icons (no loose assets/ clutter)
+            cp packaging/linux/mime/billet.xml "$stage/share/mime/packages/billet.xml"
+            cp assets/billet-icon.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet.png"
+            cp assets/bltl-icon.png "$stage/share/icons/hicolor/256x256/mimetypes/text-x-billet-library.png"
+
+            # .tar.gz
+            tar -C dist -czf "dist/billet-v${VER}-linux-${arch_slug}-musl.tar.gz" "billet-v${VER}-linux-${arch_slug}-musl"
+
+            # .deb (FHS, normalized 0755/0644 permissions)
+            bash packaging/linux/deb/build-deb.sh "$VER" "$stage" "dist/billet_${VER}_${deb_arch}.deb" "$deb_arch"
+          }
+
+          stage_linux x86_64-unknown-linux-musl x86_64 amd64
+          stage_linux i686-unknown-linux-musl x86 i386
+          stage_linux aarch64-unknown-linux-musl arm64 arm64
+
+          # .rpm (x86_64)
           mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS"
-          cp "dist/billet-v${VER}-x86_64-unknown-linux-musl.tar.gz" "$HOME/rpmbuild/SOURCES/"
+          cp "dist/billet-v${VER}-linux-x86_64-musl.tar.gz" "$HOME/rpmbuild/SOURCES/"
           sed "s/^Version:.*/Version:        ${VER}/" packaging/linux/rpm/billet.spec > "$HOME/rpmbuild/SPECS/billet.spec"
           rpmbuild -bb "$HOME/rpmbuild/SPECS/billet.spec"
           find "$HOME/rpmbuild/RPMS" -name '*.rpm' -exec cp {} dist/ \;
 
-          # Verify staged binaries & packaging
-          cargo run -p xtask -j 2 -- verify-release --dir "$STAGE/bin"
+          # Verify all .deb permissions, icons, and zero loose assets/ clutter
+          cargo run -p xtask -j 2 -- verify-release --dir dist
+
+          # Algorithm #13: Real install.sh lifecycle test against the built x86_64 archive
+          TMP_INST="$(mktemp -d)"
+          trap 'rm -rf "$TMP_INST"' EXIT
+          (cd dist && sha256sum "billet-v${VER}-linux-x86_64-musl.tar.gz" > "$TMP_INST/SHA256SUMS.txt")
+          bash packaging/linux/install.sh \
+            --archive "dist/billet-v${VER}-linux-x86_64-musl.tar.gz" \
+            --checksums "$TMP_INST/SHA256SUMS.txt" \
+            --prefix "$TMP_INST/billet" \
+            --no-path \
+            --reinstall \
+            --run-check
+          bash packaging/linux/install.sh --uninstall --prefix "$TMP_INST/billet"
+          test ! -d "$TMP_INST/billet"
+          echo "PASS: Linux release staging, verify-release, and install.sh lifecycle verified"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -85,63 +137,99 @@ jobs:
             dist/*.rpm
 
   build-windows:
-    name: Build Windows (.zip, WiX .msi)
+    name: Build Windows Multi-Arch (.zip, Interactive WiX .msi)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust & Windows targets (x86_64, i686, aarch64)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc, aarch64-pc-windows-msvc
 
-      - name: Install WiX v5 CLI
-        shell: pwsh
-        run: |
-          dotnet tool update --global wix --version 5.*
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          wix --version
-
-      - name: Build Windows release binaries
-        shell: pwsh
-        run: |
-          cargo build --release -j 2 --bin billet --bin anvil
-
-      - name: Stage Windows SDK, build billet_rt.dll, .zip & .msi
+      - name: Install WiX v5 CLI & UI extension
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq 'main') { $ver = '0.2.0.54' }
-          $stage = "dist\billet-v$ver-x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\lib" | Out-Null
-          Copy-Item "target\release\billet.exe" "$stage\bin\billet.exe"
-          Copy-Item "target\release\anvil.exe" "$stage\bin\anvil.exe"
-          Copy-Item -Recurse "lib\*" "$stage\lib\"
-          & "$stage\bin\billet.exe" build --emit shared lib\runtime\billet_rt.blt -o "$stage\lib\runtime\billet_rt.dll"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -Recurse "assets", "docs", "examples" "$stage\"
-          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md" "$stage\"
-
-          # .zip
-          Compress-Archive -Path $stage -DestinationPath "dist\billet-v$ver-x86_64-pc-windows-msvc.zip" -Force
-
-          # .msi via WiX v5
+          dotnet tool update --global wix --version 5.*
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          $absStage = (Resolve-Path $stage).Path
-          $msiOut = "dist\billet-v$ver-x86_64.msi"
-          wix build -d "StageDir=$absStage" -arch x64 -o $msiOut packaging\windows\billet.wxs
+          wix --version
+          wix extension add --global WixToolset.UI.wixext/5.*
+          wix extension list --global
+
+      - name: Build Windows release binaries (x86_64, x86, arm64) with embedded .ico
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --target x86_64-pc-windows-msvc -j 2 --bin billet --bin anvil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target i686-pc-windows-msvc -j 2 --bin billet --bin anvil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target aarch64-pc-windows-msvc -j 2 --bin billet --bin anvil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Verify .msi extraction cleanly with msiexec /a
-          $msiCheck = Join-Path $env:TEMP "billet_msi_verify"
-          if (Test-Path $msiCheck) { Remove-Item -Recurse -Force $msiCheck }
-          $p = Start-Process msiexec.exe -ArgumentList "/a", (Resolve-Path $msiOut).Path, "/qn", "TARGETDIR=$msiCheck" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "msiexec /a failed with exit code $($p.ExitCode)" }
-          $foundBillet = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet.exe" | Select-Object -First 1
-          $foundAnvil  = Get-ChildItem -Path $msiCheck -Recurse -Filter "anvil.exe"  | Select-Object -First 1
-          if (-not $foundBillet -or -not $foundAnvil) {
-            throw "MSI verification missing billet.exe or anvil.exe"
+      - name: Stage multi-arch Windows SDKs, build billet_rt.dll, .zip & .msi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq 'main') { $ver = '0.2.0.98' }
+
+          New-Item -ItemType Directory -Force -Path "dist\rt_tmp" | Out-Null
+          & "target\x86_64-pc-windows-msvc\release\billet.exe" build --emit shared lib\runtime\billet_rt.blt -o "dist\rt_tmp\billet_rt.dll"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          function Stage-WindowsArch([string]$RustTarget, [string]$ArchSlug) {
+            $stage = "dist\billet-v$ver-windows-$ArchSlug"
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\lib" | Out-Null
+            Copy-Item "target\$RustTarget\release\billet.exe" "$stage\bin\billet.exe"
+            Copy-Item "target\$RustTarget\release\anvil.exe" "$stage\bin\anvil.exe"
+            Copy-Item -Recurse "lib\*" "$stage\lib\"
+            Copy-Item "dist\rt_tmp\billet_rt.dll" "$stage\lib\runtime\billet_rt.dll"
+            # No loose assets/ clutter in installed archives or MSI
+            Copy-Item -Recurse "docs", "examples" "$stage\"
+            Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md" "$stage\"
+            Compress-Archive -Path $stage -DestinationPath "dist\billet-v$ver-windows-$ArchSlug.zip" -Force
+            return (Resolve-Path $stage).Path
           }
-          Remove-Item -Recurse -Force $msiCheck
+
+          $stageX64   = Stage-WindowsArch "x86_64-pc-windows-msvc"  "x86_64"
+          $stageX86   = Stage-WindowsArch "i686-pc-windows-msvc"    "x86"
+          $stageArm64 = Stage-WindowsArch "aarch64-pc-windows-msvc" "arm64"
+
+          function Build-And-Verify-Msi([string]$StageAbs, [string]$WixArch, [string]$MsiOut) {
+            wix build -ext WixToolset.UI.wixext -d "StageDir=$StageAbs" -arch $WixArch -o $MsiOut packaging\windows\billet.wxs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $msiCheck = Join-Path $env:TEMP "billet_msi_verify_$WixArch"
+            if (Test-Path $msiCheck) { Remove-Item -Recurse -Force $msiCheck }
+            $p = Start-Process msiexec.exe -ArgumentList "/a", (Resolve-Path $MsiOut).Path, "/qn", "TARGETDIR=$msiCheck" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec /a ($WixArch) failed with exit code $($p.ExitCode)" }
+
+            $foundBillet = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet.exe"    | Select-Object -First 1
+            $foundAnvil  = Get-ChildItem -Path $msiCheck -Recurse -Filter "anvil.exe"     | Select-Object -First 1
+            $foundRt     = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet_rt.dll" | Select-Object -First 1
+            $foundAssets = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet-banner.png" | Select-Object -First 1
+            if (-not $foundBillet -or -not $foundAnvil -or -not $foundRt) {
+              throw "MSI verification ($WixArch) missing billet.exe, anvil.exe, or billet_rt.dll"
+            }
+            if ($foundAssets) {
+              throw "MSI verification ($WixArch) leaked loose assets/ PNG into installed tree!"
+            }
+            Remove-Item -Recurse -Force $msiCheck
+            Write-Host "PASS: Verified MSI ($WixArch): $MsiOut"
+          }
+
+          Build-And-Verify-Msi $stageX64 "x64" "dist\billet-v$ver-windows-x86_64.msi"
+          Build-And-Verify-Msi $stageX86 "x86" "dist\billet-v$ver-windows-x86.msi"
+
+          # Verify embedded PE .rsrc icons on all 3 Windows architectures
+          foreach ($dir in @("$stageX64\bin", "$stageX86\bin", "$stageArm64\bin")) {
+            cargo run -p xtask -j 2 -- verify-release --dir $dir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -173,7 +261,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish Beta / Unverified Pre-Release
+      - name: Publish Beta / Unverified Pre-Release & Mark v0.2.0.54 Unstable
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -181,15 +269,29 @@ jobs:
           set -euo pipefail
           cat > release_notes.md <<'EOF'
           > [!WARNING]
-          > **Beta / Unverified Build (`v0.2.0.54`)**
-          > This release contains major security, compiler, `bltL`, and `Anvil` upgrades and has not yet completed independent final audit. For a verified stable release, use [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848).
+          > **Beta / Unverified Build (`v0.2.0.98`)**
+          > This release introduces interactive Windows/Linux installers, embedded native `.ico` icons, multi-architecture host builds, and hardened `.deb`/`.rpm`/`.msi` packaging. For the last verified stable release, use [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848).
 
-          ## Highlights
-          - Standalone `bltl/` (`billet_bltl`) & `anvil/` (`anvil_cli`) workspace architecture
-          - Real `lib/sys/*` OS wrappers and zero `inc sys.*` in `lib/std/*`
-          - Native `anvil.spec`, cryptographic `anvil.seal`, `out/` build dir, `app|bltl|dylib`, and pure-`std` DEFLATE `.zip`
-          - Full ELF64 `PT_GNU_RELRO` + `DF_BIND_NOW`, static Linux `musl` builds (zero `GLIBC_*`), FHS `.deb`/`.rpm`, WiX `.msi`, and fail-closed `install.sh`
-          - 37 verified compiler, runtime, linker, stdlib, and supply-chain fixes (`#1–#37`) backed by 10 automated `xtask` verification algorithms
+          ## What's New in `v0.2.0.98`
+          - **P0 Packaging Fix:** Fixed `.deb` root directory (`./`) `0700` permission bug (now strictly `0755` / `0644` verified by `xtask verify-release`).
+          - **Examples & `anvil.spec` Migration:** Fixed `examples/file_io`, migrated all examples from legacy `billet.toml` to `anvil.spec`, and added the automated `xtask test-examples` CI gate.
+          - **Embedded Native Icons & Zero Loose `assets/` Clutter:** `billet.exe` and `anvil.exe` embed native Windows `.ico` icons and `VS_VERSION_INFO`; Linux `.deb`/`.rpm` install FreeDesktop MIME XML (`text/x-billet`, `text/x-billet-library`) and 256×256 icons without loose `assets/` files.
+          - **Professional Interactive Installers:**
+            - **Windows `.msi` (WiX v5):** Interactive `WixUI_FeatureTree` with custom install path, selectable components (`Core`, `PATH + BILLET_HOME`, `.blt`/`.bltl` file associations, `Docs & Examples`, `Billet Developer Prompt` Start Menu shortcut), Maintenance/Repair/Uninstall mode, and optional post-install prompt launch.
+            - **Linux `install.sh`:** Interactive TTY menu (`Upgrade / Reinstall / Uninstall / Change path`), CLI flags (`--prefix`, `--no-path`, `--uninstall`, `--reinstall`, `--run-check`), fail-closed `SHA256SUMS.txt` verification, and standalone `billet-uninstall`.
+
+          ## Multi-Architecture Downloads
+          > `x86_64` covers **both Intel 64-bit and AMD64**, `x86` covers **32-bit Intel/AMD**, and `arm64` covers **64-bit ARM**. The `billet`/`anvil` CLI runs natively across all listed host architectures; native Billet codegen targets x86-64 PE32+/ELF64.
+
+          | OS | Architecture | Artifacts |
+          |---|---|---|
+          | **Windows** | `x86_64` (Intel/AMD 64-bit) | `billet-v0.2.0.98-windows-x86_64.msi`, `billet-v0.2.0.98-windows-x86_64.zip` |
+          | **Windows** | `x86` (Intel/AMD 32-bit) | `billet-v0.2.0.98-windows-x86.msi`, `billet-v0.2.0.98-windows-x86.zip` |
+          | **Windows** | `arm64` (Windows ARM64) | `billet-v0.2.0.98-windows-arm64.zip` |
+          | **Linux (musl)** | `x86_64` (Intel/AMD 64-bit) | `billet-v0.2.0.98-linux-x86_64-musl.tar.gz`, `billet_0.2.0.98_amd64.deb`, `billet-0.2.0.98-1.x86_64.rpm` |
+          | **Linux (musl)** | `x86` (Intel/AMD 32-bit) | `billet-v0.2.0.98-linux-x86-musl.tar.gz`, `billet_0.2.0.98_i386.deb` |
+          | **Linux (musl)** | `arm64` (ARM64 / AArch64) | `billet-v0.2.0.98-linux-arm64-musl.tar.gz`, `billet_0.2.0.98_arm64.deb` |
+          | **Checksums** | All | `SHA256SUMS.txt` |
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -203,6 +305,26 @@ jobs:
             gh release create "$TAG" release-assets/* \
               --title "[BETA / UNVERIFIED] Billet $TAG" \
               --notes-file release_notes.md \
+              --prerelease \
+              --latest=false
+          fi
+
+          # Mark v0.2.0.54 as Unstable / Minor Vulnerabilities (keeping v0.1.5.848 as Latest)
+          if gh release view "v0.2.0.54" >/dev/null 2>&1; then
+            cat > v02054_notes.md <<'EOF'
+          > [!CAUTION]
+          > **Unstable Beta (`v0.2.0.54`) — Known Packaging & Example Issues (Not Recommended)**
+          > Core compiler security fixes are present, but `billet_0.2.0.54_amd64.deb` has a `0700` root directory permission bug (`./`) and `examples/file_io` fails to compile. Usable for local testing via `.tar.gz`/`.zip`, but **not recommended**. Use [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848) (stable) or [v0.2.0.98](https://github.com/HiTube1/billet/releases/tag/v0.2.0.98) (newer beta).
+
+          ## Highlights (Historical)
+          - Standalone `bltl/` (`billet_bltl`) & `anvil/` (`anvil_cli`) workspace architecture
+          - Real `lib/sys/*` OS wrappers and zero `inc sys.*` in `lib/std/*`
+          - Native `anvil.spec`, cryptographic `anvil.seal`, `out/` build dir, `app|bltl|dylib`, and pure-`std` DEFLATE `.zip`
+          - Full ELF64 `PT_GNU_RELRO` + `DF_BIND_NOW`, static Linux `musl` builds (zero `GLIBC_*`), FHS `.deb`/`.rpm`, WiX `.msi`, and fail-closed `install.sh`
+          EOF
+            gh release edit "v0.2.0.54" \
+              --title "[UNSTABLE / MINOR VULNERABILITIES] Billet v0.2.0.54" \
+              --notes-file v02054_notes.md \
               --prerelease \
               --latest=false
           fi

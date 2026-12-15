@@ -1,17 +1,43 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
     Name="Billet Systems Programming Language"
     Manufacturer="Billet Contributors"
-    Version="0.2.0.54"
+    Version="0.2.0.98"
     UpgradeCode="8E3C6C62-6E45-4A77-9C51-5A8D1D91A204"
     Scope="perMachine">
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Billet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="BilletIcon.ico" SourceFile="packaging\windows\billet.ico" />
+    <Icon Id="BilletIcon.ico" SourceFile="packaging\windows\icons\billet.ico" />
     <Property Id="ARPPRODUCTICON" Value="BilletIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/HiTube1/billet" />
+
+    <!-- Interactive WiX v5 FeatureTree UI with custom branding & install directory browser -->
+    <ui:WixUI Id="WixUI_FeatureTree" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUIBannerBmp" Value="packaging\windows\icons\wix_banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="packaging\windows\icons\wix_dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="packaging\windows\license.rtf" />
+
+    <!-- Optional post-install Developer Prompt launch checkbox on ExitDialog -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Billet Developer Prompt" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="0" />
+    <CustomAction
+      Id="LaunchDevPrompt"
+      Directory="INSTALLFOLDER"
+      ExeCommand='[SystemFolder]cmd.exe /k "title Billet 0.2.0.98 &amp;&amp; "[BinDir]billet.exe" --version &amp;&amp; "[BinDir]anvil.exe" --version"'
+      Execute="immediate"
+      Impersonate="yes"
+      Return="asyncNoWait" />
+    <UI>
+      <Publish
+        Dialog="ExitDialog"
+        Control="Finish"
+        Event="DoAction"
+        Value="LaunchDevPrompt"
+        Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="Billet">
@@ -21,30 +47,87 @@
           <Directory Id="LibSysDir" Name="sys" />
           <Directory Id="LibRuntimeDir" Name="runtime" />
         </Directory>
-        <Directory Id="AssetsDir" Name="assets" />
+        <Directory Id="IconsDir" Name="icons" />
         <Directory Id="DocsDir" Name="docs" />
         <Directory Id="ExamplesDir" Name="examples" />
       </Directory>
     </StandardDirectory>
 
-    <Feature Id="MainFeature" Title="Billet Toolchain &amp; Anvil" Level="1">
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="BilletMenuDir" Name="Billet" />
+    </StandardDirectory>
+
+    <Feature
+      Id="CoreFeature"
+      Title="Billet Compiler, Anvil &amp; Standard Libraries"
+      Description="Core billet.exe compiler, anvil.exe package manager, bltL standard/system libraries, and runtime DLL."
+      Level="1"
+      Absent="disallow">
       <ComponentGroupRef Id="BilletCoreComponents" />
       <ComponentGroupRef Id="BilletLibComponents" />
-      <ComponentGroupRef Id="BilletAssetComponents" />
-      <ComponentGroupRef Id="BilletDocComponents" />
-      <ComponentRef Id="BilletEnvAndAssoc" />
+      <ComponentGroupRef Id="BilletIconComponents" />
+      <ComponentGroupRef Id="BilletLicenseComponents" />
+
+      <Feature
+        Id="PathEnvFeature"
+        Title="Add Billet &amp; Anvil to System PATH + BILLET_HOME"
+        Description="Adds Billet bin directory to system PATH and sets BILLET_HOME."
+        Level="1">
+        <ComponentRef Id="BilletPathEnv" />
+      </Feature>
+
+      <Feature
+        Id="FileAssocFeature"
+        Title="Associate .blt and .bltl Files with Native Icons"
+        Description="Registers .blt source files and .bltl library interface files in Windows Explorer."
+        Level="1">
+        <ComponentRef Id="BilletFileAssoc" />
+      </Feature>
+
+      <Feature
+        Id="DocsExamplesFeature"
+        Title="Documentation &amp; Code Examples"
+        Description="Installs Markdown guides and sample Billet/Anvil projects."
+        Level="1">
+        <ComponentGroupRef Id="BilletDocComponents" />
+      </Feature>
+
+      <Feature
+        Id="StartMenuFeature"
+        Title="Start Menu Shortcut (Billet Developer Prompt)"
+        Description="Adds a Start Menu shortcut opening a terminal pre-configured for Billet."
+        Level="1">
+        <ComponentRef Id="BilletStartMenuShortcut" />
+      </Feature>
     </Feature>
 
-    <Component Id="BilletEnvAndAssoc" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54001">
+    <Component Id="BilletPathEnv" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54001">
       <Environment Id="SetBilletHome" Name="BILLET_HOME" Value="[INSTALLFOLDER]" Permanent="no" Part="all" Action="set" System="yes" />
       <Environment Id="AddBilletPath" Name="PATH" Value="[BinDir]" Permanent="no" Part="last" Action="set" System="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+    </Component>
+
+    <Component Id="BilletFileAssoc" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54010">
       <ProgId Id="Billet.SourceFile" Description="Billet Source File" Icon="BilletIcoFile" IconIndex="0">
         <Extension Id="blt" ContentType="text/plain" />
       </ProgId>
-      <ProgId Id="Billet.LibraryInterface" Description="Billet bltL Library Interface" Icon="BilletIcoFile" IconIndex="0">
+      <ProgId Id="Billet.LibraryInterface" Description="Billet bltL Library Interface" Icon="BltlIcoFile" IconIndex="0">
         <Extension Id="bltl" ContentType="text/plain" />
       </ProgId>
-      <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="FileAssoc" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="BilletStartMenuShortcut" Directory="BilletMenuDir" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54011">
+      <Shortcut
+        Id="DevPromptShortcut"
+        Name="Billet Developer Prompt"
+        Description="Open a command prompt with Billet and Anvil ready"
+        Target="[SystemFolder]cmd.exe"
+        Arguments='/k "title Billet 0.2.0.98 &amp;&amp; billet --version &amp;&amp; anvil --version"'
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="BilletIcon.ico" />
+      <RemoveFolder Id="RemoveBilletMenuDir" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Billet\Toolchain" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
     <ComponentGroup Id="BilletCoreComponents" Directory="BinDir">
@@ -62,28 +145,33 @@
       <Files Directory="LibRuntimeDir" Include="$(var.StageDir)\lib\runtime\*" />
     </ComponentGroup>
 
-    <ComponentGroup Id="BilletAssetComponents">
-      <Files Directory="AssetsDir" Include="$(var.StageDir)\assets\*" />
-      <Component Id="CompBilletIco" Directory="AssetsDir" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54004">
-        <File Id="BilletIcoFile" Source="packaging\windows\billet.ico" KeyPath="yes" />
+    <ComponentGroup Id="BilletIconComponents" Directory="IconsDir">
+      <Component Id="CompBilletIco" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54004">
+        <File Id="BilletIcoFile" Source="packaging\windows\icons\billet.ico" KeyPath="yes" />
+      </Component>
+      <Component Id="CompBltlIco" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54009">
+        <File Id="BltlIcoFile" Source="packaging\windows\icons\bltl.ico" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BilletLicenseComponents" Directory="INSTALLFOLDER">
+      <Component Id="CompReadmeMd" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54005">
+        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
+      </Component>
+      <Component Id="CompLicenseMit" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54006">
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="CompLicenseApache" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54007">
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="CompChangelogMd" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54008">
+        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="BilletDocComponents">
       <Files Directory="DocsDir" Include="$(var.StageDir)\docs\*" />
       <Files Directory="ExamplesDir" Include="$(var.StageDir)\examples\**" />
-      <Component Id="CompReadmeMd" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54005">
-        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
-      </Component>
-      <Component Id="CompLicenseMit" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54006">
-        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
-      </Component>
-      <Component Id="CompLicenseApache" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54007">
-        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" KeyPath="yes" />
-      </Component>
-      <Component Id="CompChangelogMd" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54008">
-        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" KeyPath="yes" />
-      </Component>
     </ComponentGroup>
   </Package>
 </Wix>

@@ -41,6 +41,9 @@ jobs:
       - name: Run xtask verify-bin (PE32+/ELF64/DLL/SO + Determinism)
         run: cargo run -p xtask -j 2 -- verify-bin
 
+      - name: Run xtask test-examples (Algorithm #12 — Examples Build & Lint)
+        run: cargo run -p xtask -j 2 -- test-examples
+
       - name: Run xtask fuzz (Escape + Stack Poison + Differential)
         run: cargo run -p xtask -j 2 -- fuzz --seed 42 --iters 500
 
@@ -53,19 +56,51 @@ jobs:
       - name: Run xtask ffi-matrix (Cross-ABI FFI Matrix)
         run: cargo run -p xtask -j 2 -- ffi-matrix
 
-      - name: Run xtask verify-release (Packaging Templates & ICO)
+      - name: Run xtask verify-release (Algorithm #11 — Packaging, Icons & PE .rsrc)
         run: cargo run -p xtask -j 2 -- verify-release
 
-      - name: Test install.sh fail-closed without SHA256SUMS.txt (Linux)
+      - name: Test install.sh full lifecycle (Algorithm #13 — Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           TMP_T="$(mktemp -d)"
           trap 'rm -rf "$TMP_T"' EXIT
+
+          # 1. Fail-closed without SHA256SUMS.txt
           tar -czf "$TMP_T/dummy.tar.gz" README.md
-          if bash packaging/linux/install.sh --archive "$TMP_T/dummy.tar.gz" --prefix "$TMP_T/out"; then
+          if bash packaging/linux/install.sh --archive "$TMP_T/dummy.tar.gz" --prefix "$TMP_T/fail_out" --no-path --reinstall; then
             echo "ERROR: install.sh succeeded without SHA256SUMS.txt!" >&2
             exit 1
           fi
-          echo "PASS: install.sh failed closed when SHA256SUMS.txt is absent"
+          echo "PASS: install.sh failed closed without SHA256SUMS.txt"
+
+          # 2. Real install with valid SHA256SUMS.txt + --run-check
+          STAGE="$TMP_T/billet-v0.2.0.98-linux-x86_64-musl"
+          mkdir -p "$STAGE/bin" "$STAGE/lib"
+          cp target/debug/billet "$STAGE/bin/billet"
+          cp target/debug/anvil "$STAGE/bin/anvil"
+          chmod 0755 "$STAGE/bin/billet" "$STAGE/bin/anvil"
+          cp -R lib/* "$STAGE/lib/"
+          tar -C "$TMP_T" -czf "$TMP_T/billet-v0.2.0.98-linux-x86_64-musl.tar.gz" "billet-v0.2.0.98-linux-x86_64-musl"
+          (cd "$TMP_T" && sha256sum "billet-v0.2.0.98-linux-x86_64-musl.tar.gz" > SHA256SUMS.txt)
+
+          bash packaging/linux/install.sh \
+            --archive "$TMP_T/billet-v0.2.0.98-linux-x86_64-musl.tar.gz" \
+            --checksums "$TMP_T/SHA256SUMS.txt" \
+            --prefix "$TMP_T/inst" \
+            --no-path \
+            --reinstall \
+            --run-check
+
+          test -x "$TMP_T/inst/bin/billet"
+          test -x "$TMP_T/inst/bin/anvil"
+          test -x "$TMP_T/inst/bin/billet-uninstall"
+
+          # 3. Clean uninstall
+          bash packaging/linux/install.sh --uninstall --prefix "$TMP_T/inst"
+          if [[ -d "$TMP_T/inst" ]]; then
+            echo "ERROR: $TMP_T/inst still exists after --uninstall!" >&2
+            exit 1
+          fi
+          echo "PASS: install.sh full lifecycle (fail-closed + install + run-check + uninstall)"

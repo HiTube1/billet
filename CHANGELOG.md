@@ -2,7 +2,25 @@
 
 All notable changes to Billet will be documented in this file.
 
-## [0.2.0.54] - 2026-12-15 (Beta / Unverified)
+## [0.2.0.98] - 2026-12-15 (Beta / Unverified)
+
+> [!WARNING]
+> **Beta / Unverified Pre-Release**: Interactive installers, embedded native icons, multi-architecture host builds, and packaging hardening. For the last verified stable release, use `v0.1.5.848`.
+
+### Installers, Embedded Icons, Multi-Arch & Packaging Hardening
+- **P0 `.deb` Permissions Fix**: Fixed `packaging/linux/deb/build-deb.sh` creating `./` with `0700` permissions; now explicitly normalizes directories to `0755` and non-executable files to `0644`, verified automatically by `xtask verify-release`.
+- **Examples & `anvil.spec` Migration**: Fixed `examples/file_io/src/main.blt`, migrated `examples/file_io` and `examples/custom_bltl_lib` from legacy `billet.toml` to `anvil.spec`, and added the automated `xtask test-examples` CI gate.
+- **Embedded Native Icons & Zero Loose `assets/` Clutter**:
+  - Extended `xtask gen-ico` (pure `std` Rust) to generate `packaging/windows/icons/{billet,anvil,bltl}.ico` plus `wix_banner.bmp` (`493x58`) and `wix_dialog.bmp` (`493x312`).
+  - Added `crates/billet_cli/build.rs` and `anvil/build.rs` to embed native `.ico` icons and `VS_VERSION_INFO` (`0.2.0.98`) directly into `billet.exe` and `anvil.exe`, verified via PE `.rsrc` check in `xtask verify-release`.
+  - Installed FreeDesktop MIME XML (`packaging/linux/mime/billet.xml`) and 256×256 mimetype icons on Linux `.deb`/`.rpm` and removed loose `assets/` PNG/README clutter from all installed packages.
+- **Professional Interactive Installers**:
+  - Upgraded `packaging/windows/billet.wxs` to WiX v5 `WixUI_FeatureTree` with custom install folder browser, selectable features (`Core`, `PATH + BILLET_HOME`, `.blt`/`.bltl` file associations, `Docs & Examples`, `Billet Developer Prompt` Start Menu shortcut), Maintenance/Repair/Uninstall mode, and optional ExitDialog launch checkbox.
+  - Upgraded `packaging/linux/install.sh` with interactive TTY menu, CLI flags (`--prefix`, `--no-path`, `--uninstall`, `--reinstall`, `--run-check`), fail-closed `SHA256SUMS.txt` verification, multi-arch detection, and standalone `billet-uninstall`.
+- **Multi-Architecture Distribution Matrix**: Added native host builds for Windows (`x86_64`, `x86`, `arm64`, `.zip` + `x86_64`/`x86` `.msi`) and static Linux musl (`x86_64`, `x86`, `arm64`, `.tar.gz` + `.deb` + `x86_64` `.rpm`).
+- **Runtime ABI Clarity**: Documented `RT_VERSION = 200` in `lib/runtime/billet_rt.{bltl,blt}` as the runtime ABI version (`v0.2 ABI`).
+
+## [0.2.0.54] - 2026-12-15 (Unstable / Superseded by v0.2.0.98)
 
 > [!WARNING]
 > **Beta / Unverified Pre-Release**: This release contains major security, compiler, `bltL`, and `Anvil` upgrades and has not yet completed independent final audit. For a verified stable release, use `v0.1.5.848`.

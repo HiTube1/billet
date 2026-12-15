@@ -639,7 +639,8 @@ fn collect_blt_files(dir: &Path, out: &mut Vec<PathBuf>) {
     items.sort();
     for p in items {
         if p.is_dir() {
-            if p.join("billet.toml").is_file()
+            if p.join("anvil.spec").is_file()
+                || p.join("billet.toml").is_file()
                 || p.file_name().and_then(|s| s.to_str()) == Some("ffi_demo")
             {
                 continue;

@@ -1,5 +1,6 @@
 lib billet_rt
 
+// Runtime ABI version (200 = v0.2 ABI), distinct from the compiler release version.
 export const RT_VERSION: u32 = 200
 
 extern "C" ("billet_rt.dll", "libbillet_rt.so") {

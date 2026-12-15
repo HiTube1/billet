@@ -6,6 +6,7 @@ mod cov;
 mod ffi_matrix;
 mod fuzz;
 mod stdlib_test;
+mod test_examples;
 mod util;
 mod verify_bin;
 mod verify_release;
@@ -54,6 +55,8 @@ fn main() -> ExitCode {
                 stdlib_test::run_stdlib_test(),
                 anvil_fuzz::run_anvil_fuzz(),
                 ffi_matrix::run_ffi_matrix(),
+                test_examples::run_test_examples(),
+                verify_release::run_verify_release(None),
             ] {
                 if step_rc != ExitCode::SUCCESS {
                     return ExitCode::FAILURE;
@@ -67,6 +70,7 @@ fn main() -> ExitCode {
         Some("stdlib-test") => stdlib_test::run_stdlib_test(),
         Some("anvil-fuzz") => anvil_fuzz::run_anvil_fuzz(),
         Some("ffi-matrix") => ffi_matrix::run_ffi_matrix(),
+        Some("test-examples") => test_examples::run_test_examples(),
         Some("gen-ico") => verify_release::run_gen_ico(),
         Some("verify-release") => {
             let mut dist_dir: Option<&str> = None;

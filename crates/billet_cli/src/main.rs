@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const VERSION: &str = "0.2.0.54";
+const VERSION: &str = "0.2.0.98";
 
 fn host_target() -> Target {
     if cfg!(windows) {

@@ -10,6 +10,7 @@ const TEXT_VADDR: u64 = BASE_VADDR + TEXT_OFFSET;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PT_GNU_STACK: u32 = 0x6474_E551;
 const PT_GNU_RELRO: u32 = 0x6474_E552;
 
@@ -307,8 +308,10 @@ fn link_elf_dynamic(
 
     // Program Headers count:
     // Shared: PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 6
-    // Exec:   PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_INTERP, PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 7
-    let phnum: u16 = if is_shared { 6 } else { 7 };
+    // Exec:   PT_PHDR, PT_INTERP, PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 8
+    // Note: PT_PHDR is required by glibc ld-linux-x86-64.so.2 on PIE dynamic executables so
+    // `_dl_start` can compute `l_addr = AT_PHDR - PT_PHDR.p_vaddr` instead of leaving `l_addr == 0`.
+    let phnum: u16 = if is_shared { 6 } else { 8 };
     let headers_end = 64u64
         .checked_add(
             u64::from(phnum)
@@ -662,6 +665,38 @@ fn link_elf_dynamic(
     check_wx(PF_R | PF_W)?;
 
     let mut ph_idx = 0usize;
+    // PT_PHDR + PT_INTERP must precede PT_LOAD for dynamic ELF64 PIE executables.
+    if !is_shared {
+        let phdr_table_size = u64::from(phnum)
+            .checked_mul(56)
+            .ok_or(LinkError::ImageOverflow)?;
+        write_phdr(
+            &mut image,
+            64 + ph_idx * 56,
+            PT_PHDR,
+            PF_R,
+            64,
+            64,
+            phdr_table_size,
+            phdr_table_size,
+            8,
+        );
+        ph_idx += 1;
+
+        let interp_len = u64::try_from(LINUX_INTERP.len()).map_err(|_| LinkError::ImageOverflow)?;
+        write_phdr(
+            &mut image,
+            64 + ph_idx * 56,
+            PT_INTERP,
+            PF_R,
+            interp_off,
+            interp_off,
+            interp_len,
+            interp_len,
+            1,
+        );
+        ph_idx += 1;
+    }
     // PT_LOAD 0: RO
     write_phdr(
         &mut image,
@@ -701,22 +736,6 @@ fn link_elf_dynamic(
         PAGE_SIZE,
     );
     ph_idx += 1;
-    // PT_INTERP (only for dynamic executables)
-    if !is_shared {
-        let interp_len = u64::try_from(LINUX_INTERP.len()).map_err(|_| LinkError::ImageOverflow)?;
-        write_phdr(
-            &mut image,
-            64 + ph_idx * 56,
-            PT_INTERP,
-            PF_R,
-            interp_off,
-            interp_off,
-            interp_len,
-            interp_len,
-            1,
-        );
-        ph_idx += 1;
-    }
     // PT_DYNAMIC
     write_phdr(
         &mut image,

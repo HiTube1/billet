@@ -348,7 +348,8 @@ mod tests {
             panic!("dynamic elf exec link failed");
         };
         let phnum = read_u16(&exec_bin, 56);
-        assert_eq!(phnum, 7);
+        assert_eq!(phnum, 8);
+        let mut saw_phdr = false;
         let mut saw_interp = false;
         let mut saw_dynamic = false;
         let mut saw_relro = false;
@@ -357,7 +358,9 @@ mod tests {
             let p_type = read_u32(&exec_bin, ph_off);
             let p_flags = read_u32(&exec_bin, ph_off + 4);
             assert_ne!(p_flags & 3, 3, "W^X violated in dynamic ELF");
-            if p_type == 3 {
+            if p_type == 6 {
+                saw_phdr = true;
+            } else if p_type == 3 {
                 saw_interp = true;
             } else if p_type == 2 {
                 saw_dynamic = true;
@@ -365,7 +368,7 @@ mod tests {
                 saw_relro = true;
             }
         }
-        assert!(saw_interp && saw_dynamic && saw_relro);
+        assert!(saw_phdr && saw_interp && saw_dynamic && saw_relro);
 
         let mut so_syms = BTreeMap::new();
         so_syms.insert("add_pair".into(), 0);

@@ -115,20 +115,18 @@ jobs:
             --run-check
 
           test -x "$TMP_T/inst/bin/billet"
-          test -f "$TMP_T/inst/.billet-install"
-          test -L "$FAKE_HOME/.bashrc"
-          HOME="$FAKE_HOME" bash packaging/linux/install.sh --uninstall --prefix "$TMP_T/inst"
-          test ! -d "$TMP_T/inst"
-          test -L "$FAKE_HOME/.bashrc"
-          test "$(stat -c '%a' "$FAKE_HOME/.bashrc.real")" = "600"
-          echo "PASS: install.sh preserved symlink and 0600 mode on ~/.bashrc"
           test -x "$TMP_T/inst/bin/anvil"
           test -x "$TMP_T/inst/bin/billet-uninstall"
+          test -f "$TMP_T/inst/.billet-install"
+          test -L "$FAKE_HOME/.bashrc"
 
-          # 3. Clean uninstall
-          bash packaging/linux/install.sh --uninstall --prefix "$TMP_T/inst"
+          # 3. Clean uninstall + symlink/mode preservation
+          HOME="$FAKE_HOME" bash packaging/linux/install.sh --uninstall --prefix "$TMP_T/inst"
           if [[ -d "$TMP_T/inst" ]]; then
             echo "ERROR: $TMP_T/inst still exists after --uninstall!" >&2
             exit 1
           fi
+          test -L "$FAKE_HOME/.bashrc"
+          test "$(stat -c '%a' "$FAKE_HOME/.bashrc.real")" = "600"
+          echo "PASS: install.sh preserved symlink and 0600 mode on ~/.bashrc"
           echo "PASS: install.sh full lifecycle (fail-closed + install + run-check + uninstall)"

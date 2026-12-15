@@ -2,7 +2,7 @@
   <img src="../assets/anvil-banner.png" alt="Anvil Package Manager" width="760">
 </p>
 
-# `Anvil` — Billet Package Manager (`v0.2.0.54`)
+# `Anvil` — Billet Package Manager (`v0.2.3`)
 
 `Anvil` (standalone `anvil/` workspace crate) is Billet's zero-dependency, supply-chain-hardened project and package manager. It uses Billet's native **`anvil.spec`** manifest, cryptographic **`anvil.seal`** lockfile, and **`out/`** output directory.
 

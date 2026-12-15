@@ -110,8 +110,10 @@ jobs:
           rpmbuild -bb "$HOME/rpmbuild/SPECS/billet.spec"
           find "$HOME/rpmbuild/RPMS" -name '*.rpm' -exec cp {} dist/ \;
 
-          # Verify all .deb permissions, icons, and zero loose assets/ clutter
-          cargo run -p xtask -j 2 -- verify-release --dir dist
+          # Verify all .deb/.rpm FHS rules, icons, architecture matrix, and release truth on real dist/
+          cargo run -p xtask -j 2 -- deb-rpm-fhs-failclosed --dir dist
+          cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir dist
+          cargo run -p xtask -j 2 -- release-truth-final-gate --dir dist
 
           # Algorithm #13: Real install.sh lifecycle test against the built x86_64 archive
           TMP_INST="$(mktemp -d)"
@@ -240,7 +242,9 @@ jobs:
             cargo run -p xtask -j 2 -- verify-release --strict --dir $dir
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          cargo run -p xtask -j 2 -- verify-arch-matrix --dir dist
+          cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run -p xtask -j 2 -- release-truth-final-gate --dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows release artifacts
@@ -306,11 +310,11 @@ jobs:
           ${SUMMARY}
 
           ## Highlights in \`v${VER}\`
-          - **32 Confirmed Security, Compiler, Runtime, Installer & Packaging Fixes (\`#1–#32\`):**
-            - **Anvil Supply Chain & Archives:** Central-Directory-first ZIP extraction with strict EOCD/CD/LFH cross-check, case-insensitive duplicate rejection, TAR `<512`B & empty-ZIP rejection, `archive_sha256` & `source` verification in `anvil.seal`, symlink/reparse checks in `anvil test`, and Billet-identifier-safe `anvil new`.
-            - **Compiler, `bltL`, IR, x86-64 Codegen & Linkers:** True lexical `ScopeStack` in `bltl` `AstCloner` and alias resolver, `use` alias conflict diagnostics, narrow-int `IrOp::Cast` + FFI ABI normalization + `interp.rs` width masking, `u64(lit > i64::MAX)`, unified `top_level_names` collision checks, `T!void` rejection, ELF `.dynsym`/`.hash` dedup + NUL checks, PE `BssRipRel32` support, and Linux `.so` `/proc/self/environ` fallback.
-            - **Runtime, Stdlib & Installers:** Win64 `os.env`/`os.cwd` exact-length & empty-var fixes, `std.fs.read_all` full-read + overflow error, `ENOSPC`/`EIO` propagation in `billet`, `x86_64`-only `billet_rt.dll`, quoted MSI Developer Prompt with `BILLET_HOME`, `install.sh` basename-preserving `--archive` + quoted `$PATH`, RPM `%dir`/`%config(noreplace)` & DEB `DEBIAN/conffiles`.
-          - **51 Automated Verification Algorithms (\`#1–#51\`):** Including 20 new `xtask` gates (`diff-ints`, `sema-matrix`, `bltl-scope`, `link-audit`, `rt-boundary`, `anvil-archive-fuzz`, `anvil-seal-mutate`, `anvil-e2e-names`, `verify-arch-matrix`, `sync-version`, `verify-installers`, `self-check`, `opt-trap-preserve`, `win64-stack-probe`, `bltl-graph-stress`, `manifest-roundtrip`, `repro-determinism`, `examples-gate`, `pkg-fhs-lint`, `release-truth-gate`).
+          - **20 Confirmed Security, Compiler, Runtime, Installer & Verification Fixes (\`#1–#20\`):**
+            - **Anvil Supply Chain & CLI Safety:** Strict SemVer validation on `version` (`validate_version`) + path confinement in `anvil pkg` (`#1`), 1-to-1 synchronization of all 30 Billet keywords between `billet_lexer` and `anvil` (`#8`), EPIPE-safe stdout output in `anvil` and `billet test` (`#12–#13`).
+            - **Compiler, `bltL`, IR & Sandbox:** Default fail-closed host-env isolation in `interp.rs` (`allow_host_env: false`, `#2`), exact raw-byte `sys.io.write_stdout` / `std.io.println` / `std.io.eprintln` (`#4`), transitive `use` alias conflict detection (`E0220`) + strict `.bltl`/`.blt` pairing for `export proc`/`data`/`flag`/`const` + canonical `use` load order (`#5`), natural literal typing in integer casts (`#6`), and `void!E` rejection across all value slots (`E0207`, `#7`).
+            - **x86-64 Runtime & Packaging:** Linux `.so` `/proc/self/cmdline` fallback for `os.args_count`/`os.arg` (`#9`), streaming 4096B `/proc/self/environ` reader (`#10`), exact 4096B boundary handling via Win64 `VirtualAlloc`/`VirtualFree` & Linux 4112B `os.cwd` (`#11`), `install.sh` backslash/angle-bracket prefix rejection + exact `awk -v f=` `SHA256SUMS.txt` matching (`#3`, `#14`), and fail-closed `xtask` packaging/release gates (`#15–#20`).
+          - **101 Automated Verification Algorithms (\`#1–#101\`, 74 `xtask verify-all` gates):** Full coverage across compiler frontend/sema, `bltL` module graph & FFI, 3-way `interp == -O0 == -O2` differential oracle, x86-64 regalloc/Win64 `.pdata`/`_chkstk`/linkers, runtime stdio/buffers/EINTR/EPIPE, Anvil archive/seal security, and multi-format packaging/installers.
 
           ## Multi-Architecture Downloads
           > \`x86_64\` covers **both Intel 64-bit and AMD64**, \`x86\` covers **32-bit Intel/AMD**, and \`arm64\` covers **64-bit ARM**.
@@ -336,7 +340,7 @@ jobs:
             fi
 
             # Mark prior unstable releases as [UNSTABLE / SUPERSEDED]
-            for old_tag in v0.2.1 v0.2.0.98 v0.2.0.54 v0.2.0; do
+            for old_tag in v0.2.2 v0.2.1 v0.2.0.98 v0.2.0.54 v0.2.0; do
               if [[ "$old_tag" != "$TAG" ]] && gh release view "$old_tag" >/dev/null 2>&1; then
                 gh release edit "$old_tag" \
                   --title "[UNSTABLE / SUPERSEDED] Billet ${old_tag}" \

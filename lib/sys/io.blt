@@ -1,11 +1,11 @@
 inc sys.io
 
 export proc write_stdout(msg: byte[]) -> void {
-    io.out(msg)
+    io.write_raw(msg)
 }
 
 export proc write_stderr(msg: byte[]) -> void {
-    io.err(msg)
+    io.err_raw(msg)
 }
 
 export proc read_stdin(buf: mut byte[]) -> u64 {

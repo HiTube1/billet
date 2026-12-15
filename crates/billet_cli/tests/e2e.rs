@@ -119,9 +119,10 @@ fn negative_fail_tests_return_exact_diagnostics() {
     );
 
     for path in paths {
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(raw_bytes) = fs::read(&path) else {
             panic!("failed to read {}", path.display());
         };
+        let text = String::from_utf8_lossy(&raw_bytes);
         let expected_code = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("// expect-error:").map(str::trim))

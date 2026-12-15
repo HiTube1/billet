@@ -464,88 +464,92 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
     }
 
     let deb_sh = Path::new("packaging/linux/deb/build-deb.sh");
-    if let Ok(text) = fs::read_to_string(deb_sh) {
-        for req in [
-            "chmod 0755",
-            "/usr/bin",
-            "/usr/lib/billet",
-            "/etc/ld.so.conf.d/billet.conf",
-            "/usr/share/mime/packages/billet.xml",
-            "text-x-billet.png",
-            "text-x-billet-library.png",
-            "ldconfig",
-            "update-mime-database",
-            "postinst",
-            "postrm",
-        ] {
-            if !text.contains(req) {
-                failures.push(format!(
-                    "build-deb.sh missing required FHS/MIME entry `{req}`"
-                ));
+    match fs::read_to_string(deb_sh) {
+        Ok(text) => {
+            for req in [
+                "chmod 0755",
+                "/usr/bin",
+                "/usr/lib/billet",
+                "/etc/ld.so.conf.d/billet.conf",
+                "/usr/share/mime/packages/billet.xml",
+                "text-x-billet.png",
+                "text-x-billet-library.png",
+                "ldconfig",
+                "update-mime-database",
+                "postinst",
+                "postrm",
+            ] {
+                if !text.contains(req) {
+                    failures.push(format!(
+                        "build-deb.sh missing required FHS/MIME entry `{req}`"
+                    ));
+                }
+            }
+            if text.contains("/usr/lib/billet/assets") {
+                failures.push(
+                    "build-deb.sh must not dump loose assets/ into /usr/lib/billet/assets".into(),
+                );
             }
         }
-        if text.contains("/usr/lib/billet/assets") {
-            failures.push(
-                "build-deb.sh must not dump loose assets/ into /usr/lib/billet/assets".into(),
-            );
-        }
-    } else {
-        failures.push(format!("missing {}", deb_sh.display()));
+        Err(e) => failures.push(format!("missing {}: {e}", deb_sh.display())),
     }
 
     let rpm_spec = Path::new("packaging/linux/rpm/billet.spec");
-    if let Ok(text) = fs::read_to_string(rpm_spec) {
-        for req in [
-            "/usr/lib/billet/lib/runtime/*",
-            "/etc/ld.so.conf.d/billet.conf",
-            "/usr/share/mime/packages/billet.xml",
-            "text-x-billet.png",
-            "text-x-billet-library.png",
-            "ldconfig",
-            "LICENSE-MIT",
-            "LICENSE-APACHE",
-        ] {
-            if !text.contains(req) {
-                failures.push(format!("billet.spec missing required entry `{req}`"));
+    match fs::read_to_string(rpm_spec) {
+        Ok(text) => {
+            for req in [
+                "/usr/lib/billet/lib/runtime/*",
+                "/etc/ld.so.conf.d/billet.conf",
+                "/usr/share/mime/packages/billet.xml",
+                "text-x-billet.png",
+                "text-x-billet-library.png",
+                "ldconfig",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+            ] {
+                if !text.contains(req) {
+                    failures.push(format!("billet.spec missing required entry `{req}`"));
+                }
+            }
+            if text.contains("/usr/lib/billet/assets") {
+                failures.push(
+                    "billet.spec must not dump loose assets/ into /usr/lib/billet/assets".into(),
+                );
             }
         }
-        if text.contains("/usr/lib/billet/assets") {
-            failures
-                .push("billet.spec must not dump loose assets/ into /usr/lib/billet/assets".into());
-        }
-    } else {
-        failures.push(format!("missing {}", rpm_spec.display()));
+        Err(e) => failures.push(format!("missing {}: {e}", rpm_spec.display())),
     }
 
     let wxs = Path::new("packaging/windows/billet.wxs");
-    if let Ok(text) = fs::read_to_string(wxs) {
-        for req in [
-            "billet.exe",
-            "anvil.exe",
-            "BILLET_HOME",
-            "billet.ico",
-            "bltl.ico",
-            "WixUI_FeatureTree",
-            "WixUIBannerBmp",
-            "WixUIDialogBmp",
-            "CoreFeature",
-            "PathEnvFeature",
-            "FileAssocFeature",
-            "DocsExamplesFeature",
-            "StartMenuFeature",
-            "LICENSE-MIT",
-            "LICENSE-APACHE",
-            "Id=\"bltl\"",
-        ] {
-            if !text.contains(req) {
-                failures.push(format!("billet.wxs missing required entry `{req}`"));
+    match fs::read_to_string(wxs) {
+        Ok(text) => {
+            for req in [
+                "billet.exe",
+                "anvil.exe",
+                "BILLET_HOME",
+                "billet.ico",
+                "bltl.ico",
+                "WixUI_FeatureTree",
+                "WixUIBannerBmp",
+                "WixUIDialogBmp",
+                "CoreFeature",
+                "PathEnvFeature",
+                "FileAssocFeature",
+                "DocsExamplesFeature",
+                "StartMenuFeature",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "Id=\"bltl\"",
+            ] {
+                if !text.contains(req) {
+                    failures.push(format!("billet.wxs missing required entry `{req}`"));
+                }
+            }
+            if text.contains("\\assets\\") {
+                failures.push("billet.wxs must not bundle loose assets/ PNG/README clutter".into());
             }
         }
-        if text.contains("\\assets\\") {
-            failures.push("billet.wxs must not bundle loose assets/ PNG/README clutter".into());
-        }
-    } else {
-        failures.push(format!("missing {}", wxs.display()));
+        Err(e) => failures.push(format!("missing {}: {e}", wxs.display())),
     }
 
     // 4. Verify local built Windows binaries have embedded `.rsrc` icons if present.
@@ -554,13 +558,16 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
         for profile in ["release", "debug"] {
             let p = Path::new("target").join(profile).join(bin_name);
             if p.is_file() {
-                if let Ok(bytes) = fs::read(&p) {
-                    if !pe_has_nonempty_rsrc(&bytes) {
-                        failures.push(format!(
-                            "{} missing embedded `.rsrc` resource directory (icon not embedded)",
-                            p.display()
-                        ));
+                match fs::read(&p) {
+                    Ok(bytes) => {
+                        if !pe_has_nonempty_rsrc(&bytes) {
+                            failures.push(format!(
+                                "{} missing embedded `.rsrc` resource directory (icon not embedded)",
+                                p.display()
+                            ));
+                        }
                     }
+                    Err(e) => failures.push(format!("failed to read {}: {e}", p.display())),
                 }
                 break;
             }
@@ -569,28 +576,30 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
 
     // Algorithm #5: MSI ICE57 (no HKCU KeyPath inside perMachine) & DevPrompt PATH guard.
     let wxs_path = Path::new("packaging/windows/billet.wxs");
-    if let Ok(wxs) = fs::read_to_string(wxs_path) {
-        if wxs.contains("Scope=\"perMachine\"") && wxs.contains("Root=\"HKCU\"") {
-            failures.push(
-                "billet.wxs violates MSI ICE57: Root=\"HKCU\" used inside Scope=\"perMachine\""
-                    .into(),
-            );
+    match fs::read_to_string(wxs_path) {
+        Ok(wxs) => {
+            if wxs.contains("Scope=\"perMachine\"") && wxs.contains("Root=\"HKCU\"") {
+                failures.push(
+                    "billet.wxs violates MSI ICE57: Root=\"HKCU\" used inside Scope=\"perMachine\""
+                        .into(),
+                );
+            }
+            if !wxs.contains("set &quot;PATH=[INSTALLFOLDER]bin;%PATH%&quot;")
+                && !wxs.contains("set \"PATH=[INSTALLFOLDER]bin;%PATH%\"")
+            {
+                failures.push(
+                    "billet.wxs DevPrompt must quote `set \"PATH=[INSTALLFOLDER]bin;%PATH%\"` for PathEnvFeature-off installs"
+                        .into(),
+                );
+            }
+            if !wxs.contains("set &quot;BILLET_HOME=[INSTALLFOLDER]&quot;")
+                && !wxs.contains("set \"BILLET_HOME=[INSTALLFOLDER]\"")
+            {
+                failures
+                    .push("billet.wxs DevPrompt must export `BILLET_HOME=[INSTALLFOLDER]`".into());
+            }
         }
-        if !wxs.contains("set &quot;PATH=[INSTALLFOLDER]bin;%PATH%&quot;")
-            && !wxs.contains("set \"PATH=[INSTALLFOLDER]bin;%PATH%\"")
-        {
-            failures.push(
-                "billet.wxs DevPrompt must quote `set \"PATH=[INSTALLFOLDER]bin;%PATH%\"` for PathEnvFeature-off installs"
-                    .into(),
-            );
-        }
-        if !wxs.contains("set &quot;BILLET_HOME=[INSTALLFOLDER]&quot;")
-            && !wxs.contains("set \"BILLET_HOME=[INSTALLFOLDER]\"")
-        {
-            failures.push("billet.wxs DevPrompt must export `BILLET_HOME=[INSTALLFOLDER]`".into());
-        }
-    } else {
-        failures.push(format!("missing {}", wxs_path.display()));
+        Err(e) => failures.push(format!("missing {}: {e}", wxs_path.display())),
     }
 
     // 5. If a dist directory is provided, inspect staged binaries, `.deb` permissions, and archives.
@@ -598,41 +607,56 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
         let dir = Path::new(dir_str);
         if !dir.is_dir() {
             failures.push(format!("dist directory `{dir_str}` does not exist"));
-        } else if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                if name.ends_with(".deb") {
-                    verify_deb_archive(&p, &name, &mut failures);
-                } else if name.ends_with(".exe") {
-                    if let Ok(bytes) = fs::read(&p) {
-                        if !pe_has_nonempty_rsrc(&bytes) {
-                            failures.push(format!(
-                                "{name}: Windows release executable missing embedded `.rsrc` icon"
-                            ));
+        } else {
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if !p.is_file() {
+                            continue;
                         }
-                    }
-                } else if let Ok(bytes) = fs::read(&p) {
-                    if bytes.starts_with(b"\x7FELF") {
-                        if bytes.windows(6).any(|w| w == b"GLIBC_") {
-                            failures.push(format!(
-                                "{name}: Linux release ELF contains forbidden `GLIBC_` dependency (must be musl)"
-                            ));
-                        }
-                        if name.ends_with(".so") {
-                            if let Err(e) = verify_elf64(&bytes, &name) {
-                                failures.push(e);
+                        let name = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        if name.ends_with(".deb") {
+                            verify_deb_archive(&p, &name, &mut failures);
+                        } else if name.ends_with(".rpm") {
+                            verify_rpm_archive(&p, &name, &mut failures);
+                        } else if name.ends_with(".exe") {
+                            match fs::read(&p) {
+                                Ok(bytes) => {
+                                    if !pe_has_nonempty_rsrc(&bytes) {
+                                        failures.push(format!(
+                                            "{name}: Windows release executable missing embedded `.rsrc` icon"
+                                        ));
+                                    }
+                                }
+                                Err(e) => failures.push(format!("failed to read {name}: {e}")),
+                            }
+                        } else {
+                            match fs::read(&p) {
+                                Ok(bytes) => {
+                                    if bytes.starts_with(b"\x7FELF") {
+                                        if bytes.windows(6).any(|w| w == b"GLIBC_") {
+                                            failures.push(format!(
+                                                "{name}: Linux release ELF contains forbidden `GLIBC_` dependency (must be musl)"
+                                            ));
+                                        }
+                                        if name.ends_with(".so") {
+                                            if let Err(e) = verify_elf64(&bytes, &name) {
+                                                failures.push(e);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => failures.push(format!("failed to read {name}: {e}")),
                             }
                         }
                     }
                 }
+                Err(e) => failures.push(format!("cannot read dist directory `{dir_str}`: {e}")),
             }
         }
     }
@@ -650,9 +674,82 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
     }
 }
 
-fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
-    let Ok(out) = Command::new("dpkg-deb").arg("-c").arg(path).output() else {
+fn verify_rpm_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
+    match fs::read(path) {
+        Ok(bytes) => {
+            if bytes.len() < 96 || &bytes[0..4] != b"\xED\xAB\xEE\xDB" {
+                failures.push(format!(
+                    "{name}: invalid RPM lead magic (expected 0xEDABEEDB)"
+                ));
+                return;
+            }
+        }
+        Err(e) => {
+            failures.push(format!("{name}: cannot read RPM archive: {e}"));
+            return;
+        }
+    }
+
+    let out = match Command::new("rpm").args(["-qlpv"]).arg(path).output() {
+        Ok(o) => o,
+        Err(e) => {
+            if cfg!(target_os = "linux") {
+                failures.push(format!("{name}: `rpm` is required on Linux ({e})"));
+            }
+            return;
+        }
+    };
+    if !out.status.success() {
+        failures.push(format!(
+            "{name}: rpm -qlpv failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
         return;
+    }
+
+    let is_x86_64 = name.contains("x86_64");
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut saw_mime = false;
+    let mut saw_icon = false;
+    for line in listing.lines() {
+        if line.contains("/usr/lib/billet/assets") || line.contains("assets/README.md") {
+            failures.push(format!(
+                "{name}: loose assets clutter leaked into RPM: {line}"
+            ));
+        }
+        if !is_x86_64
+            && (line.contains("libbillet_rt.so") || line.contains("/etc/ld.so.conf.d/billet.conf"))
+        {
+            failures.push(format!(
+                "{name}: non-x86_64 .rpm must not ship x86_64 libbillet_rt.so: {line}"
+            ));
+        }
+        if line.contains("billet.toml") {
+            failures.push(format!("{name}: legacy billet.toml found in RPM: {line}"));
+        }
+        if line.contains("/usr/share/mime/packages/billet.xml") {
+            saw_mime = true;
+        }
+        if line.contains("text-x-billet.png") {
+            saw_icon = true;
+        }
+    }
+    if !saw_mime || !saw_icon {
+        failures.push(format!(
+            "{name}: RPM missing FreeDesktop MIME/icons (mime={saw_mime}, icon={saw_icon})"
+        ));
+    }
+}
+
+fn verify_deb_archive(path: &Path, name: &str, failures: &mut Vec<String>) {
+    let out = match Command::new("dpkg-deb").arg("-c").arg(path).output() {
+        Ok(o) => o,
+        Err(e) => {
+            if cfg!(target_os = "linux") {
+                failures.push(format!("{name}: `dpkg-deb` is required on Linux ({e})"));
+            }
+            return;
+        }
     };
     if !out.status.success() {
         failures.push(format!(

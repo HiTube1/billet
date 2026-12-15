@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 REPO="HiTube1/billet"
 if [[ "$(id -u)" -eq 0 ]]; then
     PREFIX="${BILLET_PREFIX:-/usr/local/lib/billet}"
@@ -19,10 +19,10 @@ CHECKSUMS_PATH=""
 
 usage() {
     cat <<'EOF'
-Billet Linux Installer (v0.2.2)
+Billet Linux Installer (v0.2.3)
 
 Usage: install.sh [OPTIONS]
-  --version VER        Release version to install (default: 0.2.2)
+  --version VER        Release version to install (default: 0.2.3)
   --prefix DIR         Installation directory (default: ~/.billet or /usr/local/lib/billet)
   --no-path            Do not modify ~/.bashrc, ~/.zshrc, or ~/.profile
   --reinstall, --force Overwrite existing installation non-interactively
@@ -54,7 +54,7 @@ validate_prefix() {
         exit 2
     fi
     case "$p" in
-        *'`'*|*'$'*|*'"'*|*"'"*|*';'*|*'|'*|*'&'*)
+        *'`'*|*'$'*|*'"'*|*"'"*|*';'*|*'|'*|*'&'*|*'\\'*|*'\'*|*'>'*|*'<'*)
             echo "error: unsafe shell metacharacter in --prefix: $p" >&2
             exit 2
             ;;
@@ -288,9 +288,9 @@ fi
 
 if [[ -f "${TMP_DIR}/SHA256SUMS.txt" ]]; then
     echo "Verifying SHA-256 checksum..."
-    MATCH_LINE="$(grep -F "  ${ARCHIVE_NAME}" "${TMP_DIR}/SHA256SUMS.txt" || grep -F " *${ARCHIVE_NAME}" "${TMP_DIR}/SHA256SUMS.txt" || true)"
+    MATCH_LINE="$(awk -v f="${ARCHIVE_NAME}" '($2 == f || $2 == "*" f) { print; c++ } END { if (c != 1) exit 1 }' "${TMP_DIR}/SHA256SUMS.txt" || true)"
     if [[ -z "$MATCH_LINE" ]]; then
-        echo "error: ${ARCHIVE_NAME} not found in SHA256SUMS.txt" >&2
+        echo "error: exact single entry for ${ARCHIVE_NAME} not found in SHA256SUMS.txt" >&2
         exit 1
     fi
     printf '%s\n' "$MATCH_LINE" > "${TMP_DIR}/expected.sha256"
@@ -392,6 +392,7 @@ UNINST_BODY
 chmod 0755 "${PREFIX}/bin/billet-uninstall"
 
 if [[ "$NO_PATH" -eq 0 ]]; then
+    validate_prefix "$PREFIX"
     remove_path_block
     PATH_BLOCK="$(printf '# >>> billet PATH >>>\nexport BILLET_HOME="%s"\nexport PATH="%s/bin:${PATH}"\n# <<< billet PATH <<<' "${PREFIX}" "${PREFIX}")"
     for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do

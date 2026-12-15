@@ -28,8 +28,8 @@
 </p>
 
 > [!TIP]
-> **Latest Verified Stable Release: [`v0.2.2`](https://github.com/HiTube1/billet/releases/tag/v0.2.2)**
-> Audited cleanroom release fixing all 32 findings from `v0.2.1` and verified by 51 automated `xtask` gates (`cargo xtask verify-all`). Earlier pre-releases `v0.2.0.98` and `v0.2.1` are marked **`[UNSTABLE]`** and superseded by `v0.2.2`.
+> **Latest Verified Stable Release: [`v0.2.3`](https://github.com/HiTube1/billet/releases/tag/v0.2.3)**
+> Audited cleanroom release fixing all 20 confirmed bugs from `v0.2.2` and verified by 101 automated `xtask` verification algorithms (`cargo xtask verify-all`). Earlier pre-releases `v0.2.0.98` and `v0.2.1` are marked **`[UNSTABLE]`** and superseded by `v0.2.3`.
 
 **Billet** is a cleanroom, zero-dependency, memory-safe x86-64 systems programming language built entirely in `#![forbid(unsafe_code)]` Rust (`std`-only, zero `crates.io` dependencies). It compiles directly to native Windows PE32+ (`.exe`, `.dll`) and Linux ELF64 (static/dynamic executables and `.so` shared libraries) without LLVM, GCC, or external linkers.
 

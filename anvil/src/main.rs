@@ -22,6 +22,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("BILLET_VERSION");
 
+fn write_stdout_safe(text: &str) {
+    use std::io;
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("anvil: stdout write error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn unique_nonce() -> u128 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -465,7 +477,10 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
         return Err(format!("directory `{name}` already exists"));
     }
     scaffold_project(&dir, &name, kind)?;
-    println!("[anvil] created {} project `{name}`", kind.as_str());
+    write_stdout_safe(&format!(
+        "[anvil] created {} project `{name}`\n",
+        kind.as_str()
+    ));
     Ok(())
 }
 
@@ -497,7 +512,10 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         .unwrap_or("billet_pkg")
         .to_owned();
     scaffold_project(&cwd, &name, kind)?;
-    println!("[anvil] initialized {} project `{name}`", kind.as_str());
+    write_stdout_safe(&format!(
+        "[anvil] initialized {} project `{name}`\n",
+        kind.as_str()
+    ));
     Ok(())
 }
 
@@ -676,7 +694,9 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     manifest.dependencies.insert(dep_name.clone(), dep_spec);
     write_atomic_file(&root.join("anvil.spec"), manifest.render().as_bytes())?;
     let _ = write_seal(&root, &manifest)?;
-    println!("[anvil] added and sealed dependency `{dep_name}`");
+    write_stdout_safe(&format!(
+        "[anvil] added and sealed dependency `{dep_name}`\n"
+    ));
     Ok(())
 }
 
@@ -834,12 +854,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let out = build_project(&root, &manifest, release, target.as_deref())?;
     let ms = t0.elapsed().as_millis();
-    println!(
-        "[anvil] built {} `{}` -> {} ({ms}ms)",
+    write_stdout_safe(&format!(
+        "[anvil] built {} `{}` -> {} ({ms}ms)\n",
         manifest.kind.as_str(),
         manifest.name,
         out.display()
-    );
+    ));
     Ok(())
 }
 
@@ -903,7 +923,7 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
     let inc_dirs = collect_include_dirs(&root, &manifest)?;
     let tests_dir = root.join("tests");
     if !tests_dir.is_dir() {
-        println!("[anvil] PASS 0/0 (0ms)");
+        write_stdout_safe("[anvil] PASS 0/0 (0ms)\n");
         return Ok(());
     }
     if is_symlink_or_reparse(&tests_dir) {
@@ -954,7 +974,7 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to run billet: {e}"))?;
         if !build_st.success() {
             let ms = t0.elapsed().as_millis();
-            println!("[anvil] FAIL {passed}/{total} ({ms}ms)");
+            write_stdout_safe(&format!("[anvil] FAIL {passed}/{total} ({ms}ms)\n"));
             return Err(format!("test `{stem}` failed to compile"));
         }
         let run_st = Command::new(&out_bin)
@@ -962,13 +982,13 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to execute test `{stem}`: {e}"))?;
         if !run_st.success() {
             let ms = t0.elapsed().as_millis();
-            println!("[anvil] FAIL {passed}/{total} ({ms}ms)");
+            write_stdout_safe(&format!("[anvil] FAIL {passed}/{total} ({ms}ms)\n"));
             return Err(format!("test `{stem}` failed with {run_st}"));
         }
         passed += 1;
     }
     let ms = t0.elapsed().as_millis();
-    println!("[anvil] PASS {passed}/{total} ({ms}ms)");
+    write_stdout_safe(&format!("[anvil] PASS {passed}/{total} ({ms}ms)\n"));
     Ok(())
 }
 
@@ -990,10 +1010,16 @@ fn cmd_pkg(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let dest = out_path.unwrap_or_else(|| {
-        root.join("out")
-            .join(format!("{}-{}.zip", manifest.name, manifest.version))
-    });
+    let dest = match out_path {
+        Some(p) => p,
+        None => {
+            let out_dir = root.join("out");
+            fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+            let pkg_file = format!("{}-{}.zip", manifest.name, manifest.version);
+            confine_under_root(&out_dir, Path::new(&pkg_file))?
+        }
+    };
     let mut files = BTreeMap::new();
     collect_files_rec(&root, &root, &mut files, false)?;
     let archive_bytes = if dest.extension().and_then(|e| e.to_str()) == Some("tar") {
@@ -1003,11 +1029,11 @@ fn cmd_pkg(args: &[String]) -> Result<(), String> {
     };
     let digest = sha256_hex(&archive_bytes);
     write_atomic_file(&dest, &archive_bytes)?;
-    println!(
-        "[anvil] packaged {} files -> {} (sha256: {digest})",
+    write_stdout_safe(&format!(
+        "[anvil] packaged {} files -> {} (sha256: {digest})\n",
         files.len(),
         dest.display()
-    );
+    ));
     Ok(())
 }
 
@@ -1021,7 +1047,9 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
     let root = find_project_root()?;
     let manifest = load_manifest(&root)?;
     let count = write_seal(&root, &manifest)?;
-    println!("[anvil] sealed {count} dependencies into anvil.seal");
+    write_stdout_safe(&format!(
+        "[anvil] sealed {count} dependencies into anvil.seal\n"
+    ));
     Ok(())
 }
 
@@ -1035,10 +1063,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let root = find_project_root()?;
     let manifest = load_manifest(&root)?;
     verify_seal_strict(&root, &manifest)?;
-    println!(
-        "[anvil] verified {} dependencies in anvil.seal",
+    write_stdout_safe(&format!(
+        "[anvil] verified {} dependencies in anvil.seal\n",
         manifest.dependencies.len()
-    );
+    ));
     Ok(())
 }
 
@@ -1058,39 +1086,29 @@ fn cmd_clean(args: &[String]) -> Result<(), String> {
         fs::remove_dir_all(&out_dir)
             .map_err(|e| format!("failed to remove `{}`: {e}", out_dir.display()))?;
     }
-    println!("[anvil] cleaned out/");
+    write_stdout_safe("[anvil] cleaned out/\n");
     Ok(())
 }
 
 fn print_help() {
-    println!("Anvil {VERSION} — Billet Package & Project Manager");
-    println!();
-    println!("USAGE:");
-    println!("    anvil <command> [options]");
-    println!();
-    println!("COMMANDS:");
-    println!("    new <name> [--kind app|bltl|dylib]               Create a new Billet project");
-    println!(
-        "    init [--kind app|bltl|dylib]                     Initialize project in current dir"
-    );
-    println!(
-        "    build [--release] [--target win64|linux-x64]     Verify anvil.seal and build to out/"
-    );
-    println!("    run [--release] [-- <args...>]                   Build and run an `app` project");
-    println!(
-        "    test                                             Verify anvil.seal and run tests/"
-    );
-    println!(
-        "    add <path|archive.zip> [--name id] [--sha256 h]  Stage, verify, and seal dependency"
-    );
-    println!("    seal                                             Regenerate anvil.seal");
-    println!("    verify                                           Strictly verify anvil.seal");
-    println!(
-        "    pkg [-o <archive.zip|.tar>]                      Package project deterministically"
-    );
-    println!("    clean                                            Remove out/ safely");
-    println!("    --version                                        Print version");
-    println!("    --help                                           Print this help");
+    write_stdout_safe(&format!(
+        "Anvil {VERSION} — Billet Package & Project Manager\n\n\
+USAGE:\n\
+    anvil <command> [options]\n\n\
+COMMANDS:\n\
+    new <name> [--kind app|bltl|dylib]               Create a new Billet project\n\
+    init [--kind app|bltl|dylib]                     Initialize project in current dir\n\
+    build [--release] [--target win64|linux-x64]     Verify anvil.seal and build to out/\n\
+    run [--release] [-- <args...>]                   Build and run an `app` project\n\
+    test                                             Verify anvil.seal and run tests/\n\
+    add <path|archive.zip> [--name id] [--sha256 h]  Stage, verify, and seal dependency\n\
+    seal                                             Regenerate anvil.seal\n\
+    verify                                           Strictly verify anvil.seal\n\
+    pkg [-o <archive.zip|.tar>]                      Package project deterministically\n\
+    clean                                            Remove out/ safely\n\
+    --version                                        Print version\n\
+    --help                                           Print this help\n"
+    ));
 }
 
 fn main() -> ExitCode {
@@ -1102,7 +1120,7 @@ fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or(&[]);
     let res = match cmd {
         "-V" | "--version" | "version" => {
-            println!("anvil {VERSION}");
+            write_stdout_safe(&format!("anvil {VERSION}\n"));
             Ok(())
         }
         "-h" | "--help" | "help" => {

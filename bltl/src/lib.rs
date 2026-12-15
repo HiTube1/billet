@@ -161,7 +161,7 @@ impl ModuleLoader {
         interner: &mut StringInterner,
         diags: &mut DiagBag,
     ) {
-        let root_uses: Vec<(Vec<SymId>, Span)> = root_ast
+        let mut root_uses: Vec<(Vec<SymId>, Span)> = root_ast
             .incs
             .iter()
             .filter(|inc| inc.is_use)
@@ -171,6 +171,9 @@ impl ModuleLoader {
         if root_uses.is_empty() {
             return;
         }
+
+        // Canonicalize `use` load order so binary output is independent of `use` declaration order.
+        root_uses.sort_by_key(|a| join_syms(&a.0, interner));
 
         for (path_syms, span) in &root_uses {
             let full_path = join_syms(path_syms, interner);
@@ -270,6 +273,7 @@ impl ModuleLoader {
                 &self.loaded,
                 &mut merged_sys_incs,
                 interner,
+                diags,
             );
         }
     }
@@ -418,23 +422,34 @@ impl ModuleLoader {
             }
         }
 
-        // Load companion `.blt` if `.bltl` declares any non-extern procedures without bodies
+        // Load companion `.blt` if `.bltl` declares any non-extern procedures without bodies,
+        // or if a companion `.blt` file exists on disk for a non-extern library (to enforce strict
+        // `.bltl`/`.blt` pairing for `data`, `flag`, `const`, and `export proc` declarations).
+        // Pure `extern "C"` `.bltl` headers (e.g., `billet_rt.bltl`) bind dynamically to a DLL/SO
+        // and must NOT inline a sibling `.blt` implementation source.
         let needs_impl = bltl_ast.procs.iter().any(|p| p.body.is_none());
+        let is_pure_extern = !needs_impl && !bltl_ast.externs.is_empty();
+        let companion_blt = if is_pure_extern {
+            None
+        } else {
+            find_companion_blt(&bltl_path, &allowed_root)
+        };
         let mut combined_ast = bltl_ast;
 
-        if needs_impl {
-            let Some(blt_path) = find_companion_blt(&bltl_path, &allowed_root) else {
-                diags.push(Diagnostic::error(
-                    "E0222",
-                    use_span,
-                    format!(
-                        "missing implementation `.blt` file for library `{full_path}` (expected companion to `{}`)",
-                        bltl_path.display()
-                    ),
-                ));
-                self.state.insert(full_path.to_owned(), VisitState::Visited);
-                return;
-            };
+        if needs_impl && companion_blt.is_none() {
+            diags.push(Diagnostic::error(
+                "E0222",
+                use_span,
+                format!(
+                    "missing implementation `.blt` file for library `{full_path}` (expected companion to `{}`)",
+                    bltl_path.display()
+                ),
+            ));
+            self.state.insert(full_path.to_owned(), VisitState::Visited);
+            return;
+        }
+
+        if let Some(blt_path) = companion_blt {
             let blt_bytes = match read_source_capped(&blt_path) {
                 Ok(b) => b,
                 Err(e) => {
@@ -475,13 +490,14 @@ impl ModuleLoader {
             combine_bltl_and_blt(&mut combined_ast, &blt_ast);
         }
 
-        // Recursively load transitive `use` dependencies
-        let dep_uses: Vec<(Vec<SymId>, Span)> = combined_ast
+        // Recursively load transitive `use` dependencies in canonical lexicographical order
+        let mut dep_uses: Vec<(Vec<SymId>, Span)> = combined_ast
             .incs
             .iter()
             .filter(|inc| inc.is_use)
             .map(|inc| (inc.path.clone(), inc.span))
             .collect();
+        dep_uses.sort_by_key(|a| join_syms(&a.0, interner));
         for (path_syms, span) in dep_uses {
             let dep_full = join_syms(&path_syms, interner);
             self.load_module(&dep_full, span, sm, interner, diags);
@@ -812,6 +828,116 @@ fn verify_bltl_pairing(
             ));
         }
     }
+
+    for impl_proc in &blt.procs {
+        if !impl_proc.is_export {
+            continue;
+        }
+        if !bltl.procs.iter().any(|d| d.name == impl_proc.name) {
+            let name_str = interner.resolve(impl_proc.name);
+            diags.push(Diagnostic::error(
+                "E0222",
+                impl_proc.span,
+                format!(
+                    "exported procedure `{name_str}` in `{full_path}.blt` is missing from `{full_path}.bltl`"
+                ),
+            ));
+        }
+    }
+
+    for decl in &bltl.datas {
+        let Some(impl_data) = blt.datas.iter().find(|d| d.name == decl.name) else {
+            continue;
+        };
+        let name_str = interner.resolve(decl.name);
+        if decl.fields.len() != impl_data.fields.len() {
+            diags.push(Diagnostic::error(
+                "E0222",
+                impl_data.span,
+                format!(
+                    "field count mismatch for data `{name_str}`: `.bltl` declares {}, `.blt` defines {}",
+                    decl.fields.len(),
+                    impl_data.fields.len()
+                ),
+            ));
+            continue;
+        }
+        for (idx, (df, imf)) in decl.fields.iter().zip(impl_data.fields.iter()).enumerate() {
+            if df.name != imf.name {
+                diags.push(Diagnostic::error(
+                    "E0222",
+                    imf.span,
+                    format!(
+                        "field #{} name mismatch for data `{name_str}` between `.bltl` (`{}`) and `.blt` (`{}`)",
+                        idx + 1,
+                        interner.resolve(df.name),
+                        interner.resolve(imf.name)
+                    ),
+                ));
+            } else if !types_structurally_equal(bltl, df.ty, blt, imf.ty, interner, 0) {
+                diags.push(Diagnostic::error(
+                    "E0222",
+                    imf.span,
+                    format!(
+                        "field `{}` type mismatch for data `{name_str}` between `.bltl` and `.blt`",
+                        interner.resolve(df.name)
+                    ),
+                ));
+            }
+        }
+    }
+
+    for decl in &bltl.flags {
+        let Some(impl_flag) = blt.flags.iter().find(|f| f.name == decl.name) else {
+            continue;
+        };
+        let name_str = interner.resolve(decl.name);
+        if decl.variants.len() != impl_flag.variants.len() {
+            diags.push(Diagnostic::error(
+                "E0222",
+                impl_flag.span,
+                format!(
+                    "variant count mismatch for flag `{name_str}`: `.bltl` declares {}, `.blt` defines {}",
+                    decl.variants.len(),
+                    impl_flag.variants.len()
+                ),
+            ));
+            continue;
+        }
+        for (idx, (dv, iv)) in decl
+            .variants
+            .iter()
+            .zip(impl_flag.variants.iter())
+            .enumerate()
+        {
+            if dv.name != iv.name {
+                diags.push(Diagnostic::error(
+                    "E0222",
+                    iv.span,
+                    format!(
+                        "variant #{} mismatch for flag `{name_str}` between `.bltl` (`{}`) and `.blt` (`{}`)",
+                        idx + 1,
+                        interner.resolve(dv.name),
+                        interner.resolve(iv.name)
+                    ),
+                ));
+            }
+        }
+    }
+
+    for decl in &bltl.consts {
+        let Some(impl_const) = blt.consts.iter().find(|c| c.name == decl.name) else {
+            continue;
+        };
+        if !types_structurally_equal(bltl, decl.ty, blt, impl_const.ty, interner, 0) {
+            let name_str = interner.resolve(decl.name);
+            diags.push(Diagnostic::error(
+                "E0222",
+                impl_const.span,
+                format!("type mismatch for const `{name_str}` between `.bltl` and `.blt`"),
+            ));
+        }
+    }
 }
 
 /// Copies bodies and private declarations from `.blt` into the parsed `.bltl` AST.
@@ -884,6 +1010,7 @@ fn merge_dep_into_root(
     loaded: &BTreeMap<String, LoadedModInfo>,
     merged_sys_incs: &mut BTreeSet<String>,
     interner: &mut StringInterner,
+    diags: &mut DiagBag,
 ) {
     // 1. Propagate `inc sys.*` needed by the dependency
     for inc in &dep.incs {
@@ -931,10 +1058,26 @@ fn merge_dep_into_root(
     // Resolve transitive `use` type names & module-local aliases strictly scoped to `dep`
     // (never leaked into `root.mod_aliases`!).
     let mut dep_mod_aliases: HashMap<SymId, HashMap<SymId, SymId>> = HashMap::new();
+    let mut dep_alias_owners: BTreeMap<SymId, String> = BTreeMap::new();
     for inc in &dep.incs {
         if inc.is_use {
             let full = join_syms(&inc.path, interner);
             if let Some(info) = loaded.get(&full) {
+                if let Some(prev_path) = dep_alias_owners.get(&info.alias) {
+                    if prev_path != &full {
+                        diags.push(Diagnostic::error(
+                            "E0220",
+                            inc.span,
+                            format!(
+                                "conflicting `use` alias `{}` in dependency `{prefix}`: imported from both `{prev_path}` and `{full}`",
+                                interner.resolve(info.alias)
+                            ),
+                        ));
+                        continue;
+                    }
+                } else {
+                    dep_alias_owners.insert(info.alias, full.clone());
+                }
                 for &(short, mangled) in &info.exported_types {
                     type_map.entry(short).or_insert(mangled);
                 }
@@ -1869,5 +2012,72 @@ fn rewrite_expr_aliases(
         | Expr::Ident(_)
         | Expr::SizeOf(_)
         | Expr::AlignOf(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn v023_bug5_rejects_conflicting_dep_aliases() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("billet_bltl_bug5_{}_{}", std::process::id(), nonce));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).expect("mkdir a");
+        std::fs::create_dir_all(root.join("b")).expect("mkdir b");
+
+        std::fs::write(
+            root.join("a/util.bltl"),
+            "lib a.util\nexport proc f() -> i64\n",
+        )
+        .expect("write a/util.bltl");
+        std::fs::write(
+            root.join("a/util.blt"),
+            "lib a.util\nexport proc f() -> i64 {\n    ret 1\n}\n",
+        )
+        .expect("write a/util.blt");
+        std::fs::write(
+            root.join("b/util.bltl"),
+            "lib b.util\nexport proc g() -> i64\n",
+        )
+        .expect("write b/util.bltl");
+        std::fs::write(
+            root.join("b/util.blt"),
+            "lib b.util\nexport proc g() -> i64 {\n    ret 2\n}\n",
+        )
+        .expect("write b/util.blt");
+        std::fs::write(root.join("mid.bltl"), "lib mid\nexport proc h() -> i64\n")
+            .expect("write mid.bltl");
+        std::fs::write(
+            root.join("mid.blt"),
+            "lib mid\nuse a.util\nuse b.util\nexport proc h() -> i64 {\n    ret util.f() + util.g()\n}\n",
+        )
+        .expect("write mid.blt");
+
+        let main_src = "use mid\nproc main() -> i64 {\n    ret mid.h()\n}\n";
+        let mut sm = SourceMap::new();
+        let fid = sm
+            .add_file("main.blt".to_owned(), main_src.as_bytes().to_vec())
+            .expect("add_file");
+        let mut interner = StringInterner::new();
+        let mut diags = DiagBag::new();
+        let tokens = lex(fid, main_src.as_bytes(), &mut interner, &mut diags);
+        let mut main_ast = parse(&tokens, &interner, &mut diags);
+        assert!(!diags.has_errors(), "main parse ok");
+
+        let mut loader = ModuleLoader::new(None, std::slice::from_ref(&root));
+        loader.resolve_and_merge(&mut main_ast, &mut sm, &mut interner, &mut diags);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            diags.has_errors(),
+            "conflicting `use a.util` + `use b.util` inside dependency `mid` must fail"
+        );
+        assert!(diags.items().iter().any(|d| d.code == "E0220"));
     }
 }

@@ -52,6 +52,14 @@ pub fn run_verify_arch_matrix(dist_dir: Option<&str>) -> ExitCode {
                             .to_owned();
                         if name.ends_with(".zip") && name.contains("windows-") {
                             verify_windows_zip_arch(&p, &name, &mut failures);
+                        } else if name.ends_with(".msi") {
+                            verify_msi_arch(&p, &name, &mut failures);
+                        } else if name.ends_with(".tar.gz") && name.contains("linux-") {
+                            verify_linux_tar_arch(&p, &name, &mut failures);
+                        } else if name.ends_with(".deb") {
+                            verify_linux_deb_arch(&p, &name, &mut failures);
+                        } else if name.ends_with(".rpm") {
+                            verify_linux_rpm_arch(&p, &name, &mut failures);
                         }
                     }
                 }
@@ -176,6 +184,229 @@ fn read_pe_machine(bytes: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([m[0], m[1]]))
 }
 
+fn read_elf_machine(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 20 || &bytes[0..4] != b"\x7FELF" {
+        return None;
+    }
+    Some(u16::from_le_bytes([bytes[18], bytes[19]]))
+}
+
+fn verify_msi_arch(msi_path: &Path, name: &str, failures: &mut Vec<String>) {
+    match fs::read(msi_path) {
+        Ok(bytes) => {
+            if bytes.len() < 512 || &bytes[0..8] != b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1" {
+                failures.push(format!("{name}: invalid MSI OLE2 compound header"));
+            }
+            if !name.contains("x64") && !name.contains("x86_64") && !name.contains("x86") {
+                failures.push(format!(
+                    "{name}: MSI filename missing architecture tag (x64/x86)"
+                ));
+            }
+        }
+        Err(e) => failures.push(format!("{name}: cannot read MSI: {e}")),
+    }
+}
+
+fn verify_extracted_linux_tree(
+    root: &Path,
+    name: &str,
+    want_em: u16,
+    is_x86_64: bool,
+    is_musl: bool,
+    failures: &mut Vec<String>,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut saw_rt_so = false;
+    let mut saw_bin = false;
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                failures.push(format!(
+                    "{name}: cannot read extracted dir {}: {e}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if ep.is_dir() {
+                let dname = ep.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                if dname == "assets" {
+                    failures.push(format!(
+                        "{name}: forbidden `assets/` directory leaked into archive"
+                    ));
+                }
+                stack.push(ep);
+                continue;
+            }
+            let fname = ep.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if fname == "libbillet_rt.so" {
+                saw_rt_so = true;
+                if !is_x86_64 {
+                    failures.push(format!(
+                        "{name}: forbidden x86_64 libbillet_rt.so in non-x86_64 archive"
+                    ));
+                }
+            }
+            if fname == "billet" || fname == "anvil" || fname.ends_with(".so") {
+                if fname == "billet" || fname == "anvil" {
+                    saw_bin = true;
+                }
+                match fs::read(&ep) {
+                    Ok(bytes) => {
+                        if let Some(em) = read_elf_machine(&bytes) {
+                            if em != want_em {
+                                failures.push(format!(
+                                    "{name}: {fname} ELF e_machine={em}, expected {want_em}"
+                                ));
+                            }
+                            if is_musl && bytes.windows(6).any(|w| w == b"GLIBC_") {
+                                failures.push(format!(
+                                    "{name}: {fname} musl binary contains forbidden `GLIBC_` symbol"
+                                ));
+                            }
+                        } else {
+                            failures.push(format!("{name}: {fname} is not a valid ELF binary"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{name}: failed to read {fname}: {e}")),
+                }
+            }
+        }
+    }
+    if !saw_bin {
+        failures.push(format!("{name}: missing billet/anvil binary in archive"));
+    }
+    if is_x86_64 && !saw_rt_so {
+        failures.push(format!(
+            "{name}: missing libbillet_rt.so in x86_64 Linux archive"
+        ));
+    }
+}
+
+fn verify_linux_tar_arch(tar_path: &Path, name: &str, failures: &mut Vec<String>) {
+    let want_em: u16 = if name.contains("x86_64") {
+        62
+    } else if name.contains("arm64") || name.contains("aarch64") {
+        183
+    } else if name.contains("x86") || name.contains("i386") || name.contains("i686") {
+        3
+    } else {
+        failures.push(format!("{name}: unknown Linux tar.gz architecture"));
+        return;
+    };
+    let tmp = match create_private_temp_dir("billet_arch_tar") {
+        Ok(d) => d,
+        Err(e) => {
+            failures.push(format!("{name}: {e}"));
+            return;
+        }
+    };
+    let ok = Command::new("tar")
+        .args([
+            "-xzf",
+            &tar_path.to_string_lossy(),
+            "-C",
+            &tmp.to_string_lossy(),
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        failures.push(format!(
+            "{name}: failed to extract tar.gz for arch verification"
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    verify_extracted_linux_tree(
+        &tmp,
+        name,
+        want_em,
+        want_em == 62,
+        name.contains("musl"),
+        failures,
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_linux_deb_arch(deb_path: &Path, name: &str, failures: &mut Vec<String>) {
+    let want_em: u16 = if name.contains("amd64") {
+        62
+    } else if name.contains("arm64") {
+        183
+    } else if name.contains("i386") {
+        3
+    } else {
+        failures.push(format!("{name}: unknown .deb architecture"));
+        return;
+    };
+    let tmp = match create_private_temp_dir("billet_arch_deb") {
+        Ok(d) => d,
+        Err(e) => {
+            failures.push(format!("{name}: {e}"));
+            return;
+        }
+    };
+    match Command::new("dpkg-deb")
+        .arg("-x")
+        .arg(deb_path)
+        .arg(&tmp)
+        .status()
+    {
+        Ok(st) if st.success() => {
+            verify_extracted_linux_tree(&tmp, name, want_em, want_em == 62, true, failures);
+        }
+        Ok(st) => failures.push(format!("{name}: dpkg-deb -x failed with {st}")),
+        Err(e) => {
+            if cfg!(target_os = "linux") {
+                failures.push(format!("{name}: dpkg-deb required on Linux: {e}"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_linux_rpm_arch(rpm_path: &Path, name: &str, failures: &mut Vec<String>) {
+    match fs::read(rpm_path) {
+        Ok(bytes) => {
+            if bytes.len() < 96 || &bytes[0..4] != b"\xED\xAB\xEE\xDB" {
+                failures.push(format!("{name}: invalid RPM magic header"));
+                return;
+            }
+        }
+        Err(e) => {
+            failures.push(format!("{name}: cannot read RPM: {e}"));
+            return;
+        }
+    }
+    let is_x86_64 = name.contains("x86_64");
+    match Command::new("rpm").args(["-qlp"]).arg(rpm_path).output() {
+        Ok(out) if out.status.success() => {
+            let listing = String::from_utf8_lossy(&out.stdout);
+            if listing.contains("/usr/lib/billet/assets") {
+                failures.push(format!("{name}: forbidden assets/ leaked into RPM"));
+            }
+            if !is_x86_64 && listing.contains("libbillet_rt.so") {
+                failures.push(format!("{name}: non-x86_64 RPM ships libbillet_rt.so"));
+            }
+            if is_x86_64 && !listing.contains("libbillet_rt.so") {
+                failures.push(format!("{name}: x86_64 RPM missing libbillet_rt.so"));
+            }
+        }
+        Ok(out) => failures.push(format!(
+            "{name}: rpm -qlp failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(e) => {
+            if cfg!(target_os = "linux") {
+                failures.push(format!("{name}: rpm required on Linux: {e}"));
+            }
+        }
+    }
+}
+
 /// Algorithm #41: `sync-version` — Single Source of Truth from `VERSION` across all templates.
 pub fn run_sync_version(check_only: bool) -> ExitCode {
     let ver = match fs::read_to_string("VERSION") {
@@ -229,11 +460,46 @@ pub fn run_sync_version(check_only: bool) -> ExitCode {
         &mut updated,
         &mut failures,
     );
+    // 5. docs/ANVIL.md & docs/bltL.md
+    sync_line_prefix(
+        "docs/ANVIL.md",
+        "# `Anvil` — Billet Package Manager (`v",
+        &format!("# `Anvil` — Billet Package Manager (`v{ver}`)"),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
+    sync_line_prefix(
+        "docs/bltL.md",
+        "# `bltL` — Billet Library Interface Specification (`v",
+        &format!("# `bltL` — Billet Library Interface Specification (`v{ver}`)"),
+        check_only,
+        &mut updated,
+        &mut failures,
+    );
 
-    // 5. Verify packaging/windows/billet.wxs and packaging/linux/install.sh do not hardcode stale 0.2.0/0.2.1
+    // 6. Verify packaging/windows/billet.wxs and packaging/linux/install.sh match VERSION and have no stale versions
+    let msi_ver = ver.split('.').take(3).collect::<Vec<_>>().join(".");
     for p in ["packaging/windows/billet.wxs", "packaging/linux/install.sh"] {
-        if let Err(e) = fs::read_to_string(p) {
-            failures.push(format!("cannot read {p}: {e}"));
+        match fs::read_to_string(p) {
+            Ok(text) => {
+                if p.ends_with(".wxs") {
+                    if !text.contains(&format!("Version=\"{msi_ver}")) {
+                        failures.push(format!("{p}: missing `Version=\"{msi_ver}...\"`"));
+                    }
+                    if !text.contains(&format!("title Billet {ver}")) {
+                        failures.push(format!("{p}: missing `title Billet {ver}`"));
+                    }
+                } else if !text.contains(&format!("VERSION=\"{ver}\"")) {
+                    failures.push(format!("{p}: missing `VERSION=\"{ver}\"`"));
+                }
+                for stale in ["0.2.0", "0.2.1", "0.2.2"] {
+                    if ver != stale && text.contains(stale) {
+                        failures.push(format!("{p}: contains stale hardcoded version `{stale}`"));
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("cannot read {p}: {e}")),
         }
     }
 
@@ -372,19 +638,29 @@ pub fn run_verify_installers() -> ExitCode {
         Err(e) => failures.push(format!("cannot read packaging/linux/install.sh: {e}")),
     }
 
-    // 3. Check .github/workflows/ci.yml install.sh lifecycle order (Bug #23)
+    // 3. Check .github/workflows/ci.yml install.sh lifecycle order (Bug #23 / Bug #17)
     match fs::read_to_string(".github/workflows/ci.yml") {
         Ok(ci) => {
-            if let (Some(u_pos), Some(c_pos)) = (
-                ci.find("--uninstall --yes"),
+            match (
+                ci.find("--uninstall --prefix \"$TMP_T/inst\""),
                 ci.find("test -x \"$TMP_T/inst/bin/anvil\""),
             ) {
-                if c_pos > u_pos {
-                    failures.push(
-                        "ci.yml: `test -x .../anvil` runs AFTER `--uninstall` (Bug #23 regression)"
-                            .into(),
-                    );
+                (Some(u_pos), Some(c_pos)) => {
+                    if c_pos > u_pos {
+                        failures.push(
+                            "ci.yml: `test -x .../anvil` runs AFTER `--uninstall` (Bug #23 regression)"
+                                .into(),
+                        );
+                    }
                 }
+                (None, _) => failures.push(
+                    "ci.yml: missing `--uninstall --prefix` step in install.sh lifecycle test"
+                        .into(),
+                ),
+                (_, None) => failures.push(
+                    "ci.yml: missing `test -x \"$TMP_T/inst/bin/anvil\"` check in install.sh lifecycle test"
+                        .into(),
+                ),
             }
         }
         Err(e) => failures.push(format!("cannot read .github/workflows/ci.yml: {e}")),
@@ -428,6 +704,19 @@ pub fn run_self_check() -> ExitCode {
                             if fname != "util.rs" && trimmed.contains(needle) {
                                 failures.push(format!(
                                     "xtask/src/{fname}:{line_no}: forbidden direct temp_dir join (use create_private_temp_dir)"
+                                ));
+                            }
+                            // Forbid fail-open `if let Ok(` around critical reads/commands in audit/packaging/release gates
+                            if (fname == "audit.rs"
+                                || fname == "verify_packaging.rs"
+                                || fname == "verify_release.rs")
+                                && (trimmed.contains("if let Ok(")
+                                    && (trimmed.contains("fs::read")
+                                        || trimmed.contains("Command::new")
+                                        || trimmed.contains("ensure_workspace_bin")))
+                            {
+                                failures.push(format!(
+                                    "xtask/src/{fname}:{line_no}: forbidden fail-open `if let Ok(` (must handle Err explicitly)"
                                 ));
                             }
                         }
@@ -556,19 +845,37 @@ pub fn run_pkg_fhs_lint() -> ExitCode {
 /// Algorithm #51: `release-truth-gate` — Prevent false `Verified Stable Release` or `?include_prereleases` badge.
 pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
     let mut failures: Vec<String> = Vec::new();
+    let ver = match fs::read_to_string("VERSION") {
+        Ok(s) => s.trim().to_owned(),
+        Err(e) => {
+            failures.push(format!("cannot read VERSION: {e}"));
+            String::new()
+        }
+    };
     match fs::read_to_string("README.md") {
         Ok(readme) => {
             if readme.contains("?include_prereleases") {
                 failures
                     .push("README.md stable badge must NOT contain `?include_prereleases`".into());
             }
-            if readme.contains("Latest Stable Release: [`v0.2.1`]")
-                || readme.contains("Latest Stable Release: [`v0.2.0.98`]")
-            {
-                failures.push(
-                    "README.md must NOT advertise unstable v0.2.0.98/v0.2.1 as Latest Stable Release"
-                        .into(),
-                );
+            if !ver.is_empty() {
+                let has_current = readme.contains(&format!("Latest Stable Release: [`v{ver}`]"))
+                    || readme.contains(&format!("Latest Verified Stable Release: [`v{ver}`]"));
+                if !has_current {
+                    failures.push(format!(
+                        "README.md must advertise `Latest Stable Release: [`v{ver}`]` (or `Latest Verified Stable Release:`)"
+                    ));
+                }
+            }
+            for stale in ["v0.2.0.98", "v0.2.1", "v0.2.2"] {
+                if format!("v{ver}") != stale
+                    && (readme.contains(&format!("Latest Stable Release: [`{stale}`]"))
+                        || readme.contains(&format!("Latest Verified Stable Release: [`{stale}`]")))
+                {
+                    failures.push(format!(
+                        "README.md must NOT advertise stale `{stale}` as Latest Stable Release"
+                    ));
+                }
             }
         }
         Err(e) => failures.push(format!("cannot read README.md: {e}")),
@@ -594,7 +901,11 @@ pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
 
     if let Some(dir_str) = dist_dir {
         let sums_path = Path::new(dir_str).join("SHA256SUMS.txt");
-        if sums_path.is_file() {
+        if !sums_path.is_file() {
+            failures.push(format!(
+                "dist directory `{dir_str}` is missing required `SHA256SUMS.txt` (fail-closed)"
+            ));
+        } else {
             match fs::read_to_string(&sums_path) {
                 Ok(sums) => {
                     if !sums.contains(".rpm") {

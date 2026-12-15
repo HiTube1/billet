@@ -104,8 +104,12 @@ impl<'a> FnLowerer<'a> {
         _expr_id: ExprId,
     ) -> VReg {
         match intr {
-            SysIntrinsic::IoOut | SysIntrinsic::IoErr => {
-                let stderr = intr == SysIntrinsic::IoErr;
+            SysIntrinsic::IoOut
+            | SysIntrinsic::IoErr
+            | SysIntrinsic::IoWriteRaw
+            | SysIntrinsic::IoErrRaw => {
+                let stderr = matches!(intr, SysIntrinsic::IoErr | SysIntrinsic::IoErrRaw);
+                let emit_nl = matches!(intr, SysIntrinsic::IoOut | SysIntrinsic::IoErr);
                 for &arg in args {
                     let aty = self.expr_ty(arg);
                     let v = self.lower_expr_coerced(arg);
@@ -181,15 +185,17 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
-                let (s, l) = self.push_call_args(&[]);
-                self.emit(
-                    None,
-                    IrOp::SysCall {
-                        kind: SysCallKind::IoWriteNewline { stderr },
-                        args_start: s,
-                        args_len: l,
-                    },
-                );
+                if emit_nl {
+                    let (s, l) = self.push_call_args(&[]);
+                    self.emit(
+                        None,
+                        IrOp::SysCall {
+                            kind: SysCallKind::IoWriteNewline { stderr },
+                            args_start: s,
+                            args_len: l,
+                        },
+                    );
+                }
                 self.emit_const(0)
             }
             SysIntrinsic::IoRead => {

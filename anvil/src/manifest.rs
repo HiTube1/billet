@@ -171,9 +171,7 @@ impl Manifest {
                     }
                     "version" => {
                         let s = parse_quoted_str(val, line_no)?;
-                        if s.is_empty() || s.len() > 32 {
-                            return Err(format!("anvil.spec:{line_no}: invalid version `{s}`"));
-                        }
+                        validate_version(&s, line_no)?;
                         version = Some(s);
                     }
                     "kind" => {
@@ -484,6 +482,20 @@ pub fn format_quoted_str(s: &str) -> String {
 }
 
 /// Parses a `"..."` string with full escape handling (`\"`, `\\`, `\n`, `\r`, `\t`).
+fn validate_version(s: &str, line_no: usize) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 32
+        || !s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || s.contains("..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(format!("anvil.spec:{line_no}: invalid version `{s}`"));
+    }
+    Ok(())
+}
+
 pub fn parse_quoted_str(val: &str, line_no: usize) -> Result<String, String> {
     if !val.starts_with('"') || !val.ends_with('"') || val.len() < 2 {
         return Err(format!("anvil.spec:{line_no}: expected quoted string"));
@@ -720,5 +732,28 @@ mod tests {
         assert_eq!(seal.len(), 1);
         assert_eq!(seal["comma_lib"].files, 3);
         assert_eq!(seal["comma_lib"].source, "libs/my, lib");
+    }
+
+    #[test]
+    fn v023_bug1_rejects_version_path_traversal() {
+        for bad in [
+            "1/../../../escaped",
+            "../evil",
+            "1.0\\evil",
+            "1.0:evil",
+            "v1.0.0",
+            "1.0..2",
+            "1.0 evil",
+        ] {
+            let spec = format!(
+                "spec 1\n\nproject {{\n    name = \"demo\"\n    version = \"{bad}\"\n    kind = \"app\"\n    entry = \"src/main.blt\"\n}}\n"
+            );
+            assert!(
+                Manifest::parse(&spec).is_err(),
+                "expected Manifest::parse to reject traversal/invalid version `{bad}`"
+            );
+        }
+        let ok_spec = "spec 1\n\nproject {\n    name = \"demo\"\n    version = \"0.2.3-rc1+build.4\"\n    kind = \"app\"\n    entry = \"src/main.blt\"\n}\n";
+        assert!(Manifest::parse(ok_spec).is_ok());
     }
 }

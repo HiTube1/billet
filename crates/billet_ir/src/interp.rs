@@ -48,6 +48,7 @@ enum StepResult {
 pub struct InterpConfig {
     pub max_steps: usize,
     pub allow_host_fs: bool,
+    pub allow_host_env: bool,
 }
 
 impl Default for InterpConfig {
@@ -55,6 +56,7 @@ impl Default for InterpConfig {
         Self {
             max_steps: 2_000_000,
             allow_host_fs: false,
+            allow_host_env: false,
         }
     }
 }
@@ -68,6 +70,7 @@ struct Machine<'a> {
     steps: usize,
     max_steps: usize,
     allow_host_fs: bool,
+    allow_host_env: bool,
     call_depth: usize,
     open_files: BTreeMap<u64, std::fs::File>,
     next_fd: u64,
@@ -86,6 +89,7 @@ pub fn interpret_with_limit(
         InterpConfig {
             max_steps,
             allow_host_fs: false,
+            allow_host_env: false,
         },
     )
 }
@@ -128,6 +132,7 @@ pub fn interpret_with_config(
         steps: 0,
         max_steps: config.max_steps,
         allow_host_fs: config.allow_host_fs,
+        allow_host_env: config.allow_host_env,
         call_depth: 0,
         open_files: BTreeMap::new(),
         next_fd: 3,
@@ -1178,10 +1183,16 @@ impl<'a> Machine<'a> {
                 }
             }
             SysCallKind::OsArgsCount => {
+                if !self.allow_host_env {
+                    return Ok(Ok(Some(0)));
+                }
                 let cnt = i64::try_from(std::env::args_os().count()).unwrap_or(i64::MAX);
                 Ok(Ok(Some(cnt)))
             }
             SysCallKind::OsArg => {
+                if !self.allow_host_env {
+                    return Ok(Ok(Some(2))); // 1 + OutOfRange(1)
+                }
                 let idx = usize::try_from(arg_u64(0)).unwrap_or(usize::MAX);
                 let out_ptr = arg_u64(1);
                 let out_len = usize::try_from(arg_u64(2)).unwrap_or(0);
@@ -1240,6 +1251,9 @@ impl<'a> Machine<'a> {
                 let Ok(k_str) = std::str::from_utf8(&k_raw) else {
                     return Ok(Ok(Some(3)));
                 };
+                if !self.allow_host_env {
+                    return Ok(Ok(Some(3))); // 1 + NotFound(2)
+                }
                 let Some(val) = std::env::var_os(k_str) else {
                     return Ok(Ok(Some(3)));
                 };
@@ -1253,6 +1267,9 @@ impl<'a> Machine<'a> {
                 Ok(Ok(Some(0)))
             }
             SysCallKind::OsCwd => {
+                if !self.allow_host_env {
+                    return Ok(Ok(Some(4))); // 1 + IoError(3)
+                }
                 let out_ptr = arg_u64(0);
                 let out_len = usize::try_from(arg_u64(1)).unwrap_or(0);
                 let out_n_ptr = arg_u64(2);
@@ -1456,5 +1473,333 @@ mod tests {
             matches!(err, InterpError::PointerLeak(_)),
             "expected InterpError::PointerLeak, got {err:?}"
         );
+    }
+
+    #[test]
+    fn v023_bug2_sandbox_blocks_os_env_cwd_args() {
+        let s0 = SlotId::from_index(0).expect("s0");
+        let s1 = SlotId::from_index(1).expect("s1");
+        let s2 = SlotId::from_index(2).expect("s2");
+        let s3 = SlotId::from_index(3).expect("s3");
+        let r0 = crate::RodataId::from_index(0).expect("r0");
+        let bb0 = BlockId::from_index(0).expect("bb0");
+        let pid = ProcId::from_index(0).expect("proc 0");
+        let v_key_ptr = VReg::from_index(0).expect("v0");
+        let v_key_len = VReg::from_index(1).expect("v1");
+        let v_out_ptr = VReg::from_index(2).expect("v2");
+        let v_out_len = VReg::from_index(3).expect("v3");
+        let v_out_n = VReg::from_index(4).expect("v4");
+        let v_key_slice = VReg::from_index(5).expect("v5");
+        let v_out_slice = VReg::from_index(6).expect("v6");
+        let v_key_slice_len = VReg::from_index(7).expect("v7");
+        let v_out_slice_len = VReg::from_index(8).expect("v8");
+        let v_eight = VReg::from_index(9).expect("v9");
+        let v_env_res = VReg::from_index(10).expect("v10");
+        let v_cwd_res = VReg::from_index(11).expect("v11");
+        let v_argc = VReg::from_index(12).expect("v12");
+        let v_arg_res = VReg::from_index(13).expect("v13");
+        let v_zero_idx = VReg::from_index(14).expect("v14");
+        let v_sum = VReg::from_index(15).expect("v15");
+        let v_t1000 = VReg::from_index(16).expect("v16");
+        let v_t100 = VReg::from_index(17).expect("v17");
+        let v_t10 = VReg::from_index(18).expect("v18");
+        let v_e_mul = VReg::from_index(19).expect("v19");
+        let v_c_mul = VReg::from_index(20).expect("v20");
+        let v_a_mul = VReg::from_index(21).expect("v21");
+        let v_s1 = VReg::from_index(22).expect("v22");
+        let v_s2 = VReg::from_index(23).expect("v23");
+
+        let func = IrFunc {
+            id: pid,
+            name: "main".to_owned(),
+            is_export: false,
+            params: Vec::new(),
+            has_sret: false,
+            ret_mode: PassMode::DirectReg {
+                width: 8,
+                signed: true,
+                is_float: false,
+            },
+            slots: vec![
+                StackSlot {
+                    id: s0,
+                    size: 256,
+                    align: 8,
+                },
+                StackSlot {
+                    id: s1,
+                    size: 8,
+                    align: 8,
+                },
+                StackSlot {
+                    id: s2,
+                    size: 16,
+                    align: 8,
+                },
+                StackSlot {
+                    id: s3,
+                    size: 16,
+                    align: 8,
+                },
+            ],
+            blocks: vec![IrBlock {
+                id: bb0,
+                params: Vec::new(),
+                insts: vec![
+                    IrInst {
+                        dst: Some(v_key_ptr),
+                        op: IrOp::ConstRodata(r0),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_key_len),
+                        op: IrOp::ConstInt(4),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_out_ptr),
+                        op: IrOp::StackAddr(s0),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_out_len),
+                        op: IrOp::ConstInt(256),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_out_n),
+                        op: IrOp::StackAddr(s1),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_key_slice),
+                        op: IrOp::StackAddr(s2),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_out_slice),
+                        op: IrOp::StackAddr(s3),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_eight),
+                        op: IrOp::ConstInt(8),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_key_slice_len),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Add,
+                            lhs: v_key_slice,
+                            rhs: v_eight,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_out_slice_len),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Add,
+                            lhs: v_out_slice,
+                            rhs: v_eight,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Store {
+                            addr: v_key_slice,
+                            val: v_key_ptr,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Store {
+                            addr: v_key_slice_len,
+                            val: v_key_len,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Store {
+                            addr: v_out_slice,
+                            val: v_out_ptr,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: None,
+                        op: IrOp::Store {
+                            addr: v_out_slice_len,
+                            val: v_out_len,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_env_res),
+                        op: IrOp::SysCall {
+                            kind: SysCallKind::OsEnv,
+                            args_start: 0,
+                            args_len: 3,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_cwd_res),
+                        op: IrOp::SysCall {
+                            kind: SysCallKind::OsCwd,
+                            args_start: 3,
+                            args_len: 3,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_argc),
+                        op: IrOp::SysCall {
+                            kind: SysCallKind::OsArgsCount,
+                            args_start: 0,
+                            args_len: 0,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_zero_idx),
+                        op: IrOp::ConstInt(0),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_arg_res),
+                        op: IrOp::SysCall {
+                            kind: SysCallKind::OsArg,
+                            args_start: 6,
+                            args_len: 4,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_t1000),
+                        op: IrOp::ConstInt(32),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_e_mul),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Mul,
+                            lhs: v_env_res,
+                            rhs: v_t1000,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_t100),
+                        op: IrOp::ConstInt(8),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_c_mul),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Mul,
+                            lhs: v_cwd_res,
+                            rhs: v_t100,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_s1),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Add,
+                            lhs: v_e_mul,
+                            rhs: v_c_mul,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_t10),
+                        op: IrOp::ConstInt(2),
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_a_mul),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Mul,
+                            lhs: v_arg_res,
+                            rhs: v_t10,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_s2),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Add,
+                            lhs: v_s1,
+                            rhs: v_a_mul,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                    IrInst {
+                        dst: Some(v_sum),
+                        op: IrOp::BinOp {
+                            op: crate::IrBinOp::Add,
+                            lhs: v_s2,
+                            rhs: v_argc,
+                            width: 8,
+                        },
+                        trap_loc: None,
+                    },
+                ],
+                term: Terminator::Ret(Some(v_sum)),
+            }],
+            call_args: vec![
+                v_key_slice,
+                v_out_slice,
+                v_out_n,
+                v_out_ptr,
+                v_out_len,
+                v_out_n,
+                v_zero_idx,
+                v_out_ptr,
+                v_out_len,
+                v_out_n,
+            ],
+            next_vreg: 24,
+        };
+
+        let module = IrModule {
+            funcs: vec![func],
+            extern_funcs: Vec::new(),
+            rodata: vec![b"PATH".to_vec()],
+            entry_proc: Some(pid),
+        };
+        let verified = verify_ir(module).expect("valid IR");
+
+        let sandboxed =
+            interpret_with_config(&verified, InterpConfig::default()).expect("sandbox run");
+        assert_eq!(
+            sandboxed.exit_code, 132,
+            "host env/cwd/args must be blocked in default sandbox"
+        );
+
+        let host = interpret_with_config(
+            &verified,
+            InterpConfig {
+                allow_host_fs: false,
+                allow_host_env: true,
+                max_steps: 100_000,
+            },
+        )
+        .expect("host run");
+        assert_ne!(host.exit_code, 132);
     }
 }

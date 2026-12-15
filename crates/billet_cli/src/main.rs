@@ -658,7 +658,7 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
                     .is_ok_and(|s| s.success());
                 drop(tmp_guard);
                 if ok {
-                    println!("PASS {}", file.display());
+                    write_stdout_safe(&format!("PASS {}\n", file.display()));
                     passed += 1;
                 } else {
                     eprintln!("FAIL {} (non-zero exit)", file.display());
@@ -671,7 +671,7 @@ fn cmd_test(args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    println!("billet test: {passed} passed, {failed} failed");
+    write_stdout_safe(&format!("billet test: {passed} passed, {failed} failed\n"));
     if failed == 0 {
         Ok(ExitCode::SUCCESS)
     } else {

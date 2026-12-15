@@ -10,11 +10,17 @@ mod png_codec;
 mod stdlib_test;
 mod test_examples;
 mod util;
+mod verify_anvil_ext;
 mod verify_bin;
+mod verify_bltl_ext;
+mod verify_codegen_ext;
 mod verify_compiler;
+mod verify_compiler_ext;
 mod verify_packaging;
+mod verify_pkg_ext;
 mod verify_release;
 mod verify_runtime_anvil;
+mod verify_runtime_ext;
 mod version_check;
 
 use std::env;
@@ -34,7 +40,8 @@ fn run_cargo(args: &[&str]) -> bool {
 type VerifyStep = (&'static str, fn() -> ExitCode);
 
 fn run_verify_all() -> ExitCode {
-    let steps: [VerifyStep; 24] = [
+    let steps: [VerifyStep; 74] = [
+        // Existing 24 gates (covering algorithms #1-#51)
         ("audit", audit::run_audit),
         ("self-check", verify_packaging::run_self_check),
         ("sync-version --check", || {
@@ -79,6 +86,207 @@ fn run_verify_all() -> ExitCode {
         ("verify-release --strict", || {
             verify_release::run_verify_release(None)
         }),
+        // 50 new specialized verification algorithms (#52-#101)
+        // Group 1: Compiler (#52-#61)
+        (
+            "keyword-sync-gate",
+            verify_compiler_ext::run_keyword_sync_gate,
+        ),
+        (
+            "cast-literal-matrix",
+            verify_compiler_ext::run_cast_literal_matrix,
+        ),
+        (
+            "void-zst-lattice",
+            verify_compiler_ext::run_void_zst_lattice,
+        ),
+        (
+            "lexer-parser-adversarial",
+            verify_compiler_ext::run_lexer_parser_adversarial,
+        ),
+        (
+            "at-ret-cfg-torture",
+            verify_compiler_ext::run_at_ret_cfg_torture,
+        ),
+        (
+            "cmp-exhaustiveness-matrix",
+            verify_compiler_ext::run_cmp_exhaustiveness_matrix,
+        ),
+        (
+            "raw-boundary-audit",
+            verify_compiler_ext::run_raw_boundary_audit,
+        ),
+        (
+            "const-eval-boundary",
+            verify_compiler_ext::run_const_eval_boundary,
+        ),
+        (
+            "type-cycle-stress",
+            verify_compiler_ext::run_type_cycle_stress,
+        ),
+        (
+            "error-code-completeness",
+            verify_compiler_ext::run_error_code_completeness,
+        ),
+        // Group 2: bltL (#62-#68)
+        (
+            "bltl-transitive-alias-matrix",
+            verify_bltl_ext::run_bltl_transitive_alias_matrix,
+        ),
+        (
+            "bltl-multihop-shadowing",
+            verify_bltl_ext::run_bltl_multihop_shadowing,
+        ),
+        (
+            "bltl-signature-drift",
+            verify_bltl_ext::run_bltl_signature_drift,
+        ),
+        (
+            "bltl-path-header-fuzz",
+            verify_bltl_ext::run_bltl_path_header_fuzz,
+        ),
+        (
+            "bltl-graph-cycle-diamond",
+            verify_bltl_ext::run_bltl_graph_cycle_diamond,
+        ),
+        (
+            "ffi-extern-type-matrix",
+            verify_bltl_ext::run_ffi_extern_type_matrix,
+        ),
+        (
+            "bltl-order-determinism",
+            verify_bltl_ext::run_bltl_order_determinism,
+        ),
+        // Group 3: IR/Opt/Interp/Codegen/Linker (#69-#80)
+        (
+            "oracle-3way-extended",
+            verify_codegen_ext::run_oracle_3way_extended,
+        ),
+        (
+            "ir-verifier-mutation",
+            verify_codegen_ext::run_ir_verifier_mutation,
+        ),
+        (
+            "interp-sandbox-containment",
+            verify_codegen_ext::run_interp_sandbox_containment,
+        ),
+        (
+            "regalloc-spill-torture",
+            verify_codegen_ext::run_regalloc_spill_torture,
+        ),
+        (
+            "abi-align-unwind-verify",
+            verify_codegen_ext::run_abi_align_unwind_verify,
+        ),
+        (
+            "win64-chkstk-matrix",
+            verify_codegen_ext::run_win64_chkstk_matrix,
+        ),
+        (
+            "ieee754-special-oracle",
+            verify_codegen_ext::run_ieee754_special_oracle,
+        ),
+        (
+            "mem-slice-bounds-torture",
+            verify_codegen_ext::run_mem_slice_bounds_torture,
+        ),
+        (
+            "linker-hardening-audit",
+            verify_codegen_ext::run_linker_hardening_audit,
+        ),
+        (
+            "sharedlib-runtime-smoke",
+            verify_codegen_ext::run_sharedlib_runtime_smoke,
+        ),
+        (
+            "opt-trap-volatile-preserve",
+            verify_codegen_ext::run_opt_trap_volatile_preserve,
+        ),
+        (
+            "cross-target-link-matrix",
+            verify_codegen_ext::run_cross_target_link_matrix,
+        ),
+        // Group 4: Runtime/Stdlib/CLI (#81-#87)
+        (
+            "stdio-byte-fidelity",
+            verify_runtime_ext::run_stdio_byte_fidelity,
+        ),
+        (
+            "rt-buffer-matrix-large",
+            verify_runtime_ext::run_rt_buffer_matrix_large,
+        ),
+        (
+            "linux-so-large-env-stream",
+            verify_runtime_ext::run_linux_so_large_env_stream,
+        ),
+        (
+            "cli-epipe-enospc-sweep",
+            verify_runtime_ext::run_cli_epipe_enospc_sweep,
+        ),
+        (
+            "stdlib-math-str-edges",
+            verify_runtime_ext::run_stdlib_math_str_edges,
+        ),
+        (
+            "syscall-eintr-audit",
+            verify_runtime_ext::run_syscall_eintr_audit,
+        ),
+        (
+            "fs-err-path-matrix",
+            verify_runtime_ext::run_fs_err_path_matrix,
+        ),
+        // Group 5: Anvil/Archives/Supply Chain (#88-#94)
+        (
+            "manifest-injection-fuzz",
+            verify_anvil_ext::run_manifest_injection_fuzz,
+        ),
+        (
+            "archive-polyglot-35",
+            verify_anvil_ext::run_archive_polyglot_35,
+        ),
+        (
+            "anvil-atomic-rollback",
+            verify_anvil_ext::run_anvil_atomic_rollback,
+        ),
+        (
+            "seal-tamper-matrix",
+            verify_anvil_ext::run_seal_tamper_matrix,
+        ),
+        (
+            "anvil-name-kind-matrix",
+            verify_anvil_ext::run_anvil_name_kind_matrix,
+        ),
+        (
+            "anvil-pkg-determinism",
+            verify_anvil_ext::run_anvil_pkg_determinism,
+        ),
+        (
+            "anvil-zero-hook-net-audit",
+            verify_anvil_ext::run_anvil_zero_hook_net_audit,
+        ),
+        // Group 6: Packaging/Installers/Meta-audit (#95-#101)
+        ("arch-matrix-all-5-formats", || {
+            verify_pkg_ext::run_arch_matrix_all_5_formats(None)
+        }),
+        (
+            "install-sh-adversarial",
+            verify_pkg_ext::run_install_sh_adversarial,
+        ),
+        ("deb-rpm-fhs-failclosed", || {
+            verify_pkg_ext::run_deb_rpm_fhs_failclosed(None)
+        }),
+        ("wix-msi-audit", verify_pkg_ext::run_wix_msi_audit),
+        (
+            "version-docs-full-sync",
+            verify_pkg_ext::run_version_docs_full_sync,
+        ),
+        (
+            "xtask-anti-fake-meta-audit",
+            verify_pkg_ext::run_xtask_anti_fake_meta_audit,
+        ),
+        ("release-truth-final-gate", || {
+            verify_pkg_ext::run_release_truth_final_gate(None)
+        }),
     ];
     for (name, f) in steps {
         println!("=== xtask verify-all: {name} ===");
@@ -87,7 +295,10 @@ fn run_verify_all() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    println!("verify-all PASS: all 24 verification gates succeeded!");
+    println!(
+        "verify-all PASS: all {} verification gates (101/101 algorithms #1-#101) succeeded!",
+        steps.len()
+    );
     ExitCode::SUCCESS
 }
 
@@ -160,6 +371,63 @@ fn main() -> ExitCode {
         Some("verify-installers") => verify_packaging::run_verify_installers(),
         Some("self-check") => verify_packaging::run_self_check(),
         Some("pkg-fhs-lint") => verify_packaging::run_pkg_fhs_lint(),
+        // 50 new subcommands (#52-#101)
+        Some("keyword-sync-gate") => verify_compiler_ext::run_keyword_sync_gate(),
+        Some("cast-literal-matrix") => verify_compiler_ext::run_cast_literal_matrix(),
+        Some("void-zst-lattice") => verify_compiler_ext::run_void_zst_lattice(),
+        Some("lexer-parser-adversarial") => verify_compiler_ext::run_lexer_parser_adversarial(),
+        Some("at-ret-cfg-torture") => verify_compiler_ext::run_at_ret_cfg_torture(),
+        Some("cmp-exhaustiveness-matrix") => verify_compiler_ext::run_cmp_exhaustiveness_matrix(),
+        Some("raw-boundary-audit") => verify_compiler_ext::run_raw_boundary_audit(),
+        Some("const-eval-boundary") => verify_compiler_ext::run_const_eval_boundary(),
+        Some("type-cycle-stress") => verify_compiler_ext::run_type_cycle_stress(),
+        Some("error-code-completeness") => verify_compiler_ext::run_error_code_completeness(),
+        Some("bltl-transitive-alias-matrix") => verify_bltl_ext::run_bltl_transitive_alias_matrix(),
+        Some("bltl-multihop-shadowing") => verify_bltl_ext::run_bltl_multihop_shadowing(),
+        Some("bltl-signature-drift") => verify_bltl_ext::run_bltl_signature_drift(),
+        Some("bltl-path-header-fuzz") => verify_bltl_ext::run_bltl_path_header_fuzz(),
+        Some("bltl-graph-cycle-diamond") => verify_bltl_ext::run_bltl_graph_cycle_diamond(),
+        Some("ffi-extern-type-matrix") => verify_bltl_ext::run_ffi_extern_type_matrix(),
+        Some("bltl-order-determinism") => verify_bltl_ext::run_bltl_order_determinism(),
+        Some("oracle-3way-extended") => verify_codegen_ext::run_oracle_3way_extended(),
+        Some("ir-verifier-mutation") => verify_codegen_ext::run_ir_verifier_mutation(),
+        Some("interp-sandbox-containment") => verify_codegen_ext::run_interp_sandbox_containment(),
+        Some("regalloc-spill-torture") => verify_codegen_ext::run_regalloc_spill_torture(),
+        Some("abi-align-unwind-verify") => verify_codegen_ext::run_abi_align_unwind_verify(),
+        Some("win64-chkstk-matrix") => verify_codegen_ext::run_win64_chkstk_matrix(),
+        Some("ieee754-special-oracle") => verify_codegen_ext::run_ieee754_special_oracle(),
+        Some("mem-slice-bounds-torture") => verify_codegen_ext::run_mem_slice_bounds_torture(),
+        Some("linker-hardening-audit") => verify_codegen_ext::run_linker_hardening_audit(),
+        Some("sharedlib-runtime-smoke") => verify_codegen_ext::run_sharedlib_runtime_smoke(),
+        Some("opt-trap-volatile-preserve") => verify_codegen_ext::run_opt_trap_volatile_preserve(),
+        Some("cross-target-link-matrix") => verify_codegen_ext::run_cross_target_link_matrix(),
+        Some("stdio-byte-fidelity") => verify_runtime_ext::run_stdio_byte_fidelity(),
+        Some("rt-buffer-matrix-large") => verify_runtime_ext::run_rt_buffer_matrix_large(),
+        Some("linux-so-large-env-stream") => verify_runtime_ext::run_linux_so_large_env_stream(),
+        Some("cli-epipe-enospc-sweep") => verify_runtime_ext::run_cli_epipe_enospc_sweep(),
+        Some("stdlib-math-str-edges") => verify_runtime_ext::run_stdlib_math_str_edges(),
+        Some("syscall-eintr-audit") => verify_runtime_ext::run_syscall_eintr_audit(),
+        Some("fs-err-path-matrix") => verify_runtime_ext::run_fs_err_path_matrix(),
+        Some("manifest-injection-fuzz") => verify_anvil_ext::run_manifest_injection_fuzz(),
+        Some("archive-polyglot-35") => verify_anvil_ext::run_archive_polyglot_35(),
+        Some("anvil-atomic-rollback") => verify_anvil_ext::run_anvil_atomic_rollback(),
+        Some("seal-tamper-matrix") => verify_anvil_ext::run_seal_tamper_matrix(),
+        Some("anvil-name-kind-matrix") => verify_anvil_ext::run_anvil_name_kind_matrix(),
+        Some("anvil-pkg-determinism") => verify_anvil_ext::run_anvil_pkg_determinism(),
+        Some("anvil-zero-hook-net-audit") => verify_anvil_ext::run_anvil_zero_hook_net_audit(),
+        Some("arch-matrix-all-5-formats") => {
+            verify_pkg_ext::run_arch_matrix_all_5_formats(parse_dir_flag(&args))
+        }
+        Some("install-sh-adversarial") => verify_pkg_ext::run_install_sh_adversarial(),
+        Some("deb-rpm-fhs-failclosed") => {
+            verify_pkg_ext::run_deb_rpm_fhs_failclosed(parse_dir_flag(&args))
+        }
+        Some("wix-msi-audit") => verify_pkg_ext::run_wix_msi_audit(),
+        Some("version-docs-full-sync") => verify_pkg_ext::run_version_docs_full_sync(),
+        Some("xtask-anti-fake-meta-audit") => verify_pkg_ext::run_xtask_anti_fake_meta_audit(),
+        Some("release-truth-final-gate") => {
+            verify_pkg_ext::run_release_truth_final_gate(parse_dir_flag(&args))
+        }
         Some("sync-version") => {
             let check_only = args.iter().skip(2).any(|a| a == "--check");
             verify_packaging::run_sync_version(check_only)
@@ -218,9 +486,7 @@ fn main() -> ExitCode {
             fuzz::run_fuzz(seed, iters)
         }
         _ => {
-            eprintln!(
-                "Usage: cargo xtask <ci|verify-all|audit|self-check|sync-version [--check]|diff-ints|sema-matrix|bltl-scope|link-audit|rt-boundary|anvil-archive-fuzz|anvil-seal-mutate|anvil-e2e-names|verify-arch-matrix|verify-installers|opt-trap-preserve|win64-stack-probe|bltl-graph-stress|manifest-roundtrip|repro-determinism|examples-gate|pkg-fhs-lint|release-truth-gate|verify-bin|stdlib-test|anvil-fuzz|ffi-matrix|test-examples|version-check|audit-anvil-seal|gen-ico|verify-release [--strict] [--dir <path>]|coverage|fuzz>"
-            );
+            eprintln!("Usage: cargo xtask <ci|verify-all|audit|self-check|sync-version [--check]|verify-release [--strict] [--dir <path>]|...>");
             ExitCode::FAILURE
         }
     }

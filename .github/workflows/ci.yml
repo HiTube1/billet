@@ -62,7 +62,7 @@ jobs:
       - name: Run xtask audit-anvil-seal (Algorithms #27 & #28 — Seal Mutator & Archive Digest)
         run: cargo run -p xtask -j 2 -- audit-anvil-seal
 
-      - name: Run xtask verify-all (All 24 Verification Gates incl. Algorithms #32–#51)
+      - name: Run xtask verify-all (All 74 Verification Gates — 101/101 Algorithms #1–#101)
         run: cargo run -p xtask -j 2 -- verify-all
 
       - name: Test install.sh full lifecycle & destruction guard (Algorithm #3 — Linux)

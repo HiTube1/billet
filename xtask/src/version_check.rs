@@ -134,10 +134,12 @@ pub fn run_version_check() -> ExitCode {
         "tr -d '\\r\\n' < VERSION",
         &mut failures,
     );
-    // 12-14. Docs & examples
+    // 12-16. Docs & examples
     check_contains("README.md", &format!("v{ver}"), &mut failures);
     check_contains("CHANGELOG.md", &format!("## [{ver}]"), &mut failures);
     check_contains("docs/GETTING_STARTED.md", &format!("v{ver}"), &mut failures);
+    check_contains("docs/ANVIL.md", &format!("v{ver}"), &mut failures);
+    check_contains("docs/bltL.md", &format!("v{ver}"), &mut failures);
     check_contains(
         "examples/file_io/src/main.blt",
         &format!("v{ver}"),

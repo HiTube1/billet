@@ -1,0 +1,5 @@
+// expect-error: E0115
+proc main() : i32 {
+    val x: u64 = @unknown_intrinsic(i32)
+    ret i32(x)
+}

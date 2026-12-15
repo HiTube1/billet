@@ -344,28 +344,34 @@ pub fn run_audit() -> ExitCode {
         vec![PathBuf::from("README.md"), PathBuf::from("docs/SPEC.md")];
     stale_check_paths.extend(sema_files);
     for p in &stale_check_paths {
-        if let Ok(text) = fs::read_to_string(p) {
-            for (idx, line) in text.lines().enumerate() {
-                if line.contains("v0.1.1") || line.contains("v0.1.2") {
-                    violations.push(format!(
-                        "{}:{}: stale hardcoded version (`v0.1.1`/`v0.1.2`) found — update to current release or version-neutral wording",
-                        p.display(),
-                        idx + 1
-                    ));
+        match fs::read_to_string(p) {
+            Ok(text) => {
+                for (idx, line) in text.lines().enumerate() {
+                    if line.contains("v0.1.1") || line.contains("v0.1.2") {
+                        violations.push(format!(
+                            "{}:{}: stale hardcoded version (`v0.1.1`/`v0.1.2`) found — update to current release or version-neutral wording",
+                            p.display(),
+                            idx + 1
+                        ));
+                    }
                 }
             }
+            Err(e) => violations.push(format!("failed to read {}: {e}", p.display())),
         }
     }
 
     // Check zero external crates.io dependencies across crates/, bltl/, anvil/, and xtask/
     let mut manifests: Vec<PathBuf> = Vec::new();
-    if let Ok(crate_dirs) = fs::read_dir("crates") {
-        for e in crate_dirs.flatten() {
-            let mf = e.path().join("Cargo.toml");
-            if mf.is_file() {
-                manifests.push(mf);
+    match fs::read_dir("crates") {
+        Ok(crate_dirs) => {
+            for e in crate_dirs.flatten() {
+                let mf = e.path().join("Cargo.toml");
+                if mf.is_file() {
+                    manifests.push(mf);
+                }
             }
         }
+        Err(e) => violations.push(format!("failed to read `crates` directory: {e}")),
     }
     for extra_mf in ["bltl/Cargo.toml", "anvil/Cargo.toml", "xtask/Cargo.toml"] {
         let p = PathBuf::from(extra_mf);
@@ -409,22 +415,28 @@ pub fn run_audit() -> ExitCode {
     // Verify negative-test coverage in tests/fail/ for every active E0xxx error code
     let mut covered_codes: BTreeSet<String> = BTreeSet::new();
     let fail_dir = Path::new("tests/fail");
-    if let Ok(entries) = fs::read_dir(fail_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("blt") {
-                if let Ok(text) = fs::read_to_string(&p) {
-                    for line in text.lines() {
-                        if let Some(rest) = line.trim().strip_prefix("// expect-error:") {
-                            let code = rest.trim();
-                            if is_error_code(code) {
-                                covered_codes.insert(code.to_owned());
+    match fs::read_dir(fail_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("blt") {
+                    match fs::read_to_string(&p) {
+                        Ok(text) => {
+                            for line in text.lines() {
+                                if let Some(rest) = line.trim().strip_prefix("// expect-error:") {
+                                    let code = rest.trim();
+                                    if is_error_code(code) {
+                                        covered_codes.insert(code.to_owned());
+                                    }
+                                }
                             }
                         }
+                        Err(e) => violations.push(format!("failed to read {}: {e}", p.display())),
                     }
                 }
             }
         }
+        Err(e) => violations.push(format!("failed to read `tests/fail`: {e}")),
     }
     // Capacity/binary-encoding guards impractical as small UTF-8 .blt files are unit-tested directly
     let exempt: [&str; 3] = ["E0010", "E0011", "E0115"];
@@ -440,23 +452,29 @@ pub fn run_audit() -> ExitCode {
     }
 
     // Forbid `inc sys.` anywhere inside lib/std/ (must use `use sys.*` via bltL).
-    if let Ok(entries) = fs::read_dir("lib/std") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Ok(text) = fs::read_to_string(&p) {
-                    for (idx, line) in text.lines().enumerate() {
-                        if line.trim_start().starts_with("inc sys.") {
-                            violations.push(format!(
-                                "{}:{}: forbidden `inc sys.` in lib/std/ (use `use sys.*` instead)",
-                                p.display(),
-                                idx + 1
-                            ));
+    match fs::read_dir("lib/std") {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    match fs::read_to_string(&p) {
+                        Ok(text) => {
+                            for (idx, line) in text.lines().enumerate() {
+                                if line.trim_start().starts_with("inc sys.") {
+                                    violations.push(format!(
+                                        "{}:{}: forbidden `inc sys.` in lib/std/ (use `use sys.*` instead)",
+                                        p.display(),
+                                        idx + 1
+                                    ));
+                                }
+                            }
                         }
+                        Err(e) => violations.push(format!("failed to read {}: {e}", p.display())),
                     }
                 }
             }
         }
+        Err(e) => violations.push(format!("failed to read `lib/std`: {e}")),
     }
 
     // Dual-license hygiene: LICENSE-MIT present, LICENSE-APACHE >= 10,000 bytes, no redundant root LICENSE.
@@ -479,30 +497,37 @@ pub fn run_audit() -> ExitCode {
     }
 
     // Verify billet CLI `--help` documents all primary flags.
-    if let Ok(billet_bin) = crate::util::ensure_workspace_bin("billet") {
-        if let Ok(out) = std::process::Command::new(&billet_bin)
+    match crate::util::ensure_workspace_bin("billet") {
+        Ok(billet_bin) => match std::process::Command::new(&billet_bin)
             .arg("--help")
             .output()
         {
-            let help = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            for flag in [
-                "--emit",
-                "--target",
-                "--soname",
-                "--version",
-                "-I",
-                "-O0",
-                "-O2",
-            ] {
-                if !help.contains(flag) {
-                    violations.push(format!("billet --help is missing documented flag `{flag}`"));
+            Ok(out) => {
+                let help = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                for flag in [
+                    "--emit",
+                    "--target",
+                    "--soname",
+                    "--version",
+                    "-I",
+                    "-O0",
+                    "-O2",
+                ] {
+                    if !help.contains(flag) {
+                        violations
+                            .push(format!("billet --help is missing documented flag `{flag}`"));
+                    }
                 }
             }
-        }
+            Err(e) => violations.push(format!("failed to execute `billet --help`: {e}")),
+        },
+        Err(e) => violations.push(format!(
+            "failed to build/locate `billet` binary for --help audit: {e}"
+        )),
     }
 
     // Verify all 6 official visual assets exist (valid PNGs) and every HTML/Markdown link resolves on disk
@@ -521,13 +546,16 @@ pub fn run_audit() -> ExitCode {
         }
     }
     let mut md_files = vec![PathBuf::from("README.md")];
-    if let Ok(entries) = fs::read_dir("docs") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("md") {
-                md_files.push(p);
+    match fs::read_dir("docs") {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                    md_files.push(p);
+                }
             }
         }
+        Err(e) => violations.push(format!("failed to read `docs` directory: {e}")),
     }
     for md in &md_files {
         let Ok(text) = fs::read_to_string(md) else {

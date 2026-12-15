@@ -45,36 +45,44 @@ pub fn is_windows_reserved_device_name(name: &str) -> bool {
 pub fn is_billet_keyword(s: &str) -> bool {
     matches!(
         s,
-        "proc"
-            | "val"
-            | "mut"
+        "inc"
+            | "use"
+            | "lib"
+            | "export"
             | "const"
+            | "extern"
+            | "as"
             | "data"
             | "flag"
+            | "proc"
+            | "val"
+            | "var"
+            | "mut"
             | "if"
             | "else"
             | "rep"
-            | "for"
             | "in"
+            | "break"
+            | "continue"
             | "cmp"
             | "ret"
-            | "break"
-            | "cont"
-            | "raw"
             | "at_ret"
-            | "zone"
-            | "catch"
             | "trap"
-            | "use"
-            | "inc"
-            | "lib"
-            | "export"
-            | "extern"
-            | "as"
+            | "catch"
+            | "zone"
+            | "raw"
+            | "zero"
             | "true"
             | "false"
-            | "void"
-            | "null"
+            | "_"
+    )
+}
+
+#[must_use]
+fn is_builtin_type_name(s: &str) -> bool {
+    matches!(
+        s,
+        "void"
             | "bool"
             | "byte"
             | "i8"
@@ -90,7 +98,7 @@ pub fn is_billet_keyword(s: &str) -> bool {
     )
 }
 
-/// Shared Billet identifier validator (`[A-Za-z_][A-Za-z0-9_]*` and not a keyword).
+/// Shared Billet identifier validator (`[A-Za-z_][A-Za-z0-9_]*` and not a keyword or built-in type).
 #[must_use]
 pub fn is_valid_billet_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -106,7 +114,7 @@ pub fn is_valid_billet_ident(s: &str) -> bool {
     {
         return false;
     }
-    !is_billet_keyword(s)
+    !is_billet_keyword(s) && !is_builtin_type_name(s)
 }
 
 /// Normalizes a validated package name (e.g. `my-lib`) into a valid Billet module identifier (`my_lib`).
@@ -360,5 +368,23 @@ mod tests {
         assert!(confine_under_root(&tmp, Path::new("../escape")).is_err());
         assert!(confine_under_root(&tmp, Path::new("/abs/escape")).is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v023_bug8_keyword_sync_rejects_var_zero_continue_underscore() {
+        for kw in [
+            "var", "zero", "continue", "_", "inc", "use", "lib", "export",
+        ] {
+            assert!(
+                is_billet_keyword(kw),
+                "expected is_billet_keyword({kw:?}) == true"
+            );
+            assert!(
+                !is_valid_billet_ident(kw),
+                "expected is_valid_billet_ident({kw:?}) == false"
+            );
+        }
+        assert!(is_valid_billet_ident("my_var"));
+        assert!(!is_valid_billet_ident("u64"));
     }
 }

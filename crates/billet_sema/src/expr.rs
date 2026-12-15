@@ -617,6 +617,8 @@ impl<'a> Sema<'a> {
                     let intr = match (m, f) {
                         ("io", "out") => Some(SysIntrinsic::IoOut),
                         ("io", "err") => Some(SysIntrinsic::IoErr),
+                        ("io", "write_raw") => Some(SysIntrinsic::IoWriteRaw),
+                        ("io", "err_raw") => Some(SysIntrinsic::IoErrRaw),
                         ("io", "read") => Some(SysIntrinsic::IoRead),
                         ("io", "clear") => Some(SysIntrinsic::IoClear),
                         ("mem", "copy") => Some(SysIntrinsic::MemCopy),
@@ -690,10 +692,16 @@ impl<'a> Sema<'a> {
                     return target_ty;
                 }
                 if let Some(&arg) = args.first() {
-                    let expected = if matches!(self.ast.expr(arg), Some(Expr::IntLit(_)))
-                        && self.types.is_int(target_ty)
-                    {
-                        Some(target_ty)
+                    let expected = if let Some(Expr::IntLit(v)) = self.ast.expr(arg) {
+                        if self.types.is_int(target_ty) {
+                            if *v > i64::MAX as u64 {
+                                Some(self.types.ty_u64)
+                            } else {
+                                Some(self.types.ty_i64)
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -772,7 +780,10 @@ impl<'a> Sema<'a> {
 
     fn check_intrinsic_call(&mut self, intr: SysIntrinsic, args: &[ExprId], span: Span) -> TyId {
         match intr {
-            SysIntrinsic::IoOut | SysIntrinsic::IoErr => {
+            SysIntrinsic::IoOut
+            | SysIntrinsic::IoErr
+            | SysIntrinsic::IoWriteRaw
+            | SysIntrinsic::IoErrRaw => {
                 for &arg in args {
                     let aty = self.check_expr(arg, None);
                     if aty != self.types.ty_error && !self.types.is_printable(aty) {

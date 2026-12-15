@@ -2,6 +2,27 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.2.3] - 2026-12-15 (Verified Stable Release)
+
+### Audited Cleanroom Release — 20 Confirmed Bug Fixes (`#1–#20`) & 50 New `xtask` Verification Algorithms (`#52–#101`)
+- **Security & Supply Chain (`#1, #2, #3`):**
+  - Added strict `validate_version` in `anvil/src/manifest.rs` and `confine_under_root` in `anvil pkg` preventing path traversal via `manifest.version`.
+  - Added `allow_host_env: bool` (default `false`) to `billet_ir::interp::InterpConfig`, isolating `os.args_count`, `os.arg`, `os.env`, and `os.cwd` in sandboxed IR interpretation.
+  - Hardened `packaging/linux/install.sh` to reject `\`/`<`/`>` in `validate_prefix` and re-validate `PREFIX` before writing shell RC `PATH_BLOCK`.
+- **Compiler, Semantics, `bltL` & Stdlib (`#4, #5, #6, #7, #8`):**
+  - Added raw `io.write_raw` / `io.err_raw` intrinsics for `sys.io.write_stdout` / `write_stderr` so `std.io.println` and `std.io.eprintln` emit exact single-newline bytes (`b"A\n"` instead of `b"A\n\n\n"`).
+  - Enforced `dep_alias_owners` collision checks inside `bltl` dependencies (`E0220`).
+  - Fixed explicit integer literal casts (`u8(256)`, `i64(18446744073709551615)`) in `billet_sema` using natural literal type before `IrOp::Cast`.
+  - Rejected `void!E` in `data` fields, `proc` parameters, locals, arrays, and slices while preserving `-> void!E` return types.
+  - Synchronized `anvil/src/safe_path.rs::is_billet_keyword` 1-to-1 with `crates/billet_lexer/src/lib.rs` (30 keywords including `var`, `zero`, `continue`, `_`).
+- **x86-64 Runtime & CLI (`#9, #10, #11, #12, #13`):**
+  - Added Linux `.so` `/proc/self/cmdline` streaming fallback for `os.args_count` and `os.arg`, and replaced the 16 KB stack buffer in `/proc/self/environ` with a 4096-byte streaming state machine supporting `> 32 KB` environments.
+  - Fixed Win64 `os.env`/`os.cwd` and Linux `os.cwd` exact `out_len >= 4096` off-by-one `BufferTooSmall`.
+  - Replaced all raw `println!` calls in `anvil/src/main.rs` and `billet test` with `write_stdout_safe` (zero `rc=101` panics on `EPIPE`/`ENOSPC`).
+- **Packaging, Docs & `xtask` (`#14–#20` + Algorithms `#52–#101`):**
+  - Anchored `SHA256SUMS.txt` lookup in `install.sh` with exact `awk -v f="${ARCHIVE_NAME}"`, synced `docs/ANVIL.md` and `docs/bltL.md`, and eliminated all stub/dead/fail-open checks across `xtask`.
+  - Implemented 50 new specialized verification algorithms (`#52–#101`) across `verify_compiler_ext.rs`, `verify_bltl_ext.rs`, `verify_codegen_ext.rs`, `verify_runtime_ext.rs`, `verify_anvil_ext.rs`, and `verify_pkg_ext.rs`, bringing `cargo xtask verify-all` to `101/101`.
+
 ## [0.2.2] - 2026-12-15 (Verified Stable Release)
 
 ### Audited Cleanroom Release — 32 Confirmed Fixes (`#1–#32`), 7 Architectural Refactorings, 10 Proactive Defenses & 20 New `xtask` Verification Algorithms (`#32–#51`)

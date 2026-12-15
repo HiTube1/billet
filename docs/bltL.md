@@ -2,7 +2,7 @@
   <img src="../assets/bltl-banner.png" alt="bltL Library Interface Format" width="760">
 </p>
 
-# `bltL` — Billet Library Interface Specification (`v0.2.0.54`)
+# `bltL` — Billet Library Interface Specification (`v0.2.3`)
 
 `bltL` (`.bltl`) is Billet's native, memory-safe library interface format implemented in the standalone `bltl/` workspace crate (`billet_bltl`). Unlike C/C++ textual `.h` headers, `.bltl` files are parsed into typed ASTs with zero preprocessor macros and verified strictly against their companion `.blt` implementations.
 

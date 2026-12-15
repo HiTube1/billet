@@ -11,7 +11,7 @@ use billet_diag::{DiagBag, Diagnostic};
 use billet_span::{Span, StringInterner, SymId};
 use scope::{LocalBinding, ScopeStack};
 use std::collections::{HashMap, HashSet};
-use ty::{DataId, FlagId, LocalId, ProcId, TyId, TypeArena};
+use ty::{DataId, FlagId, LocalId, ProcId, Ty, TyId, TypeArena};
 
 pub const MAX_TYPE_DEPTH: usize = 256;
 
@@ -19,6 +19,8 @@ pub const MAX_TYPE_DEPTH: usize = 256;
 pub enum SysIntrinsic {
     IoOut,
     IoErr,
+    IoWriteRaw,
+    IoErrRaw,
     IoRead,
     IoClear,
     MemCopy,
@@ -317,7 +319,12 @@ impl<'a> Sema<'a> {
     }
 
     pub(crate) fn require_value_type(&mut self, ty: TyId, span: Span, context: &str) {
-        if ty == self.types.ty_void {
+        if ty == self.types.ty_void
+            || matches!(
+                self.types.get(ty),
+                Ty::ErrorUnion { ok, .. } if ok == self.types.ty_void
+            )
+        {
             self.error("E0207", span, format!("`void` is not allowed in {context}"));
         }
     }

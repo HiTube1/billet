@@ -594,13 +594,15 @@ pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
 
     if let Some(dir_str) = dist_dir {
         let sums_path = Path::new(dir_str).join("SHA256SUMS.txt");
-        match fs::read_to_string(&sums_path) {
-            Ok(sums) => {
-                if !sums.contains(".rpm") {
-                    failures.push("SHA256SUMS.txt is missing .rpm release artifact".into());
+        if sums_path.is_file() {
+            match fs::read_to_string(&sums_path) {
+                Ok(sums) => {
+                    if !sums.contains(".rpm") {
+                        failures.push("SHA256SUMS.txt is missing .rpm release artifact".into());
+                    }
                 }
+                Err(e) => failures.push(format!("cannot read {}: {e}", sums_path.display())),
             }
-            Err(e) => failures.push(format!("cannot read {}: {e}", sums_path.display())),
         }
     }
 

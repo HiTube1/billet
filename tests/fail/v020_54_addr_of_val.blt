@@ -1,0 +1,9 @@
+// expect-error: E0212
+proc main() -> i32 {
+    val x: i64 = 10
+    val p: i64* = &x
+    raw {
+        *p = 99
+    }
+    ret i32(x)
+}

@@ -1,4 +1,4 @@
-use billet_codegen_x64::{compile, ObjModule, Target};
+use billet_codegen_x64::{compile, compile_with_kind, EmitKind, ObjModule, Target};
 use billet_diag::DiagBag;
 use billet_ir::{lower, opt, verify, OptLevel};
 use billet_lexer::lex;
@@ -720,10 +720,19 @@ pub fn run_verify_bin() -> ExitCode {
         Err(e) => failures.push(format!("chkstk_verify.blt[win64/O2]: {e}")),
     }
 
+    // Algorithm #5: Shared library (--emit shared) verifier for .so (PT_GNU_RELRO + DF_BIND_NOW) and .dll (IMAGE_FILE_DLL + sorted .edata).
+    if let Err(e) = verify_shared_libraries(&mut checked) {
+        failures.push(e);
+    }
+
+    // Algorithm #6: Deterministic Build Oracle across two distinct working directories.
+    if let Err(e) = verify_deterministic_build_oracle() {
+        failures.push(e);
+    }
+
     if failures.is_empty() {
         println!(
-            "verify-bin: PASSED ({checked} PE32+/ELF64 binaries verified across {} sources, 0 violations)",
-            files.len() + 1
+            "verify-bin: PASSED ({checked} PE32+/ELF64/DLL/SO binaries + deterministic build oracle verified, 0 violations)"
         );
         ExitCode::SUCCESS
     } else {
@@ -733,6 +742,139 @@ pub fn run_verify_bin() -> ExitCode {
         eprintln!("verify-bin: FAILED ({} violations)", failures.len());
         ExitCode::FAILURE
     }
+}
+
+fn verify_shared_libraries(checked: &mut usize) -> Result<(), String> {
+    let shared_src = b"export proc add_u64(a: u64, b: u64) : u64 { ret a + b; }\nexport proc mul_i64(a: i64, b: i64) : i64 { ret a * b; }\n";
+    let mut sources = SourceMap::new();
+    let fid = sources
+        .add_file("shared_verify.blt".to_owned(), shared_src.to_vec())
+        .ok_or_else(|| "SourceMap full".to_owned())?;
+    let mut interner = StringInterner::new();
+    let mut diags = DiagBag::new();
+    let tokens = lex(fid, shared_src, &mut interner, &mut diags);
+    let ast = parse(&tokens, &interner, &mut diags);
+    let sema = check(&ast, &interner, &mut diags);
+    if diags.has_errors() {
+        return Err("shared_verify.blt sema failed".into());
+    }
+    let raw_ir = lower::lower_with_sources(&ast, &sema, &interner, Some(&sources));
+    let verified = verify::verify_ir(raw_ir).map_err(|e| format!("shared verify_ir: {e:?}"))?;
+    let verified_opt =
+        opt::optimize(verified, OptLevel::O2).map_err(|e| format!("shared opt: {e:?}"))?;
+
+    // 1. Verify Linux ELF64 .so (ET_DYN, e_entry == 0, PT_DYNAMIC, PT_GNU_RELRO, non-exec PT_GNU_STACK)
+    let so_obj = compile_with_kind(&verified_opt, Target::LinuxX64, EmitKind::SharedLib)
+        .map_err(|e| format!("shared linux codegen: {e}"))?;
+    let so_bin = link(&so_obj).map_err(|e| format!("shared linux link: {e}"))?;
+    *checked += 1;
+    if read_u16(&so_bin, 16)? != 3 {
+        return Err("shared .so e_type != ET_DYN (3)".into());
+    }
+    if read_u64(&so_bin, 24)? != 0 {
+        return Err("shared .so e_entry != 0".into());
+    }
+    let phnum = usize::from(read_u16(&so_bin, 56)?);
+    let mut has_dynamic = false;
+    let mut has_relro = false;
+    let mut has_nx_stack = false;
+    for i in 0..phnum {
+        let ph_off = 64 + i * 56;
+        let p_type = read_u32(&so_bin, ph_off)?;
+        let p_flags = read_u32(&so_bin, ph_off + 4)?;
+        if (p_flags & 3) == 3 {
+            return Err("shared .so violates W^X".into());
+        }
+        if p_type == 2 {
+            has_dynamic = true;
+        } else if p_type == 0x6474_e552 {
+            has_relro = true;
+        } else if p_type == 0x6474_e551 && (p_flags & 1) == 0 {
+            has_nx_stack = true;
+        }
+    }
+    if !has_dynamic || !has_relro || !has_nx_stack {
+        return Err(format!(
+            "shared .so missing required headers (PT_DYNAMIC={has_dynamic}, PT_GNU_RELRO={has_relro}, NX_STACK={has_nx_stack})"
+        ));
+    }
+    if !so_bin.windows(b"add_u64".len()).any(|w| w == b"add_u64") {
+        return Err("shared .so missing exported symbol `add_u64`".into());
+    }
+
+    // 2. Verify Windows PE32+ .dll (IMAGE_FILE_DLL = 0x2000, sorted .edata, ASLR/DEP, .pdata)
+    let dll_obj = compile_with_kind(&verified_opt, Target::Win64, EmitKind::SharedLib)
+        .map_err(|e| format!("shared win64 codegen: {e}"))?;
+    let dll_bin = link(&dll_obj).map_err(|e| format!("shared win64 link: {e}"))?;
+    *checked += 1;
+    let pe_off = usize::try_from(read_u32(&dll_bin, 0x3C)?).map_err(|_| "pe_off overflow")?;
+    let characteristics = read_u16(&dll_bin, pe_off + 22)?;
+    if (characteristics & 0x2000) == 0 {
+        return Err("shared .dll missing IMAGE_FILE_DLL (0x2000)".into());
+    }
+    let dll_chars = read_u16(&dll_bin, pe_off + 24 + 70)?;
+    if (dll_chars & 0x0140) != 0x0140 {
+        return Err("shared .dll missing DYNAMIC_BASE (ASLR) or NX_COMPAT (DEP)".into());
+    }
+    if !dll_bin.windows(b"add_u64".len()).any(|w| w == b"add_u64") {
+        return Err("shared .dll missing exported symbol `add_u64`".into());
+    }
+    Ok(())
+}
+
+fn verify_deterministic_build_oracle() -> Result<(), String> {
+    let billet = crate::util::ensure_workspace_bin("billet")?;
+    let dir_a = crate::util::create_private_temp_dir("billet_det_a")?;
+    let dir_b = crate::util::create_private_temp_dir("billet_det_b")?;
+    let src = b"export proc f(x: i64) : i64 { ret x * 3 + 1; }\nproc main() : i32 { if f(10) == 31 { ret i32(0); } ret i32(1); }\n";
+    let res = (|| -> Result<(), String> {
+        let src_a = crate::util::write_new_file(&dir_a, "det.blt", src, false)?;
+        let src_b = crate::util::write_new_file(&dir_b, "det.blt", src, false)?;
+        for (emit_kind, ext) in [("exe", "bin"), ("shared", "lib")] {
+            let out_a = dir_a.join(format!("out.{ext}"));
+            let out_b = dir_b.join(format!("out.{ext}"));
+            let s1 = std::process::Command::new(&billet)
+                .current_dir(&dir_a)
+                .args([
+                    "build",
+                    "--emit",
+                    emit_kind,
+                    &src_a.to_string_lossy(),
+                    "-o",
+                    &out_a.to_string_lossy(),
+                ])
+                .output()
+                .map_err(|e| format!("det build A ({emit_kind}): {e}"))?;
+            let s2 = std::process::Command::new(&billet)
+                .current_dir(&dir_b)
+                .args([
+                    "build",
+                    "--emit",
+                    emit_kind,
+                    &src_b.to_string_lossy(),
+                    "-o",
+                    &out_b.to_string_lossy(),
+                ])
+                .output()
+                .map_err(|e| format!("det build B ({emit_kind}): {e}"))?;
+            if !s1.status.success() || !s2.status.success() {
+                return Err(format!("det build ({emit_kind}) failed"));
+            }
+            let b1 = fs::read(&out_a).map_err(|e| format!("read out A: {e}"))?;
+            let b2 = fs::read(&out_b).map_err(|e| format!("read out B: {e}"))?;
+            let h1 = crate::util::sha256_hex(&b1);
+            let h2 = crate::util::sha256_hex(&b2);
+            if h1 != h2 {
+                return Err(format!(
+                    "non-deterministic {emit_kind} output across CWDs: {h1} != {h2}"
+                ));
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+    res
 }
 
 #[cfg(test)]

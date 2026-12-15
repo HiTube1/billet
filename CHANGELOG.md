@@ -2,6 +2,31 @@
 
 All notable changes to Billet will be documented in this file.
 
+## [0.2.0.54] - 2026-12-15 (Beta / Unverified)
+
+> [!WARNING]
+> **Beta / Unverified Pre-Release**: This release contains major security, compiler, `bltL`, and `Anvil` upgrades and has not yet completed independent final audit. For a verified stable release, use `v0.1.5.848`.
+
+### Hardening, Architecture Refactor & 37 Verified Fixes (`#1–#37`)
+- **Workspace Layout**: Extracted `bltl/` (`billet_bltl`) and `anvil/` (`anvil_cli`) to workspace root alongside `crates/` and `xtask/`.
+- **P0 Compiler, Codegen & Memory Safety (`#1`, `#19`, `#21`, `#29`)**:
+  - Fixed Linux `fs.read`/`fs.write` `SIGSEGV` by preserving `out_n_ptr` across `syscall` in callee-saved `R12` + added static **Syscall Clobber & Register Liveness Verifier** (`syscall_verify.rs`).
+  - Added `NULL` guards for `envp`/`argv` in Linux `.so` shared libraries (`runtime/os.rs`).
+  - Enforced fail-closed C-ABI struct validation (`1|2|4|8` byte integer/bool/ptr/flag structs only; `E0221` for unsupported aggregates).
+  - Closed safe-code Stack Use-After-Return (CWE-562) bypass on rvalue/temporary array sub-slices (`[10, 20, 30][0..2]`).
+- **Real `bltL` Library Stack (`#5`, `#6`, `#8`, `#10`, `#25`, `#26`)**:
+  - Created real on-disk `lib/sys/{fs,io,os,mem}.{bltl,blt}` wrappers and removed all `inc sys.*` lines from `lib/std/*`.
+  - Scoped `use` aliases lexically per module with local-shadowing awareness (eliminating transitive leaks and `sys.*` collisions); canonicalized and root-confined `find_companion_blt`.
+  - Fixed `std.math.abs`/`gcd` for `i64::MIN`, `std.io.read_line` byte-by-byte loop with `\r` stripping, and Win64 `SetLastError(0)` + NUL buffer sizing for `os.env`/`os.cwd`.
+- **Anvil Identity & Supply-Chain Hardening (`#3`, `#4`, `#7`, `#9`, `#20`, `#24`, `#27`)**:
+  - Native `anvil.spec`, cryptographic `anvil.seal`, `out/` output directory, `kind = "app" | "bltl" | "dylib"`, and `[anvil] PASS X/Y (<ms>ms)` test runner.
+  - Pure-`std` RFC 1951 DEFLATE (`method 8`) ZIP Inflate decoder with CRC-32 and zip-bomb caps, atomic `libs/.staging-*` swap on `anvil add`, atomic symlink-safe `anvil pkg -o`, strict `anvil.seal` verification on build/run/test, and foreign-target `anvil run` rejection.
+- **Linker, IR, Sema & CLI (`#22`, `#23`, `#28`, `#30`, `#31`, `#32`, `#33`)**:
+  - Added `PT_GNU_RELRO` + `DT_FLAGS(DF_BIND_NOW)` + `DT_FLAGS_1(DF_1_NOW)` to dynamic ELF64 executables and `.so` libraries.
+  - Added `extern "C"` library/symbol name validation, `&val` immutability enforcement, narrow-integer folding normalization in `opt.rs`, `__billet_trap_bounds` on `Expr::Slice`, `IrOp::Load` DCE preservation, and `--emit shared` CLI `--help` parity.
+- **10-Algorithm `xtask` Verification Suite (`#35`, `#36`, `#37`)**: Upgraded `audit`, `verify-bin`, `fuzz`, and added `stdlib-test`, `anvil-fuzz`, `ffi-matrix`, `verify-release`, and `gen-ico`.
+- **Packaging, Licenses & Beta Release (`#2`, `#11–#18`, `#34`)**: Deleted redundant root `LICENSE`, restored complete verbatim Apache-2.0 `LICENSE-APACHE`, added `x86_64-unknown-linux-musl` static Linux builds, FHS `.deb`/`.rpm` with `ldconfig`, WiX v4/v5 `.msi` with `billet.ico`, and fail-closed `install.sh`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Full Ecosystem Release: `sys.fs`/`sys.os`, `bltL`, Real `.dll`/`.so` FFI, `Anvil` & Packaging

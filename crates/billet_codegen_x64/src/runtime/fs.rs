@@ -473,6 +473,10 @@ fn emit_fs_rw(
         }
         Target::LinuxX64 => {
             // rdi = fd, rsi = ptr, rdx = len, rcx = out_n_ptr
+            // Save out_n_ptr in callee-saved R12 because `syscall` clobbers RCX and R11.
+            // Pushing 1 register also 16-byte aligns RSP for any call to __billet_map_fs_err.
+            enc.push_r64(Reg::R12);
+            enc.mov_r64_r64(Reg::R12, Reg::Rcx);
             let retry = enc.pos();
             enc.mov_r32_imm32(Reg::Rax, u32::from(is_write)); // 0 = SYS_read, 1 = SYS_write
             enc.syscall();
@@ -481,8 +485,9 @@ fn emit_fs_rw(
             enc.patch_rel32_local(je_eintr, retry)?;
             enc.cmp_r64_imm32(Reg::Rax, -4095);
             let jae_err = enc.jcc_rel32(CondCode::Ae);
-            enc.mov_mem_r64(Reg::Rcx, 0, Reg::Rax);
+            enc.mov_mem_r64(Reg::R12, 0, Reg::Rax);
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
+            enc.pop_r64(Reg::R12);
             enc.ret();
 
             let l_err = enc.pos();
@@ -496,6 +501,7 @@ fn emit_fs_rw(
                     target_sym: "__billet_map_fs_err".into(),
                 },
             )?;
+            enc.pop_r64(Reg::R12);
             enc.ret();
         }
     }

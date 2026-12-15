@@ -354,12 +354,16 @@ impl<'a> Sema<'a> {
             }
             UnaryOp::AddrOf => {
                 let t = self.check_expr(operand, None);
-                if t != self.types.ty_error && !self.is_lvalue(operand) {
-                    self.error(
-                        "E0218",
-                        span,
-                        "cannot take address of non-lvalue expression",
-                    );
+                if t != self.types.ty_error {
+                    if !self.is_lvalue(operand) {
+                        self.error(
+                            "E0218",
+                            span,
+                            "cannot take address of non-lvalue expression",
+                        );
+                    } else {
+                        self.check_lvalue_mutable(operand, span);
+                    }
                 }
                 self.types.intern(Ty::Ptr(t))
             }

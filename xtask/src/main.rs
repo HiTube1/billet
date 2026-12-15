@@ -1,9 +1,14 @@
 #![allow(clippy::indexing_slicing)]
 
+mod anvil_fuzz;
 mod audit;
 mod cov;
+mod ffi_matrix;
 mod fuzz;
+mod stdlib_test;
+mod util;
 mod verify_bin;
+mod verify_release;
 
 use std::env;
 use std::process::{Command, ExitCode};
@@ -42,17 +47,39 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            if audit::run_audit() != ExitCode::SUCCESS {
-                return ExitCode::FAILURE;
+            for step_rc in [
+                audit::run_audit(),
+                verify_bin::run_verify_bin(),
+                fuzz::run_fuzz(42, 1000),
+                stdlib_test::run_stdlib_test(),
+                anvil_fuzz::run_anvil_fuzz(),
+                ffi_matrix::run_ffi_matrix(),
+            ] {
+                if step_rc != ExitCode::SUCCESS {
+                    return ExitCode::FAILURE;
+                }
             }
-            if verify_bin::run_verify_bin() != ExitCode::SUCCESS {
-                return ExitCode::FAILURE;
-            }
-            fuzz::run_fuzz(42, 1000)
+            ExitCode::SUCCESS
         }
         Some("audit") => audit::run_audit(),
         Some("coverage") => cov::run_coverage(),
         Some("verify-bin") => verify_bin::run_verify_bin(),
+        Some("stdlib-test") => stdlib_test::run_stdlib_test(),
+        Some("anvil-fuzz") => anvil_fuzz::run_anvil_fuzz(),
+        Some("ffi-matrix") => ffi_matrix::run_ffi_matrix(),
+        Some("gen-ico") => verify_release::run_gen_ico(),
+        Some("verify-release") => {
+            let mut dist_dir: Option<&str> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                if args[i] == "--dir" {
+                    i += 1;
+                    dist_dir = args.get(i).map(String::as_str);
+                }
+                i += 1;
+            }
+            verify_release::run_verify_release(dist_dir)
+        }
         Some("fuzz") => {
             let mut seed: u64 = 42;
             let mut iters: usize = 1000;
@@ -85,7 +112,7 @@ fn main() -> ExitCode {
             fuzz::run_fuzz(seed, iters)
         }
         _ => {
-            eprintln!("usage: cargo xtask <ci|audit|coverage|verify-bin|fuzz [--seed N] [--iters|--seeds N]>");
+            eprintln!("usage: cargo xtask <ci|audit|coverage|verify-bin|fuzz|stdlib-test|anvil-fuzz|ffi-matrix|verify-release [--dir DIR]|gen-ico>");
             ExitCode::FAILURE
         }
     }

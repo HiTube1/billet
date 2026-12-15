@@ -1,4 +1,4 @@
-inc sys.fs
+use sys.fs
 
 export proc read_all(path: byte[], buf: mut byte[]) -> u64!FsErr {
     val h: u64 = fs.open_read(path) catch e {
@@ -67,4 +67,22 @@ export proc copy_file(src_path: byte[], dst_path: byte[]) -> u64!FsErr {
         copied = copied + n
     }
     ret copied
+}
+
+export proc exists(path: byte[]) -> bool {
+    ret fs.exists(path)
+}
+
+export proc remove(path: byte[]) -> void!FsErr {
+    fs.remove(path) catch e {
+        trap e
+    }
+    ret
+}
+
+export proc mkdir(path: byte[]) -> void!FsErr {
+    fs.mkdir(path) catch e {
+        trap e
+    }
+    ret
 }

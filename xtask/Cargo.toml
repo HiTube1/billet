@@ -14,6 +14,7 @@ billet_linker = { path = "../crates/billet_linker" }
 billet_parser = { path = "../crates/billet_parser" }
 billet_sema = { path = "../crates/billet_sema" }
 billet_span = { path = "../crates/billet_span" }
+billet_bltl = { path = "../bltl" }
 
 [lints]
 workspace = true

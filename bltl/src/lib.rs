@@ -1,8 +1,12 @@
+#![forbid(unsafe_code)]
+
+pub mod safe_path;
+
 use crate::safe_path::{is_symlink_or_reparse, read_source_capped, SafeRelPath};
 use billet_ast::{
     AstModule, AtRetBody, Block, BlockId, CmpArm, CmpArmBody, ConstDecl, DataDecl, ElseBranch,
-    Expr, ExprId, ExternBlock, ExternProcDecl, FieldDecl, ModAlias, Param, Pattern, ProcDecl,
-    RepKind, Stmt, StmtId, TypeId, TypeNode,
+    Expr, ExprId, ExternBlock, ExternProcDecl, FieldDecl, Param, Pattern, ProcDecl, RepKind, Stmt,
+    StmtId, TypeId, TypeNode,
 };
 use billet_diag::{DiagBag, Diagnostic};
 use billet_lexer::lex;
@@ -21,7 +25,6 @@ enum VisitState {
 
 #[derive(Clone)]
 struct LoadedModInfo {
-    full_path: String,
     alias: SymId,
     /// Exported `(short_name, mangled_name)` for procs, consts, flags, externs.
     members: Vec<(SymId, SymId)>,
@@ -91,21 +94,20 @@ impl ModuleLoader {
         }
         if let Ok(exe) = env::current_exe() {
             if let Some(bin_dir) = exe.parent() {
-                for ancestor in [
-                    bin_dir.join("lib").join("std"),
-                    bin_dir.join("..").join("lib").join("std"),
-                    bin_dir.join("..").join("..").join("lib").join("std"),
-                    bin_dir
-                        .join("..")
-                        .join("..")
-                        .join("..")
-                        .join("lib")
-                        .join("std"),
+                for base in [
+                    bin_dir.join("lib"),
+                    bin_dir.join("..").join("lib"),
+                    bin_dir.join("..").join("..").join("lib"),
+                    bin_dir.join("..").join("..").join("..").join("lib"),
                 ] {
-                    if ancestor.is_dir() {
-                        if let Ok(canon) = fs::canonicalize(&ancestor) {
-                            if !std_dirs.contains(&canon) {
-                                std_dirs.push(canon);
+                    if base.is_dir() {
+                        if let Ok(canon_lib) = fs::canonicalize(&base) {
+                            if !search_dirs.contains(&canon_lib) {
+                                search_dirs.push(canon_lib.clone());
+                            }
+                            let std_sub = canon_lib.join("std");
+                            if std_sub.is_dir() && !std_dirs.contains(&std_sub) {
+                                std_dirs.push(std_sub);
                             }
                         }
                     }
@@ -114,9 +116,21 @@ impl ModuleLoader {
         }
         #[cfg(not(windows))]
         {
-            let sys_std = PathBuf::from("/usr/share/billet/lib/std");
-            if sys_std.is_dir() {
-                std_dirs.push(sys_std);
+            for sys_base in [
+                PathBuf::from("/usr/lib/billet/lib"),
+                PathBuf::from("/usr/share/billet/lib"),
+            ] {
+                if sys_base.is_dir() {
+                    if let Ok(canon_lib) = fs::canonicalize(&sys_base) {
+                        if !search_dirs.contains(&canon_lib) {
+                            search_dirs.push(canon_lib.clone());
+                        }
+                        let std_sub = canon_lib.join("std");
+                        if std_sub.is_dir() && !std_dirs.contains(&std_sub) {
+                            std_dirs.push(std_sub);
+                        }
+                    }
+                }
             }
         }
 
@@ -195,6 +209,23 @@ impl ModuleLoader {
             rewrite_type_refs_in_module(root_ast, &root_type_rewrites);
         }
 
+        // Rewrite root's own `use` alias member accesses (`alias.member` -> `mangled_ident`)
+        // BEFORE merging dependencies so root aliases never collide with `inc sys.*` inside `lib/sys/*`.
+        let mut root_mod_aliases: BTreeMap<SymId, BTreeMap<SymId, SymId>> = BTreeMap::new();
+        for (path_syms, _) in &root_uses {
+            let full_path = join_syms(path_syms, interner);
+            if let Some(info) = self.loaded.get(&full_path) {
+                let entry = root_mod_aliases.entry(info.alias).or_default();
+                for &(short, mangled) in &info.members {
+                    entry.insert(short, mangled);
+                }
+            }
+        }
+        if !root_mod_aliases.is_empty() {
+            rewrite_root_use_aliases(root_ast, &root_mod_aliases);
+        }
+        root_ast.incs.retain(|inc| !inc.is_use);
+
         // Merge loaded modules in deterministic topological order
         let mut merged_sys_incs: BTreeSet<String> = BTreeSet::new();
         for inc in &root_ast.incs {
@@ -216,19 +247,6 @@ impl ModuleLoader {
                 &mut merged_sys_incs,
                 interner,
             );
-        }
-
-        // Attach ModAliases for root's `use` statements
-        for (path_syms, span) in &root_uses {
-            let full_path = join_syms(path_syms, interner);
-            if let Some(info) = self.loaded.get(&full_path) {
-                root_ast.mod_aliases.push(ModAlias {
-                    alias: info.alias,
-                    full_path: info.full_path.clone(),
-                    members: info.members.clone(),
-                    span: *span,
-                });
-            }
         }
     }
 
@@ -257,7 +275,7 @@ impl ModuleLoader {
         self.state
             .insert(full_path.to_owned(), VisitState::Visiting);
 
-        let Some(bltl_path) = self.find_bltl_file(full_path) else {
+        let Some((bltl_path, allowed_root)) = self.find_bltl_file(full_path) else {
             diags.push(Diagnostic::error(
                 "E0200",
                 use_span,
@@ -381,7 +399,7 @@ impl ModuleLoader {
         let mut combined_ast = bltl_ast;
 
         if needs_impl {
-            let Some(blt_path) = find_companion_blt(&bltl_path) else {
+            let Some(blt_path) = find_companion_blt(&bltl_path, &allowed_root) else {
                 diags.push(Diagnostic::error(
                     "E0222",
                     use_span,
@@ -498,7 +516,6 @@ impl ModuleLoader {
         self.loaded.insert(
             full_path.to_owned(),
             LoadedModInfo {
-                full_path: full_path.to_owned(),
                 alias: alias_sym,
                 members,
                 exported_types,
@@ -510,14 +527,20 @@ impl ModuleLoader {
         self.state.insert(full_path.to_owned(), VisitState::Visited);
     }
 
-    fn find_bltl_file(&self, full_path: &str) -> Option<PathBuf> {
+    fn find_bltl_file(&self, full_path: &str) -> Option<(PathBuf, PathBuf)> {
         let rel_str = format!("{}.bltl", full_path.replace('.', "/"));
         let safe_rel = SafeRelPath::parse(&rel_str).ok()?;
 
-        // Search order 1 & 2: project include/, libs/<dep>/include/, -I <dir>
+        // Search order 1 & 2: project include/, libs/<dep>/include/, -I <dir>, SDK lib/
         for root in &self.search_dirs {
             if let Some(found) = confined_file(root, safe_rel.as_path()) {
-                return Some(found);
+                let confine_root = if root.file_name().and_then(|n| n.to_str()) == Some("include") {
+                    root.parent()
+                        .map_or_else(|| root.clone(), Path::to_path_buf)
+                } else {
+                    root.clone()
+                };
+                return Some((found, confine_root));
             }
         }
 
@@ -527,7 +550,7 @@ impl ModuleLoader {
             if let Ok(std_safe_rel) = SafeRelPath::parse(&std_rel_str) {
                 for root in &self.std_dirs {
                     if let Some(found) = confined_file(root, std_safe_rel.as_path()) {
-                        return Some(found);
+                        return Some((found, root.clone()));
                     }
                 }
             }
@@ -549,7 +572,7 @@ fn find_anvil_project_root(entry_file: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| env::current_dir().ok())?;
     let mut cur = Some(start.as_path());
     while let Some(dir) = cur {
-        if dir.join("billet.toml").is_file() {
+        if dir.join("anvil.spec").is_file() || dir.join("billet.toml").is_file() {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();
@@ -571,15 +594,26 @@ fn confined_file(root: &Path, rel: &Path) -> Option<PathBuf> {
     Some(canon_cand)
 }
 
-fn find_companion_blt(bltl_path: &Path) -> Option<PathBuf> {
+fn confined_existing_file(canon_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let canon_cand = fs::canonicalize(candidate).ok()?;
+    if !canon_cand.starts_with(canon_root) {
+        return None;
+    }
+    Some(canon_cand)
+}
+
+fn find_companion_blt(bltl_path: &Path, allowed_root: &Path) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(allowed_root).ok()?;
     // 1. Sibling `<mod>.blt` right next to `<mod>.bltl`
     let sibling = bltl_path.with_extension("blt");
-    if let Ok(meta) = fs::symlink_metadata(&sibling) {
-        if !is_symlink_or_reparse(&meta) && meta.is_file() {
-            return Some(sibling);
-        }
+    if let Some(found) = confined_existing_file(&canon_root, &sibling) {
+        return Some(found);
     }
-    // 2. Anvil `--lib` layout: `include/<name>.bltl` -> `src/<name>.blt` or `src/lib.blt`
+    // 2. Anvil `--lib` / `bltl` layout: `include/<name>.bltl` -> `src/<name>.blt` or `src/lib.blt`
     if let (Some(parent), Some(stem)) = (bltl_path.parent(), bltl_path.file_stem()) {
         if parent.file_name().and_then(|n| n.to_str()) == Some("include") {
             if let Some(proj) = parent.parent() {
@@ -588,10 +622,8 @@ fn find_companion_blt(bltl_path: &Path) -> Option<PathBuf> {
                         .join(format!("{}.blt", stem.to_string_lossy())),
                     proj.join("src").join("lib.blt"),
                 ] {
-                    if let Ok(meta) = fs::symlink_metadata(&cand) {
-                        if !is_symlink_or_reparse(&meta) && meta.is_file() {
-                            return Some(cand);
-                        }
+                    if let Some(found) = confined_existing_file(&canon_root, &cand) {
+                        return Some(found);
                     }
                 }
             }
@@ -754,6 +786,8 @@ fn combine_bltl_and_blt(bltl: &mut AstModule, blt: &AstModule) {
         dst: bltl,
         sym_map: HashMap::new(),
         type_map: HashMap::new(),
+        mod_aliases: HashMap::new(),
+        local_bindings: HashSet::new(),
     };
     let existing_consts: HashSet<SymId> = cloner.dst.consts.iter().map(|c| c.name).collect();
     let existing_datas: HashSet<SymId> = cloner.dst.datas.iter().map(|d| d.name).collect();
@@ -859,7 +893,9 @@ fn merge_dep_into_root(
         }
     }
 
-    // Also resolve transitive `use` type names inside `dep`
+    // Resolve transitive `use` type names & module-local aliases strictly scoped to `dep`
+    // (never leaked into `root.mod_aliases`!).
+    let mut dep_mod_aliases: HashMap<SymId, HashMap<SymId, SymId>> = HashMap::new();
     for inc in &dep.incs {
         if inc.is_use {
             let full = join_syms(&inc.path, interner);
@@ -867,13 +903,10 @@ fn merge_dep_into_root(
                 for &(short, mangled) in &info.exported_types {
                     type_map.entry(short).or_insert(mangled);
                 }
-                // Register transitive ModAlias so `dep` bodies can call `other.fn()`
-                root.mod_aliases.push(ModAlias {
-                    alias: info.alias,
-                    full_path: info.full_path.clone(),
-                    members: info.members.clone(),
-                    span: inc.span,
-                });
+                let entry = dep_mod_aliases.entry(info.alias).or_default();
+                for &(member, mangled) in &info.members {
+                    entry.insert(member, mangled);
+                }
             }
         }
     }
@@ -883,6 +916,8 @@ fn merge_dep_into_root(
         dst: root,
         sym_map,
         type_map,
+        mod_aliases: dep_mod_aliases,
+        local_bindings: HashSet::new(),
     };
 
     for c in &dep.consts {
@@ -990,6 +1025,8 @@ struct AstCloner<'a, 'b> {
     dst: &'b mut AstModule,
     sym_map: HashMap<SymId, SymId>,
     type_map: HashMap<SymId, SymId>,
+    mod_aliases: HashMap<SymId, HashMap<SymId, SymId>>,
+    local_bindings: HashSet<SymId>,
 }
 
 impl<'a, 'b> AstCloner<'a, 'b> {
@@ -1064,10 +1101,15 @@ impl<'a, 'b> AstCloner<'a, 'b> {
             Some(rt) => Some(self.clone_type(rt)?),
             None => None,
         };
+        let prev_locals = self.local_bindings.clone();
+        for pm in &p.params {
+            self.local_bindings.insert(pm.name);
+        }
         let body = match p.body {
             Some(b) => Some(self.clone_block(b)?),
             None => None,
         };
+        self.local_bindings = prev_locals;
         Some(ProcDecl {
             is_export: p.is_export,
             is_raw: p.is_raw,
@@ -1268,10 +1310,21 @@ impl<'a, 'b> AstCloner<'a, 'b> {
                 start: self.clone_expr(start)?,
                 end: self.clone_expr(end)?,
             },
-            Expr::Field { base, field } => Expr::Field {
-                base: self.clone_expr(base)?,
-                field,
-            },
+            Expr::Field { base, field } => {
+                if let Some(Expr::Ident(alias_sym)) = self.src.expr(base) {
+                    if !self.local_bindings.contains(alias_sym) {
+                        if let Some(member_map) = self.mod_aliases.get(alias_sym) {
+                            if let Some(&mangled) = member_map.get(&field) {
+                                return self.dst.alloc_expr(Expr::Ident(mangled), span);
+                            }
+                        }
+                    }
+                }
+                Expr::Field {
+                    base: self.clone_expr(base)?,
+                    field,
+                }
+            }
             Expr::StructLit { name, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (fname, fval, fspan) in fields {
@@ -1311,5 +1364,249 @@ impl<'a, 'b> AstCloner<'a, 'b> {
             Expr::AlignOf(t) => Expr::AlignOf(self.clone_type(t)?),
         };
         self.dst.alloc_expr(mapped, span)
+    }
+}
+
+fn rewrite_root_use_aliases(
+    ast: &mut AstModule,
+    mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
+) {
+    let mut proc_locals: Vec<(usize, BTreeSet<SymId>)> = Vec::with_capacity(ast.procs.len());
+    for (idx, p) in ast.procs.iter().enumerate() {
+        let mut locals = BTreeSet::new();
+        for param in &p.params {
+            locals.insert(param.name);
+        }
+        if let Some(body) = p.body {
+            collect_block_locals(ast, body, &mut locals);
+        }
+        proc_locals.push((idx, locals));
+    }
+
+    for (idx, locals) in proc_locals {
+        if let Some(body) = ast.procs.get(idx).and_then(|p| p.body) {
+            rewrite_block_aliases(ast, body, mod_aliases, &locals);
+        }
+    }
+    let empty_locals = BTreeSet::new();
+    let const_inits: Vec<ExprId> = ast.consts.iter().map(|c| c.init).collect();
+    for init_id in const_inits {
+        rewrite_expr_aliases(ast, init_id, mod_aliases, &empty_locals);
+    }
+}
+
+fn collect_block_locals(ast: &AstModule, bid: BlockId, out: &mut BTreeSet<SymId>) {
+    let Some(stmts) = ast.block(bid).map(|b| b.stmts.clone()) else {
+        return;
+    };
+    for sid in stmts {
+        collect_stmt_locals(ast, sid, out);
+    }
+}
+
+fn collect_stmt_locals(ast: &AstModule, sid: StmtId, out: &mut BTreeSet<SymId>) {
+    let Some(stmt) = ast.stmt(sid).cloned() else {
+        return;
+    };
+    match stmt {
+        Stmt::Val { name, .. } | Stmt::Var { name, .. } => {
+            out.insert(name);
+        }
+        Stmt::If {
+            then_blk,
+            else_branch,
+            ..
+        } => {
+            collect_block_locals(ast, then_blk, out);
+            match else_branch {
+                Some(ElseBranch::If(s)) => collect_stmt_locals(ast, s, out),
+                Some(ElseBranch::Block(b)) => collect_block_locals(ast, b, out),
+                None => {}
+            }
+        }
+        Stmt::Rep { kind, body } => {
+            if let RepKind::ForIn { binding, .. } = kind {
+                out.insert(binding);
+            }
+            collect_block_locals(ast, body, out);
+        }
+        Stmt::Cmp { arms, .. } => {
+            for arm in arms {
+                if let CmpArmBody::Block(b) = arm.body {
+                    collect_block_locals(ast, b, out);
+                }
+            }
+        }
+        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) => {
+            collect_block_locals(ast, b, out);
+        }
+        Stmt::AtRet(AtRetBody::Expr(_)) => {}
+        _ => {}
+    }
+}
+
+fn rewrite_block_aliases(
+    ast: &mut AstModule,
+    bid: BlockId,
+    mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
+    locals: &BTreeSet<SymId>,
+) {
+    let Some(stmts) = ast.block(bid).map(|b| b.stmts.clone()) else {
+        return;
+    };
+    for sid in stmts {
+        rewrite_stmt_aliases(ast, sid, mod_aliases, locals);
+    }
+}
+
+fn rewrite_stmt_aliases(
+    ast: &mut AstModule,
+    sid: StmtId,
+    mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
+    locals: &BTreeSet<SymId>,
+) {
+    let Some(stmt) = ast.stmt(sid).cloned() else {
+        return;
+    };
+    match stmt {
+        Stmt::Val { init, .. } | Stmt::Var { init, .. } => {
+            rewrite_expr_aliases(ast, init, mod_aliases, locals);
+        }
+        Stmt::Assign { target, value, .. } => {
+            rewrite_expr_aliases(ast, target, mod_aliases, locals);
+            rewrite_expr_aliases(ast, value, mod_aliases, locals);
+        }
+        Stmt::Expr(e) | Stmt::Trap(e) => {
+            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+        }
+        Stmt::Ret(Some(e)) => {
+            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+        }
+        Stmt::Ret(None) | Stmt::Break | Stmt::Continue => {}
+        Stmt::If {
+            cond,
+            then_blk,
+            else_branch,
+        } => {
+            rewrite_expr_aliases(ast, cond, mod_aliases, locals);
+            rewrite_block_aliases(ast, then_blk, mod_aliases, locals);
+            match else_branch {
+                Some(ElseBranch::If(s)) => rewrite_stmt_aliases(ast, s, mod_aliases, locals),
+                Some(ElseBranch::Block(b)) => rewrite_block_aliases(ast, b, mod_aliases, locals),
+                None => {}
+            }
+        }
+        Stmt::Rep { kind, body } => {
+            match kind {
+                RepKind::Cond(c) => rewrite_expr_aliases(ast, c, mod_aliases, locals),
+                RepKind::ForIn { iter, .. } => rewrite_expr_aliases(ast, iter, mod_aliases, locals),
+                RepKind::Forever => {}
+            }
+            rewrite_block_aliases(ast, body, mod_aliases, locals);
+        }
+        Stmt::Cmp { scrutinee, arms } => {
+            rewrite_expr_aliases(ast, scrutinee, mod_aliases, locals);
+            for arm in arms {
+                match arm.body {
+                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, locals),
+                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, locals),
+                }
+            }
+        }
+        Stmt::AtRet(AtRetBody::Expr(e)) => {
+            rewrite_expr_aliases(ast, e, mod_aliases, locals);
+        }
+        Stmt::AtRet(AtRetBody::Block(b)) | Stmt::Raw(b) => {
+            rewrite_block_aliases(ast, b, mod_aliases, locals);
+        }
+        Stmt::Zone { body, .. } => {
+            rewrite_block_aliases(ast, body, mod_aliases, locals);
+        }
+    }
+}
+
+fn rewrite_expr_aliases(
+    ast: &mut AstModule,
+    eid: ExprId,
+    mod_aliases: &BTreeMap<SymId, BTreeMap<SymId, SymId>>,
+    locals: &BTreeSet<SymId>,
+) {
+    let Some(expr) = ast.expr(eid).cloned() else {
+        return;
+    };
+    match expr {
+        Expr::Field { base, field } => {
+            if let Some(Expr::Ident(alias_sym)) = ast.expr(base) {
+                if !locals.contains(alias_sym) {
+                    if let Some(member_map) = mod_aliases.get(alias_sym) {
+                        if let Some(&mangled) = member_map.get(&field) {
+                            if let Some(slot) = ast.exprs.get_mut(eid.index()) {
+                                *slot = Expr::Ident(mangled);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            rewrite_expr_aliases(ast, base, mod_aliases, locals);
+        }
+        Expr::Unary { operand, .. } | Expr::LdVol(operand) => {
+            rewrite_expr_aliases(ast, operand, mod_aliases, locals);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rewrite_expr_aliases(ast, lhs, mod_aliases, locals);
+            rewrite_expr_aliases(ast, rhs, mod_aliases, locals);
+        }
+        Expr::Call { callee, args } => {
+            rewrite_expr_aliases(ast, callee, mod_aliases, locals);
+            for a in args {
+                rewrite_expr_aliases(ast, a, mod_aliases, locals);
+            }
+        }
+        Expr::Index { base, index } => {
+            rewrite_expr_aliases(ast, base, mod_aliases, locals);
+            rewrite_expr_aliases(ast, index, mod_aliases, locals);
+        }
+        Expr::Slice { base, start, end } => {
+            rewrite_expr_aliases(ast, base, mod_aliases, locals);
+            rewrite_expr_aliases(ast, start, mod_aliases, locals);
+            rewrite_expr_aliases(ast, end, mod_aliases, locals);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v, _) in fields {
+                rewrite_expr_aliases(ast, v, mod_aliases, locals);
+            }
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems {
+                rewrite_expr_aliases(ast, e, mod_aliases, locals);
+            }
+        }
+        Expr::Catch { expr, handler, .. } => {
+            rewrite_expr_aliases(ast, expr, mod_aliases, locals);
+            rewrite_block_aliases(ast, handler, mod_aliases, locals);
+        }
+        Expr::CmpExpr { scrutinee, arms } => {
+            rewrite_expr_aliases(ast, scrutinee, mod_aliases, locals);
+            for arm in arms {
+                match arm.body {
+                    CmpArmBody::Block(b) => rewrite_block_aliases(ast, b, mod_aliases, locals),
+                    CmpArmBody::Expr(e) => rewrite_expr_aliases(ast, e, mod_aliases, locals),
+                }
+            }
+        }
+        Expr::StVol { ptr, val } => {
+            rewrite_expr_aliases(ast, ptr, mod_aliases, locals);
+            rewrite_expr_aliases(ast, val, mod_aliases, locals);
+        }
+        Expr::IntLit(_)
+        | Expr::FloatLit(_)
+        | Expr::BoolLit(_)
+        | Expr::CharLit(_)
+        | Expr::StrLit(_)
+        | Expr::Zero
+        | Expr::Ident(_)
+        | Expr::SizeOf(_)
+        | Expr::AlignOf(_) => {}
     }
 }

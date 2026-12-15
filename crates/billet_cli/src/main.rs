@@ -1,6 +1,6 @@
 mod driver;
-mod module_loader;
-mod safe_path;
+
+use billet_bltl::safe_path;
 
 use billet_codegen_x64::{EmitKind, Target};
 use billet_ir::OptLevel;
@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = "0.2.0.54";
 
 fn host_target() -> Target {
     if cfg!(windows) {
@@ -194,7 +194,7 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \tbillet check [-I <dir>] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-O0|-O2] <file.blt>\n\
-         \tbillet build [-I <dir>] [--target win64|linux-x64] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
+         \tbillet build [-I <dir>] [--target win64|linux-x64] [--emit exe|shared] [--soname NAME] [-O0|-O2] [--emit-tokens] [--emit-ast] [--emit-ir] [--emit-asm] [-o <output>] <file.blt>\n\
          \tbillet run [-I <dir>] [-O0|-O2] <file.blt> [-- <args...>]\n\
          \tbillet test [-I <dir>] <file.blt | dir>\n\
          \tbillet --version\n"

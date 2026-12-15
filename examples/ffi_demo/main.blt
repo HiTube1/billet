@@ -1,11 +1,12 @@
-inc sys.io
-use billet_rt
+use std.io
+use std.str
+use runtime.billet_rt
 
 extern "C" ("kernel32.dll", "libc.so.6") {
     export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "time"
 }
 
-proc main() : i32 {
+proc main() -> i32 {
     var ver: u32 = 0
     var sum: i64 = 0
     var tick: u64 = 0
@@ -14,6 +15,11 @@ proc main() : i32 {
         sum = billet_rt.billet_rt_add_i64(20, 22)
         tick = get_tick_ms()
     }
-    io.out("billet_rt version=", ver, " sum=", sum, " tick=", tick, "\n")
-    ret 0
+    var buf: byte[32] = zero
+    val n: u64 = str.format_i64(sum, buf)
+    io.println(buf[0..n])
+    if ver > 0 && sum == 42 && tick >= 0 {
+        ret 0
+    }
+    ret 1
 }

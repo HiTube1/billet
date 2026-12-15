@@ -1,0 +1,5 @@
+lib sys.io
+
+export proc write_stdout(msg: byte[]) -> void
+export proc write_stderr(msg: byte[]) -> void
+export proc read_stdin(buf: mut byte[]) -> u64

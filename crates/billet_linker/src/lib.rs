@@ -348,9 +348,10 @@ mod tests {
             panic!("dynamic elf exec link failed");
         };
         let phnum = read_u16(&exec_bin, 56);
-        assert_eq!(phnum, 6);
+        assert_eq!(phnum, 7);
         let mut saw_interp = false;
         let mut saw_dynamic = false;
+        let mut saw_relro = false;
         for i in 0..usize::from(phnum) {
             let ph_off = 64 + i * 56;
             let p_type = read_u32(&exec_bin, ph_off);
@@ -360,9 +361,11 @@ mod tests {
                 saw_interp = true;
             } else if p_type == 2 {
                 saw_dynamic = true;
+            } else if p_type == 0x6474_e552 {
+                saw_relro = true;
             }
         }
-        assert!(saw_interp && saw_dynamic);
+        assert!(saw_interp && saw_dynamic && saw_relro);
 
         let mut so_syms = BTreeMap::new();
         so_syms.insert("add_pair".into(), 0);
@@ -385,7 +388,15 @@ mod tests {
         assert_eq!(read_u16(&so_bin, 16), 3);
         assert_eq!(read_u64(&so_bin, 24), 0);
         let so_phnum = read_u16(&so_bin, 56);
-        assert_eq!(so_phnum, 5);
+        assert_eq!(so_phnum, 6);
+        let mut so_relro = false;
+        for i in 0..usize::from(so_phnum) {
+            let ph_off = 64 + i * 56;
+            if read_u32(&so_bin, ph_off) == 0x6474_e552 {
+                so_relro = true;
+            }
+        }
+        assert!(so_relro, "shared .so must emit PT_GNU_RELRO");
         assert!(so_bin
             .windows(b"libbillet_rt.so".len())
             .any(|w| w == b"libbillet_rt.so"));

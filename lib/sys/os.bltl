@@ -1,0 +1,9 @@
+lib sys.os
+
+inc sys.os
+
+export proc args_count() -> u64
+export proc arg(index: u64, out: mut byte[]) -> u64!OsErr
+export proc env(key: byte[], out: mut byte[]) -> u64!OsErr
+export proc cwd(out: mut byte[]) -> u64!OsErr
+export proc exit(code: i32) -> void

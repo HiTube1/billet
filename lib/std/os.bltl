@@ -1,6 +1,6 @@
 lib std.os
 
-inc sys.os
+use sys.os
 
 export proc argc() -> u64
 export proc arg_at(index: u64, out: mut byte[]) -> u64!OsErr

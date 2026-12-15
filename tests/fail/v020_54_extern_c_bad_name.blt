@@ -1,0 +1,8 @@
+// expect-error: E0221
+extern "C" ("../evil.dll", "libc.so.6") {
+    raw proc bad_lib() -> void as "bad_lib"
+}
+
+proc main() -> i32 {
+    ret 0
+}

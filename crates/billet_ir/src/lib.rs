@@ -236,7 +236,8 @@ impl IrInst {
     pub const fn has_side_effects(&self) -> bool {
         matches!(
             self.op,
-            IrOp::Store { .. }
+            IrOp::Load { .. }
+                | IrOp::Store { .. }
                 | IrOp::LoadVol { .. }
                 | IrOp::StoreVol { .. }
                 | IrOp::Memcpy { .. }

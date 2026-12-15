@@ -1,0 +1,5 @@
+lib sys.mem
+
+export proc copy(dst: mut byte[], src: byte[]) -> u64
+export proc set(dst: mut byte[], b: byte) -> void
+export proc eq(a: byte[], b: byte[]) -> bool

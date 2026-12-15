@@ -253,6 +253,20 @@ impl<'a> Sema<'a> {
             }
             let win_lib = String::from_utf8_lossy(&eb.win_lib).into_owned();
             let linux_lib = String::from_utf8_lossy(&eb.linux_lib).into_owned();
+            if !is_valid_extern_name(&win_lib) {
+                self.error(
+                    "E0221",
+                    eb.span,
+                    format!("invalid Windows extern library name `{win_lib}`"),
+                );
+            }
+            if !is_valid_extern_name(&linux_lib) {
+                self.error(
+                    "E0221",
+                    eb.span,
+                    format!("invalid Linux extern library name `{linux_lib}`"),
+                );
+            }
             for ep in &eb.procs {
                 if self.proc_by_name.contains_key(&ep.name) {
                     self.error(
@@ -315,6 +329,20 @@ impl<'a> Sema<'a> {
                     .linux_sym
                     .as_deref()
                     .map_or_else(|| default_sym, |b| String::from_utf8_lossy(b).into_owned());
+                if !is_valid_extern_name(&win_sym) {
+                    self.error(
+                        "E0221",
+                        ep.span,
+                        format!("invalid Windows extern symbol name `{win_sym}`"),
+                    );
+                }
+                if !is_valid_extern_name(&linux_sym) {
+                    self.error(
+                        "E0221",
+                        ep.span,
+                        format!("invalid Linux extern symbol name `{linux_sym}`"),
+                    );
+                }
                 self.proc_by_name.insert(ep.name, id);
                 self.proc_sigs.push(ProcSig {
                     id,
@@ -442,16 +470,40 @@ impl<'a> Sema<'a> {
         }
     }
 
+    fn is_c_abi_int_struct_fields(&self, ty: TyId, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match self.types.get(ty) {
+            Ty::Error | Ty::Bool | Ty::Int(_) | Ty::Ptr(_) | Ty::Flag(_) => true,
+            Ty::Data(did) => self.types.data(did).is_some_and(|d| {
+                d.fields
+                    .iter()
+                    .all(|f| self.is_c_abi_int_struct_fields(f.ty, depth + 1))
+            }),
+            Ty::Float(_)
+            | Ty::Void
+            | Ty::Slice { .. }
+            | Ty::ErrorUnion { .. }
+            | Ty::Array { .. }
+            | Ty::Optional(_) => false,
+        }
+    }
+
     fn is_c_abi_safe(&self, ty: TyId, depth: usize) -> bool {
         if depth > 32 {
             return false;
         }
         match self.types.get(ty) {
             Ty::Error | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Ptr(_) | Ty::Flag(_) => true,
-            Ty::Data(did) => self
-                .types
-                .data(did)
-                .is_some_and(|d| d.fields.iter().all(|f| self.is_c_abi_safe(f.ty, depth + 1))),
+            Ty::Data(_) => {
+                // Cross-ABI safety (Win64 + System V AMD64): only 1, 2, 4, or 8-byte
+                // integer/pointer/bool/flag-only structs have identical single-GPR value ABI.
+                // Larger structs, odd sizes (3/5/6/7), and float-containing structs differ
+                // across Win64 and SysV eightbyte/SSE/sret rules and must be passed by pointer.
+                let size = self.types.abi_of(ty).size();
+                matches!(size, 1 | 2 | 4 | 8) && self.is_c_abi_int_struct_fields(ty, depth + 1)
+            }
             Ty::Void
             | Ty::Slice { .. }
             | Ty::ErrorUnion { .. }
@@ -597,4 +649,13 @@ impl<'a> Sema<'a> {
         }
         ty
     }
+}
+
+fn is_valid_extern_name(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 || s.contains("..") {
+        return false;
+    }
+    s.bytes().all(|b| {
+        b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'\0' | b' ' | b'\t' | b'\r' | b'\n')
+    })
 }

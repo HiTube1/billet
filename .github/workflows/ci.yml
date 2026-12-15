@@ -16,21 +16,56 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [ubuntu-latest, windows-latest]
+
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Cleanroom & security audit
-        run: cargo xtask audit
+
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -j 2 -- -D warnings
-      - name: Workspace tests
+
+      - name: Run workspace tests
         run: cargo test --workspace -j 2
-      - name: Binary & header verification
-        run: cargo xtask verify-bin
-      - name: Fuzz lexer/parser/sema/manifest
-        run: cargo xtask fuzz --iters 500
+
+      - name: Run xtask audit (Strict Meta-Audit v2)
+        run: cargo run -p xtask -j 2 -- audit
+
+      - name: Run xtask verify-bin (PE32+/ELF64/DLL/SO + Determinism)
+        run: cargo run -p xtask -j 2 -- verify-bin
+
+      - name: Run xtask fuzz (Escape + Stack Poison + Differential)
+        run: cargo run -p xtask -j 2 -- fuzz --seed 42 --iters 500
+
+      - name: Run xtask stdlib-test (Stdlib Boundary Suite)
+        run: cargo run -p xtask -j 2 -- stdlib-test
+
+      - name: Run xtask anvil-fuzz (Anvil Supply-Chain Suite)
+        run: cargo run -p xtask -j 2 -- anvil-fuzz
+
+      - name: Run xtask ffi-matrix (Cross-ABI FFI Matrix)
+        run: cargo run -p xtask -j 2 -- ffi-matrix
+
+      - name: Run xtask verify-release (Packaging Templates & ICO)
+        run: cargo run -p xtask -j 2 -- verify-release
+
+      - name: Test install.sh fail-closed without SHA256SUMS.txt (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_T="$(mktemp -d)"
+          trap 'rm -rf "$TMP_T"' EXIT
+          tar -czf "$TMP_T/dummy.tar.gz" README.md
+          if bash packaging/linux/install.sh --archive "$TMP_T/dummy.tar.gz" --prefix "$TMP_T/out"; then
+            echo "ERROR: install.sh succeeded without SHA256SUMS.txt!" >&2
+            exit 1
+          fi
+          echo "PASS: install.sh failed closed when SHA256SUMS.txt is absent"

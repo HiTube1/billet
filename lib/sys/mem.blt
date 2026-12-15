@@ -1,0 +1,34 @@
+export proc copy(dst: mut byte[], src: byte[]) -> u64 {
+    var n: u64 = src.len
+    if dst.len < n {
+        n = dst.len
+    }
+    var i: u64 = 0
+    rep i < n {
+        dst[i] = src[i]
+        i = i + 1
+    }
+    ret n
+}
+
+export proc set(dst: mut byte[], b: byte) -> void {
+    var i: u64 = 0
+    rep i < dst.len {
+        dst[i] = b
+        i = i + 1
+    }
+}
+
+export proc eq(a: byte[], b: byte[]) -> bool {
+    if a.len != b.len {
+        ret false
+    }
+    var i: u64 = 0
+    rep i < a.len {
+        if a[i] != b[i] {
+            ret false
+        }
+        i = i + 1
+    }
+    ret true
+}

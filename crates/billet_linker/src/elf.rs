@@ -11,6 +11,7 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_E551;
+const PT_GNU_RELRO: u32 = 0x6474_E552;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -30,6 +31,10 @@ const DT_SONAME: u64 = 14;
 const DT_PLTREL: u64 = 20;
 const DT_JMPREL: u64 = 23;
 const DT_RELA: u64 = 7;
+const DT_FLAGS: u64 = 30;
+const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
+const DF_BIND_NOW: u64 = 0x8;
+const DF_1_NOW: u64 = 0x1;
 
 const R_X86_64_JUMP_SLOT: u64 = 7;
 const LINUX_INTERP: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
@@ -301,9 +306,9 @@ fn link_elf_dynamic(
     }
 
     // Program Headers count:
-    // Shared: PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK = 5
-    // Exec:   PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_INTERP, PT_DYNAMIC, PT_GNU_STACK = 6
-    let phnum: u16 = if is_shared { 5 } else { 6 };
+    // Shared: PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 6
+    // Exec:   PT_LOAD(RO), PT_LOAD(RX), PT_LOAD(RW), PT_INTERP, PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO = 7
+    let phnum: u16 = if is_shared { 6 } else { 7 };
     let headers_end = 64u64
         .checked_add(
             u64::from(phnum)
@@ -422,6 +427,8 @@ fn link_elf_dynamic(
     dyn_entries.push((DT_SYMTAB, dynsym_off));
     dyn_entries.push((DT_STRSZ, dynstr_len));
     dyn_entries.push((DT_SYMENT, 24));
+    dyn_entries.push((DT_FLAGS, DF_BIND_NOW));
+    dyn_entries.push((DT_FLAGS_1, DF_1_NOW));
     let has_plt = n_imports > 0;
     let dyn_count = dyn_entries
         .len()
@@ -455,7 +462,10 @@ fn link_elf_dynamic(
     let seg2_filesz = got_plt_off_in_rw
         .checked_add(got_plt_len)
         .ok_or(LinkError::ImageOverflow)?;
-    let bss_off_in_rw = align_up_u64(seg2_filesz, 16)?;
+    // Page-align RELRO end so `.dynamic` + `.got.plt` become strictly PROT_READ after
+    // relocation while `.bss` begins on the next writable page.
+    let relro_memsz = align_up_u64(seg2_filesz, PAGE_SIZE)?;
+    let bss_off_in_rw = relro_memsz;
     let bss_vaddr = rw_vaddr
         .checked_add(bss_off_in_rw)
         .ok_or(LinkError::ImageOverflow)?;
@@ -464,7 +474,7 @@ fn link_elf_dynamic(
             .checked_add(obj.bss_size)
             .ok_or(LinkError::ImageOverflow)?
     } else {
-        seg2_filesz
+        relro_memsz
     };
 
     // Build .dynsym now that text_vaddr is known
@@ -731,6 +741,19 @@ fn link_elf_dynamic(
         0,
         0,
         16,
+    );
+    ph_idx += 1;
+    // PT_GNU_RELRO (covers .dynamic + .got.plt up to page-aligned relro_memsz)
+    write_phdr(
+        &mut image,
+        64 + ph_idx * 56,
+        PT_GNU_RELRO,
+        PF_R,
+        rw_off,
+        rw_vaddr,
+        seg2_filesz,
+        relro_memsz,
+        1,
     );
 
     // Copy all sections into image

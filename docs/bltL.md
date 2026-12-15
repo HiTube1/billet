@@ -1,47 +1,47 @@
 <p align="center">
-  <img src="../assets/bltl-banner.png" alt="bltL Library Interface" width="100%" />
+  <img src="../assets/bltl-banner.png" alt="bltL Library Interface Format" width="760">
 </p>
 
-<p align="center">
-  <img src="../assets/bltl-icon.png" alt="bltL Icon" width="84" />
-</p>
+# `bltL` — Billet Library Interface Specification (`v0.2.0.54`)
 
-# `bltL` (`.bltl`) — Billet Library Interface Specification
+`bltL` (`.bltl`) is Billet's native, memory-safe library interface format implemented in the standalone `bltl/` workspace crate (`billet_bltl`). Unlike C/C++ textual `.h` headers, `.bltl` files are parsed into typed ASTs with zero preprocessor macros and verified strictly against their companion `.blt` implementations.
 
-`bltL` is Billet's first-class, preprocessor-free library interface format—Billet's memory-safe counterpart to C/C++ `.h` headers.
-
-## Syntax
+## Syntax Overview
 
 ```billet
 lib std.math
 
 export const PI_MILLIS: i64 = 3141
 
-export flag MathErr {
-    DomainError,
-    Overflow,
-}
-
 export data Vec2 {
     x: f64,
     y: f64,
 }
 
-export proc clamp(v: i64, lo: i64, hi: i64) -> i64
+export proc abs(x: i64) -> i64
+export proc abs_u64(x: i64) -> u64
+export proc gcd(a: i64, b: i64) -> i64
+export proc vec2_dot(a: Vec2, b: Vec2) -> f64
+
+extern "C" ("billet_rt.dll", "libbillet_rt.so") {
+    export raw proc rt_add(a: i64, b: i64) -> i64 as "rt_add"
+}
 ```
 
-## Deterministic Search Order
+## Resolution & Security Guarantees
 
-When a file declares `use foo.bar`, `billet` resolves `foo/bar.bltl` in deterministic order (every path verified via `safe_path`):
+1. **Deterministic Search Order** (every directory and file validated via `safe_path`):
+   - Active Anvil project `include/` and `libs/<dep>/include/` (detected via `anvil.spec` or legacy `billet.toml`)
+   - Explicit CLI `-I <dir>` flags
+   - `$BILLET_HOME/lib/`
+   - Binary-relative `<exe_dir>/../lib/`
+   - Linux FHS system path `/usr/lib/billet/lib/`
+2. **Strict Companion Confinement**: `find_companion_blt` canonicalizes both the allowed root and the candidate `.blt` path, rejecting symlinks or paths escaping the root.
+3. **1-to-1 Signature Parity (`E0222`)**: Every `export proc` declared in `<mod>.bltl` must match its `<mod>.blt` implementation in parameter count, parameter types, return type, and `raw` qualifier.
+4. **Scoped Aliases & Zero Transitive Leaks**: `use` aliases are rewritten lexically per module with local-variable shadowing awareness, preventing private transitive imports from leaking or colliding with `inc sys.*` inside `lib/sys/`.
+5. **Cycle Detection (`E0220`)**: 3-color DFS detects circular library imports deterministically.
 
-1. Active Anvil project `include/` and `libs/<dep>/include/`
-2. Sibling directory of the importing file
-3. Explicit CLI `-I <dir>` directories
-4. SDK standard library (`<sdk_root>/lib/std/`, resolved via `BILLET_HOME` or relative to the `billet` binary)
+## Layered Standard Library (`lib/sys/` → `lib/std/`)
 
-## Verification Guarantees
-
-- **Strict 1-to-1 `.bltl` ↔ `.blt` Pairing (`E0222`)**: Every non-`extern` `export proc` in `<mod>.bltl` must match its implementation in `<mod>.blt` with identical parameter count, types, mutability, return type, `raw` modifier, and error union.
-- **Cycle Detection (`E0220`)**: Transitive `use` graphs are topologically sorted with 3-color DFS; circular imports fail immediately with `E0220`.
-- **Duplicate Export Prevention (`E0202`)**: Duplicate exported symbols in the same `.bltl` are rejected.
-- **Zero Preprocessor**: No textual `#include` macros or token pasting—full AST-level type and escape-analysis safety across module boundaries.
+- **`lib/sys/`** (`fs`, `io`, `os`, `mem`): Thin native `.bltl` + `.blt` wrappers around compiler OS primitives (`inc sys.*`).
+- **`lib/std/`** (`io`, `fs`, `mem`, `str`, `math`, `os`): Pure Billet standard library modules built exclusively on `use sys.*` (zero `inc sys.*` lines in `lib/std/`, enforced by `cargo xtask audit`).

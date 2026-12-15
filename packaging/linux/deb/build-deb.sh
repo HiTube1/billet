@@ -1,32 +1,65 @@
-#!/usr/bin/env sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 
-VERSION="${1:-0.2.0}"
-STAGE_DIR="${2:-target/deb-stage}"
-OUT_DEB="${3:-target/billet_${VERSION}_amd64.deb}"
+VERSION="${1:-0.2.0.54}"
+STAGE_SRC="${2:-dist/linux-stage}"
+OUT_DEB="${3:-dist/billet_${VERSION}_amd64.deb}"
 
-rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}/DEBIAN"
-mkdir -p "${STAGE_DIR}/usr/local/lib/billet/bin"
-mkdir -p "${STAGE_DIR}/usr/local/lib/billet/lib/std"
-mkdir -p "${STAGE_DIR}/usr/local/lib/billet/lib/runtime"
-mkdir -p "${STAGE_DIR}/usr/local/lib/billet/assets"
-mkdir -p "${STAGE_DIR}/usr/local/bin"
+PKG_ROOT="$(mktemp -d)"
+trap 'rm -rf "$PKG_ROOT"' EXIT
 
-sed "s/^Version: .*/Version: ${VERSION}/" packaging/linux/deb/control > "${STAGE_DIR}/DEBIAN/control"
+mkdir -p \
+    "${PKG_ROOT}/DEBIAN" \
+    "${PKG_ROOT}/usr/bin" \
+    "${PKG_ROOT}/usr/lib/billet" \
+    "${PKG_ROOT}/usr/share/doc/billet" \
+    "${PKG_ROOT}/etc/ld.so.conf.d"
 
-install -m 0755 target/release/billet "${STAGE_DIR}/usr/local/lib/billet/bin/billet"
-install -m 0755 target/release/anvil "${STAGE_DIR}/usr/local/lib/billet/bin/anvil"
-if [ -f target/release/libbillet_rt.so ]; then
-  install -m 0755 target/release/libbillet_rt.so "${STAGE_DIR}/usr/local/lib/billet/bin/libbillet_rt.so"
+install -m 0755 "${STAGE_SRC}/bin/billet" "${PKG_ROOT}/usr/bin/billet"
+install -m 0755 "${STAGE_SRC}/bin/anvil" "${PKG_ROOT}/usr/bin/anvil"
+cp -R "${STAGE_SRC}/lib" "${PKG_ROOT}/usr/lib/billet/lib"
+cp -R "${STAGE_SRC}/assets" "${PKG_ROOT}/usr/lib/billet/assets"
+cp -R "${STAGE_SRC}/docs" "${PKG_ROOT}/usr/share/doc/billet/docs"
+cp -R "${STAGE_SRC}/examples" "${PKG_ROOT}/usr/share/doc/billet/examples"
+install -m 0644 "${STAGE_SRC}/README.md" "${PKG_ROOT}/usr/share/doc/billet/README.md"
+install -m 0644 "${STAGE_SRC}/LICENSE-MIT" "${PKG_ROOT}/usr/share/doc/billet/LICENSE-MIT"
+install -m 0644 "${STAGE_SRC}/LICENSE-APACHE" "${PKG_ROOT}/usr/share/doc/billet/LICENSE-APACHE"
+install -m 0644 "${STAGE_SRC}/CHANGELOG.md" "${PKG_ROOT}/usr/share/doc/billet/CHANGELOG.md"
+
+printf '/usr/lib/billet/lib/runtime\n' > "${PKG_ROOT}/etc/ld.so.conf.d/billet.conf"
+chmod 0644 "${PKG_ROOT}/etc/ld.so.conf.d/billet.conf"
+
+cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
+Package: billet
+Version: ${VERSION}
+Section: devel
+Priority: optional
+Architecture: amd64
+Maintainer: Billet Contributors <noreply@github.com>
+Homepage: https://github.com/HiTube1/billet
+Description: Billet systems programming language, bltL standard library, and Anvil package manager
+ Memory-safe, zero-dependency x86-64 systems programming language with native bltL
+ library interfaces and the Anvil package manager.
+EOF
+
+cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v ldconfig >/dev/null 2>&1; then
+    ldconfig
 fi
+EOF
+chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"
 
-cp lib/std/*.bltl lib/std/*.blt "${STAGE_DIR}/usr/local/lib/billet/lib/std/"
-cp lib/runtime/*.bltl lib/runtime/*.blt "${STAGE_DIR}/usr/local/lib/billet/lib/runtime/"
-cp assets/*.png "${STAGE_DIR}/usr/local/lib/billet/assets/"
+cat > "${PKG_ROOT}/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v ldconfig >/dev/null 2>&1; then
+    ldconfig
+fi
+EOF
+chmod 0755 "${PKG_ROOT}/DEBIAN/postrm"
 
-ln -sf /usr/local/lib/billet/bin/billet "${STAGE_DIR}/usr/local/bin/billet"
-ln -sf /usr/local/lib/billet/bin/anvil "${STAGE_DIR}/usr/local/bin/anvil"
-
-dpkg-deb --build --root-owner-group "${STAGE_DIR}" "${OUT_DEB}"
-echo "Built ${OUT_DEB}"
+mkdir -p "$(dirname "$OUT_DEB")"
+dpkg-deb --build --root-owner-group "$PKG_ROOT" "$OUT_DEB"
+echo "Built FHS Debian package: ${OUT_DEB}"

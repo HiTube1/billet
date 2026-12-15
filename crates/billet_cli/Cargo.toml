@@ -18,6 +18,7 @@ billet_sema = { path = "../billet_sema" }
 billet_ir = { path = "../billet_ir" }
 billet_codegen_x64 = { path = "../billet_codegen_x64" }
 billet_linker = { path = "../billet_linker" }
+billet_bltl = { path = "../../bltl" }
 
 [lints]
 workspace = true

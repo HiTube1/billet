@@ -1,0 +1,16 @@
+[package]
+name = "billet_bltl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "bltL — Typed, preprocessor-free library interface loader and contract verifier for Billet"
+
+[dependencies]
+billet_ast = { path = "../crates/billet_ast" }
+billet_diag = { path = "../crates/billet_diag" }
+billet_lexer = { path = "../crates/billet_lexer" }
+billet_parser = { path = "../crates/billet_parser" }
+billet_span = { path = "../crates/billet_span" }
+
+[lints]
+workspace = true

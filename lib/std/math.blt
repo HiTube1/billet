@@ -1,4 +1,15 @@
+export proc abs_u64(x: i64) -> u64 {
+    if x < 0 {
+        ret 0 - u64(x)
+    }
+    ret u64(x)
+}
+
 export proc abs(x: i64) -> i64 {
+    val min_i64: i64 = -9223372036854775807 - 1
+    if x == min_i64 {
+        ret 9223372036854775807
+    }
     if x < 0 {
         ret -x
     }
@@ -46,14 +57,17 @@ export proc pow_i64(base: i64, exp: u64) -> i64 {
 }
 
 export proc gcd(a: i64, b: i64) -> i64 {
-    var x: i64 = abs(a)
-    var y: i64 = abs(b)
+    var x: u64 = abs_u64(a)
+    var y: u64 = abs_u64(b)
     rep y != 0 {
-        val t: i64 = x % y
+        val t: u64 = x % y
         x = y
         y = t
     }
-    ret x
+    if x > 9223372036854775807 {
+        ret 9223372036854775807
+    }
+    ret i64(x)
 }
 
 export proc vec2_dot(a: Vec2, b: Vec2) -> f64 {

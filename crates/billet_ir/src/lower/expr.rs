@@ -474,6 +474,15 @@ impl<'a> FnLowerer<'a> {
                     else_args: Vec::new(),
                 });
                 self.switch_block(trap_bb);
+                let z0 = self.emit_const(0);
+                if let Some(loc) = self
+                    .ast
+                    .expr_span(expr_id)
+                    .and_then(|sp| self.resolve_trap_loc(sp))
+                {
+                    self.cur_trap_loc = Some(loc);
+                }
+                self.emit(None, IrOp::BoundsCheck { idx: z0, len: z0 });
                 self.terminate(Terminator::TrapAbort);
                 self.switch_block(ok_bb);
 

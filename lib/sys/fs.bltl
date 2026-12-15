@@ -1,0 +1,12 @@
+lib sys.fs
+
+inc sys.fs
+
+export proc open_read(path: byte[]) -> u64!FsErr
+export proc open_write(path: byte[]) -> u64!FsErr
+export proc read(handle: u64, buf: mut byte[]) -> u64!FsErr
+export proc write(handle: u64, bytes: byte[]) -> u64!FsErr
+export proc close(handle: u64) -> void!FsErr
+export proc exists(path: byte[]) -> bool
+export proc remove(path: byte[]) -> void!FsErr
+export proc mkdir(path: byte[]) -> void!FsErr

@@ -1,0 +1,13 @@
+// expect-error: E0221
+data BigVec {
+    x: f64,
+    y: f64,
+}
+
+extern "C" ("kernel32.dll", "libc.so.6") {
+    raw proc bad_abi(v: BigVec) -> i64 as "bad_abi"
+}
+
+proc main() -> i32 {
+    ret 0
+}

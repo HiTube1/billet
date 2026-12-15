@@ -1,0 +1,9 @@
+// expect-error: E0216
+proc bad() -> i64[] {
+    ret [10, 20, 30][0..2]
+}
+
+proc main() -> i32 {
+    val s: i64[] = bad()
+    ret i32(s[0])
+}

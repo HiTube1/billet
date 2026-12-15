@@ -678,8 +678,7 @@ impl<'a> Sema<'a> {
                     && self.expr_is_stack_derived(*base, stack_derived)
             }
             Expr::Slice { base, .. } => {
-                (matches!(self.types.get(self.expr_ty_of(*base)), Ty::Array { .. })
-                    && self.expr_root_local(*base).is_some())
+                matches!(self.types.get(self.expr_ty_of(*base)), Ty::Array { .. })
                     || self.expr_is_stack_derived(*base, stack_derived)
             }
             Expr::Catch { expr, handler, .. } => {

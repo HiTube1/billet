@@ -473,19 +473,10 @@ fn run_differential_source_outcome(name: &str, src: &[u8]) -> Result<InterpOutco
 
     let run_native = |bin: &[u8], tag: &str| -> Result<InterpOutcome, String> {
         let ext = if cfg!(windows) { "exe" } else { "bin" };
-        let path =
-            std::env::temp_dir().join(format!("billet_diff_{}_{tag}.{ext}", std::process::id()));
-        fs::write(&path, bin).map_err(|e| format!("write temp bin: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
-                let _ = fs::remove_file(&path);
-                return Err(format!("chmod temp bin {tag}: {e}"));
-            }
-        }
+        let priv_dir = crate::util::create_private_temp_dir("billet_diff")?;
+        let path = crate::util::write_new_file(&priv_dir, &format!("diff_{tag}.{ext}"), bin, true)?;
         let out = Command::new(&path).output();
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&priv_dir);
         let out = out.map_err(|e| format!("run native {tag}: {e}"))?;
         let Some(code) = out.status.code() else {
             return Err(format!(
@@ -1009,6 +1000,13 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let esc_count = match run_v020_54_escape_and_diff_oracle() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fuzz v020.54 escape+diff oracle FAIL: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // 3. Run mutation fuzzing + Mini-Csmith differential oracle.
     let csmith_every = (iters / 60).max(20);
@@ -1045,7 +1043,122 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     }
 
     println!(
-        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, matrix={matrix_total}/{matrix_exec} exec, adv={adv_count}, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
+        "fuzz: PASSED seed={seed} total={iters} (mutations={mutation_count}, mini-csmith={csmith_count}, matrix={matrix_total}/{matrix_exec} exec, adv={adv_count}, v020.54-oracle={esc_count}, metamorphic={meta_count}, negative-security={neg_sec_count}, 0 failures)"
     );
     ExitCode::SUCCESS
+}
+
+/// Algorithm #3 & #4 additions: Combinatorial Escape-Analysis Fuzzer + Stack Poison Oracle
+/// and targeted v0.2.0.54 differential tests (narrow int folding, slice bounds trap, raw loads).
+fn run_v020_54_escape_and_diff_oracle() -> Result<usize, String> {
+    let mut count = 0usize;
+
+    // 1. Combinatorial escaping rvalue/struct-field/branch slices MUST be rejected by Sema (E0215)
+    let bad_escapes: [(&str, &str); 4] = [
+        (
+            "esc_rvalue_lit",
+            "proc bad() : i64[] { ret [10, 20, 30][0..2]; }\nproc main() : i32 { ret i32(0); }\n",
+        ),
+        (
+            "esc_if_branch",
+            "proc bad(c: bool) : i64[] {\n    var a: i64[3] = [1, 2, 3];\n    if c { ret a[0..2]; }\n    ret [4, 5, 6][0..2];\n}\nproc main() : i32 { ret i32(0); }\n",
+        ),
+        (
+            "esc_struct_arr",
+            "data Box { arr: i64[4] }\nproc bad() : i64[] {\n    val b: Box = Box { arr: [1, 2, 3, 4] };\n    ret b.arr[1..3];\n}\nproc main() : i32 { ret i32(0); }\n",
+        ),
+        (
+            "esc_addr_of_val",
+            "proc main() : i32 {\n    val x: i64 = 1;\n    raw { val p: i64* = &x; }\n    ret i32(0);\n}\n",
+        ),
+    ];
+    for (name, src) in bad_escapes {
+        count += 1;
+        let mut sources = SourceMap::new();
+        let fid = sources
+            .add_file(name.to_owned(), src.as_bytes().to_vec())
+            .ok_or_else(|| format!("{name}: SourceMap full"))?;
+        let mut interner = StringInterner::new();
+        let mut diags = DiagBag::new();
+        let tokens = lex(fid, src.as_bytes(), &mut interner, &mut diags);
+        let ast = parse(&tokens, &interner, &mut diags);
+        let _ = check(&ast, &interner, &mut diags);
+        if !diags.has_errors() {
+            return Err(format!(
+                "{name}: Sema failed to reject escaping/unsafe program!"
+            ));
+        }
+    }
+
+    // 2. Stack-poison oracle (4 KB 0xAA fill) on valid non-escaping sub-slicing + narrow int folding + raw load
+    let safe_diff_cases: [(&str, &str); 3] = [
+        (
+            "stack_poison_safe_slice.blt",
+            r#"proc poison_stack() : i64 {
+    var junk: byte[4096] = zero;
+    var i: u64 = u64(0);
+    rep i < u64(4096) {
+        junk[i] = byte(170);
+        i = i + u64(1);
+    }
+    ret i64(junk[0]) + i64(junk[4095]);
+}
+proc sum_slice(s: i64[]) : i64 {
+    var acc: i64 = 0;
+    var i: u64 = u64(0);
+    rep i < s.len {
+        acc = acc + s[i];
+        i = i + u64(1);
+    }
+    ret acc;
+}
+proc main() : i32 {
+    val arr: i64[5] = [10, 20, 30, 40, 50];
+    val sub: i64[] = arr[1..4];
+    val p: i64 = poison_stack();
+    val s: i64 = sum_slice(sub);
+    if p != 340 { ret i32(1); }
+    if s != 90 { ret i32(2); }
+    ret i32(0);
+}
+"#,
+        ),
+        (
+            "narrow_int_fold_v020_54.blt",
+            r#"proc main() : i32 {
+    val a: u8 = u8(250) + u8(10);
+    val b: u8 = u8(4) - u8(10);
+    val c: u16 = u16(40000) + u16(30000);
+    val d: i8 = i8(120) + i8(20);
+    if a != u8(4) { ret i32(1); }
+    if b != u8(250) { ret i32(2); }
+    if c != u16(4464) { ret i32(3); }
+    if d != i8(-116) { ret i32(4); }
+    ret i32(0);
+}
+"#,
+        ),
+        (
+            "raw_load_o2_preserve.blt",
+            r#"proc main() : i32 {
+    var x: i64 = 77;
+    var y: i64 = 0;
+    raw {
+        val p: i64* = &x;
+        val _unused_read: i64 = *p;
+        y = *p;
+    }
+    if y != 77 { ret i32(1); }
+    ret i32(0);
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in safe_diff_cases {
+        count += 1;
+        run_differential_source(name, src.as_bytes())?;
+    }
+
+    Ok(count)
 }

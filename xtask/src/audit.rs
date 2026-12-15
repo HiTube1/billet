@@ -118,7 +118,9 @@ fn is_error_code(s: &str) -> bool {
 pub fn run_audit() -> ExitCode {
     let mut violations: Vec<String> = Vec::new();
     let mut rs_files: Vec<PathBuf> = Vec::new();
-    collect_rs_files(Path::new("crates"), &mut rs_files);
+    for root in ["crates", "bltl", "anvil", "xtask"] {
+        collect_rs_files(Path::new(root), &mut rs_files);
+    }
     rs_files.sort();
 
     let mut active_error_codes: BTreeSet<String> = BTreeSet::new();
@@ -192,6 +194,12 @@ pub fn run_audit() -> ExitCode {
             if code.contains(".unwrap()") {
                 violations.push(format!(
                     "{}:{line_no}: forbidden `.unwrap()` in non-test code",
+                    path.display()
+                ));
+            }
+            if code.contains(".expect(") && !code.contains("self.expect(") {
+                violations.push(format!(
+                    "{}:{line_no}: forbidden `.expect(...)` in non-test code",
                     path.display()
                 ));
             }
@@ -341,7 +349,7 @@ pub fn run_audit() -> ExitCode {
         }
     }
 
-    // Check zero external crates.io dependencies across crates/ and xtask/
+    // Check zero external crates.io dependencies across crates/, bltl/, anvil/, and xtask/
     let mut manifests: Vec<PathBuf> = Vec::new();
     if let Ok(crate_dirs) = fs::read_dir("crates") {
         for e in crate_dirs.flatten() {
@@ -351,9 +359,11 @@ pub fn run_audit() -> ExitCode {
             }
         }
     }
-    let xtask_mf = PathBuf::from("xtask/Cargo.toml");
-    if xtask_mf.is_file() {
-        manifests.push(xtask_mf);
+    for extra_mf in ["bltl/Cargo.toml", "anvil/Cargo.toml", "xtask/Cargo.toml"] {
+        let p = PathBuf::from(extra_mf);
+        if p.is_file() {
+            manifests.push(p);
+        }
     }
     manifests.sort();
 
@@ -421,7 +431,73 @@ pub fn run_audit() -> ExitCode {
         }
     }
 
-    // Verify all 6 official visual assets exist and every Markdown image link resolves on disk
+    // Forbid `inc sys.` anywhere inside lib/std/ (must use `use sys.*` via bltL).
+    if let Ok(entries) = fs::read_dir("lib/std") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    for (idx, line) in text.lines().enumerate() {
+                        if line.trim_start().starts_with("inc sys.") {
+                            violations.push(format!(
+                                "{}:{}: forbidden `inc sys.` in lib/std/ (use `use sys.*` instead)",
+                                p.display(),
+                                idx + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dual-license hygiene: LICENSE-MIT present, LICENSE-APACHE >= 10,000 bytes, no redundant root LICENSE.
+    if Path::new("LICENSE").exists() {
+        violations.push(
+            "redundant root `LICENSE` file must be removed (use LICENSE-MIT + LICENSE-APACHE)"
+                .into(),
+        );
+    }
+    if !Path::new("LICENSE-MIT").is_file() {
+        violations.push("missing required `LICENSE-MIT` file".into());
+    }
+    match fs::metadata("LICENSE-APACHE") {
+        Ok(m) if m.len() >= 10_000 => {}
+        Ok(m) => violations.push(format!(
+            "`LICENSE-APACHE` is truncated ({} bytes; full Apache-2.0 text must be >= 10,000 bytes)",
+            m.len()
+        )),
+        Err(_) => violations.push("missing required `LICENSE-APACHE` file".into()),
+    }
+
+    // Verify billet CLI `--help` documents all primary flags.
+    if let Ok(billet_bin) = crate::util::ensure_workspace_bin("billet") {
+        if let Ok(out) = std::process::Command::new(&billet_bin)
+            .arg("--help")
+            .output()
+        {
+            let help = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for flag in [
+                "--emit",
+                "--target",
+                "--soname",
+                "--version",
+                "-I",
+                "-O0",
+                "-O2",
+            ] {
+                if !help.contains(flag) {
+                    violations.push(format!("billet --help is missing documented flag `{flag}`"));
+                }
+            }
+        }
+    }
+
+    // Verify all 6 official visual assets exist (valid PNGs) and every HTML/Markdown link resolves on disk
     for asset in [
         "assets/billet-icon.png",
         "assets/billet-banner.png",
@@ -430,8 +506,10 @@ pub fn run_audit() -> ExitCode {
         "assets/anvil-icon.png",
         "assets/anvil-banner.png",
     ] {
-        if !Path::new(asset).is_file() {
-            violations.push(format!("missing required visual asset `{asset}`"));
+        match fs::read(asset) {
+            Ok(bytes) if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" => {}
+            Ok(_) => violations.push(format!("asset `{asset}` is not a valid PNG file")),
+            Err(_) => violations.push(format!("missing required visual asset `{asset}`")),
         }
     }
     let mut md_files = vec![PathBuf::from("README.md")];
@@ -448,6 +526,7 @@ pub fn run_audit() -> ExitCode {
             continue;
         };
         let base_dir = md.parent().unwrap_or_else(|| Path::new("."));
+        // Check HTML <img src="..."> and <a href="..."> relative links
         for token in text.split('"') {
             if (token.starts_with("assets/") || token.starts_with("../assets/"))
                 && token.ends_with(".png")
@@ -459,6 +538,30 @@ pub fn run_audit() -> ExitCode {
                         md.display(),
                         resolved.display()
                     ));
+                }
+            }
+        }
+        // Check Markdown ![alt](path) and [label](path) relative links
+        let mut rest = text.as_str();
+        while let Some(pos) = rest.find("](") {
+            rest = &rest[pos + 2..];
+            if let Some(end) = rest.find(')') {
+                let raw_target = rest[..end].trim();
+                let target = raw_target.split('#').next().unwrap_or(raw_target).trim();
+                if !target.is_empty()
+                    && !target.starts_with("http://")
+                    && !target.starts_with("https://")
+                    && !target.starts_with("mailto:")
+                    && !target.starts_with('#')
+                {
+                    let resolved = base_dir.join(target);
+                    if !resolved.exists() {
+                        violations.push(format!(
+                            "{}: broken relative Markdown link `{target}` (resolved `{}` does not exist)",
+                            md.display(),
+                            resolved.display()
+                        ));
+                    }
                 }
             }
         }

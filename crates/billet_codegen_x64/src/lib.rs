@@ -5,6 +5,7 @@ mod func;
 mod inst;
 pub mod regalloc;
 pub mod runtime;
+pub mod syscall_verify;
 
 use billet_ir::VerifiedIr;
 use encode::{Encoder, Reg};

@@ -1,4 +1,4 @@
-use crate::module_loader::ModuleLoader;
+use billet_bltl::ModuleLoader;
 use billet_codegen_x64::{EmitKind, Target};
 use billet_diag::DiagBag;
 use billet_ir::{lower, opt, verify, OptLevel};

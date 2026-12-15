@@ -1,0 +1,50 @@
+inc sys.fs
+
+export proc open_read(path: byte[]) -> u64!FsErr {
+    ret fs.open_read(path) catch e {
+        trap e
+    }
+}
+
+export proc open_write(path: byte[]) -> u64!FsErr {
+    ret fs.open_write(path) catch e {
+        trap e
+    }
+}
+
+export proc read(handle: u64, buf: mut byte[]) -> u64!FsErr {
+    ret fs.read(handle, buf) catch e {
+        trap e
+    }
+}
+
+export proc write(handle: u64, bytes: byte[]) -> u64!FsErr {
+    ret fs.write(handle, bytes) catch e {
+        trap e
+    }
+}
+
+export proc close(handle: u64) -> void!FsErr {
+    fs.close(handle) catch e {
+        trap e
+    }
+    ret
+}
+
+export proc exists(path: byte[]) -> bool {
+    ret fs.exists(path)
+}
+
+export proc remove(path: byte[]) -> void!FsErr {
+    fs.remove(path) catch e {
+        trap e
+    }
+    ret
+}
+
+export proc mkdir(path: byte[]) -> void!FsErr {
+    fs.mkdir(path) catch e {
+        trap e
+    }
+    ret
+}

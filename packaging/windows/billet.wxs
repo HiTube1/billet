@@ -1,71 +1,83 @@
-<?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
-    Name="Billet Toolchain (billet + anvil)"
-    Manufacturer="HiTube1 / Billet Project"
-    Version="0.2.0.0"
-    UpgradeCode="9A8E34D1-7C12-4F58-B231-5E8C02B17A20"
+    Name="Billet Systems Programming Language"
+    Manufacturer="Billet Contributors"
+    Version="0.2.0.54"
+    UpgradeCode="8E3C6C62-6E45-4A77-9C51-5A8D1D91A204"
     Scope="perMachine">
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Billet is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <StandardDirectory Id="ProgramFiles64Folder">
+    <Icon Id="BilletIcon.ico" SourceFile="packaging\windows\billet.ico" />
+    <Property Id="ARPPRODUCTICON" Value="BilletIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/HiTube1/billet" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="Billet">
         <Directory Id="BinDir" Name="bin" />
         <Directory Id="LibDir" Name="lib">
-          <Directory Id="StdDir" Name="std" />
-          <Directory Id="RuntimeDir" Name="runtime" />
+          <Directory Id="LibStdDir" Name="std" />
+          <Directory Id="LibSysDir" Name="sys" />
+          <Directory Id="LibRuntimeDir" Name="runtime" />
         </Directory>
         <Directory Id="AssetsDir" Name="assets" />
+        <Directory Id="DocsDir" Name="docs" />
+        <Directory Id="ExamplesDir" Name="examples" />
       </Directory>
     </StandardDirectory>
 
-    <ComponentGroup Id="BinComponents" Directory="BinDir">
-      <Component Id="BilletExe" Guid="*">
-        <File Source="$(var.StageDir)\bin\billet.exe" KeyPath="yes" />
-        <Environment Id="AddBinToPath" Name="PATH" Value="[BinDir]" Permanent="no" Part="last" Action="set" System="yes" />
-        <Environment Id="SetBilletHome" Name="BILLET_HOME" Value="[INSTALLFOLDER]" Permanent="no" Action="set" System="yes" />
-      </Component>
-      <Component Id="AnvilExe" Guid="*">
-        <File Source="$(var.StageDir)\bin\anvil.exe" KeyPath="yes" />
-      </Component>
-      <Component Id="BilletRtDll" Guid="*">
-        <File Source="$(var.StageDir)\bin\billet_rt.dll" KeyPath="yes" />
-      </Component>
-    </ComponentGroup>
-
-    <ComponentGroup Id="StdLibComponents" Directory="StdDir">
-      <Component Id="StdIoBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\io.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdIoBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\io.blt" KeyPath="yes" /></Component>
-      <Component Id="StdFsBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\fs.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdFsBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\fs.blt" KeyPath="yes" /></Component>
-      <Component Id="StdMemBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\mem.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdMemBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\mem.blt" KeyPath="yes" /></Component>
-      <Component Id="StdStrBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\str.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdStrBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\str.blt" KeyPath="yes" /></Component>
-      <Component Id="StdMathBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\math.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdMathBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\math.blt" KeyPath="yes" /></Component>
-      <Component Id="StdOsBltl" Guid="*"><File Source="$(var.StageDir)\lib\std\os.bltl" KeyPath="yes" /></Component>
-      <Component Id="StdOsBlt" Guid="*"><File Source="$(var.StageDir)\lib\std\os.blt" KeyPath="yes" /></Component>
-    </ComponentGroup>
-
-    <ComponentGroup Id="RuntimeComponents" Directory="RuntimeDir">
-      <Component Id="RtBltl" Guid="*"><File Source="$(var.StageDir)\lib\runtime\billet_rt.bltl" KeyPath="yes" /></Component>
-      <Component Id="RtBlt" Guid="*"><File Source="$(var.StageDir)\lib\runtime\billet_rt.blt" KeyPath="yes" /></Component>
-    </ComponentGroup>
-
-    <ComponentGroup Id="AssetComponents" Directory="AssetsDir">
-      <Component Id="BilletIcon" Guid="*"><File Source="$(var.StageDir)\assets\billet-icon.png" KeyPath="yes" /></Component>
-      <Component Id="BltlIcon" Guid="*"><File Source="$(var.StageDir)\assets\bltl-icon.png" KeyPath="yes" /></Component>
-      <Component Id="AnvilIcon" Guid="*"><File Source="$(var.StageDir)\assets\anvil-icon.png" KeyPath="yes" /></Component>
-    </ComponentGroup>
-
-    <Feature Id="MainFeature" Title="Billet Compiler, Anvil &amp; Standard Library" Level="1">
-      <ComponentGroupRef Id="BinComponents" />
-      <ComponentGroupRef Id="StdLibComponents" />
-      <ComponentGroupRef Id="RuntimeComponents" />
-      <ComponentGroupRef Id="AssetComponents" />
+    <Feature Id="MainFeature" Title="Billet Toolchain &amp; Anvil" Level="1">
+      <ComponentGroupRef Id="BilletCoreComponents" />
+      <ComponentGroupRef Id="BilletLibComponents" />
+      <ComponentGroupRef Id="BilletAssetComponents" />
+      <ComponentGroupRef Id="BilletDocComponents" />
+      <ComponentRef Id="BilletEnvAndAssoc" />
     </Feature>
+
+    <Component Id="BilletEnvAndAssoc" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54001">
+      <Environment Id="SetBilletHome" Name="BILLET_HOME" Value="[INSTALLFOLDER]" Permanent="no" Part="all" Action="set" System="yes" />
+      <Environment Id="AddBilletPath" Name="PATH" Value="[BinDir]" Permanent="no" Part="last" Action="set" System="yes" />
+      <ProgId Id="Billet.SourceFile" Description="Billet Source File" Icon="BilletIcon.ico">
+        <Extension Id="blt" ContentType="text/plain" />
+      </ProgId>
+      <ProgId Id="Billet.LibraryInterface" Description="Billet bltL Library Interface" Icon="BilletIcon.ico">
+        <Extension Id="bltl" ContentType="text/plain" />
+      </ProgId>
+      <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+    </Component>
+
+    <ComponentGroup Id="BilletCoreComponents" Directory="BinDir">
+      <Component Id="CompBilletExe" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54002">
+        <File Id="BilletExe" Source="$(var.StageDir)\bin\billet.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CompAnvilExe" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54003">
+        <File Id="AnvilExe" Source="$(var.StageDir)\bin\anvil.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BilletLibComponents">
+      <Files Directory="LibStdDir" Include="$(var.StageDir)\lib\std\*" />
+      <Files Directory="LibSysDir" Include="$(var.StageDir)\lib\sys\*" />
+      <Files Directory="LibRuntimeDir" Include="$(var.StageDir)\lib\runtime\*" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="BilletAssetComponents">
+      <Files Directory="AssetsDir" Include="$(var.StageDir)\assets\*" />
+      <Component Id="CompBilletIco" Directory="AssetsDir" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54004">
+        <File Id="BilletIcoFile" Source="packaging\windows\billet.ico" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BilletDocComponents">
+      <Files Directory="DocsDir" Include="$(var.StageDir)\docs\*" />
+      <Files Directory="ExamplesDir" Include="$(var.StageDir)\examples\**" />
+      <Component Id="CompRootDocs" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54005">
+        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" />
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
+        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" />
+      </Component>
+    </ComponentGroup>
   </Package>
 </Wix>

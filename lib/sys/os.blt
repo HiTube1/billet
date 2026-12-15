@@ -1,0 +1,27 @@
+inc sys.os
+
+export proc args_count() -> u64 {
+    ret os.args_count()
+}
+
+export proc arg(index: u64, out: mut byte[]) -> u64!OsErr {
+    ret os.arg(index, out) catch e {
+        trap e
+    }
+}
+
+export proc env(key: byte[], out: mut byte[]) -> u64!OsErr {
+    ret os.env(key, out) catch e {
+        trap e
+    }
+}
+
+export proc cwd(out: mut byte[]) -> u64!OsErr {
+    ret os.cwd(out) catch e {
+        trap e
+    }
+}
+
+export proc exit(code: i32) -> void {
+    os.exit(code)
+}

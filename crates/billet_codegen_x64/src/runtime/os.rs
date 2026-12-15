@@ -308,10 +308,14 @@ fn emit_os_arg(
             enc.cmp_r64_r64(Reg::Rdi, Reg::R9);
             let jae_oor = enc.jcc_rel32(CondCode::Ae);
             enc.mov_r64_mem(Reg::R8, Reg::R8, 8); // argv
+            enc.test_r64_r64(Reg::R8, Reg::R8);
+            let jz_argv_null = enc.jcc_rel32(CondCode::E);
             enc.mov_r32_imm32(Reg::R10, 8);
             enc.imul_r64_r64(Reg::Rdi, Reg::R10);
             enc.add_r64_r64(Reg::R8, Reg::Rdi);
             enc.mov_r64_mem(Reg::R8, Reg::R8, 0); // argv[index]
+            enc.test_r64_r64(Reg::R8, Reg::R8);
+            let jz_arg_entry_null = enc.jcc_rel32(CondCode::E);
 
             // Measure length in r9
             enc.xor_r32_r32(Reg::R9, Reg::R9);
@@ -340,6 +344,8 @@ fn emit_os_arg(
 
             let oor = enc.pos();
             enc.patch_rel32_local(jae_oor, oor)?;
+            enc.patch_rel32_local(jz_argv_null, oor)?;
+            enc.patch_rel32_local(jz_arg_entry_null, oor)?;
             enc.mov_r32_imm32(Reg::Rax, 2);
             enc.ret();
 
@@ -415,6 +421,19 @@ fn emit_os_env(
             enc.test_r64_r64(Reg::Rax, Reg::Rax);
             let jnz_nf = enc.jcc_rel32(CondCode::Ne);
 
+            // Clear LastError before GetEnvironmentVariableA so an empty env var ("")
+            // returning 0 with LastError == 0 is distinguished from ERROR_ENVVAR_NOT_FOUND (203).
+            enc.xor_r32_r32(Reg::Rcx, Reg::Rcx);
+            let p_sle = enc.call_rip_rel32();
+            push_reloc(
+                relocs,
+                p_sle,
+                RelocKind::Win64ImportRipRel32 {
+                    dll: "kernel32.dll".into(),
+                    func: "SetLastError".into(),
+                },
+            )?;
+
             enc.lea_r64_mem(Reg::Rcx, Reg::Rbp, 64);
             enc.mov_r64_r64(Reg::Rdx, Reg::R12);
             enc.mov_r64_r64(Reg::R8, Reg::R13);
@@ -437,7 +456,7 @@ fn emit_os_env(
             enc.test_r64_r64(Reg::Rax, Reg::Rax);
             let jz_zero = enc.jcc_rel32(CondCode::E);
             enc.cmp_r64_r64(Reg::Rax, Reg::R13);
-            let ja_small = enc.jcc_rel32(CondCode::A);
+            let ja_small = enc.jcc_rel32(CondCode::Ae);
             enc.mov_mem_r64(Reg::R14, 0, Reg::Rax);
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
             let j_done = enc.jmp_rel32();
@@ -502,6 +521,8 @@ fn emit_os_env(
             let p_bss = enc.lea_r64_rip_rel32(Reg::R10);
             push_reloc(relocs, p_bss, RelocKind::BssRipRel32 { bss_off: 0 })?;
             enc.mov_r64_mem(Reg::R10, Reg::R10, 16); // envp
+            enc.test_r64_r64(Reg::R10, Reg::R10);
+            let jz_envp_null = enc.jcc_rel32(CondCode::E);
 
             let env_loop = enc.pos();
             enc.mov_r64_mem(Reg::R11, Reg::R10, 0);
@@ -568,6 +589,7 @@ fn emit_os_env(
             let j_ret = enc.jmp_rel32();
 
             let nf = enc.pos();
+            enc.patch_rel32_local(jz_envp_null, nf)?;
             enc.patch_rel32_local(jz_nf, nf)?;
             enc.mov_r32_imm32(Reg::Rax, 3);
             let j_ret2 = enc.jmp_rel32();
@@ -647,7 +669,7 @@ fn emit_os_cwd(
             enc.test_r64_r64(Reg::Rax, Reg::Rax);
             let jz_err = enc.jcc_rel32(CondCode::E);
             enc.cmp_r64_r64(Reg::Rax, Reg::R12);
-            let ja_small = enc.jcc_rel32(CondCode::A);
+            let ja_small = enc.jcc_rel32(CondCode::Ae);
             enc.mov_mem_r64(Reg::R13, 0, Reg::Rax);
             enc.xor_r32_r32(Reg::Rax, Reg::Rax);
             let j_done = enc.jmp_rel32();

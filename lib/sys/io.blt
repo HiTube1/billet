@@ -1,0 +1,13 @@
+inc sys.io
+
+export proc write_stdout(msg: byte[]) -> void {
+    io.out(msg)
+}
+
+export proc write_stderr(msg: byte[]) -> void {
+    io.err(msg)
+}
+
+export proc read_stdin(buf: mut byte[]) -> u64 {
+    ret io.read(buf)
+}

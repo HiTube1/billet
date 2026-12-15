@@ -230,7 +230,8 @@ pub fn run_anvil_fuzz() -> ExitCode {
             Err(e) => failures.push(e),
         }
 
-        // Reseal and verify `anvil verify` + `anvil test` succeed
+        // Restore pinned dependency file, reseal, and verify `anvil verify` + `anvil test` succeed
+        let _ = fs::write(&dep_file, b"lib deflate_dep\nexport const VAL: i64 = 77\n");
         checks += 1;
         if let Ok((true, _, _)) = run_cmd(&anvil, &app_dir, &["seal"]) {
             match run_cmd(&anvil, &app_dir, &["test"]) {

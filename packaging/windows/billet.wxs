@@ -62,7 +62,7 @@
       Title="Billet Compiler, Anvil &amp; Standard Libraries"
       Description="Core billet.exe compiler, anvil.exe package manager, bltL standard/system libraries, and runtime DLL."
       Level="1"
-      Absent="disallow"
+      AllowAbsent="no"
       ConfigurableDirectory="INSTALLFOLDER">
       <ComponentGroupRef Id="BilletCoreComponents" />
       <ComponentGroupRef Id="BilletLibComponents" />

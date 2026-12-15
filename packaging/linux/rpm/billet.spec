@@ -1,3 +1,6 @@
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+
 Name:           billet
 Version:        0.2.0.54
 Release:        1%{?dist}
@@ -6,6 +9,7 @@ Summary:        Billet systems programming language, bltL standard library, and 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/HiTube1/billet
 Source0:        billet-v%{version}-x86_64-unknown-linux-musl.tar.gz
+AutoReqProv:    no
 
 %description
 Billet is a cleanroom, zero-dependency x86-64 systems programming language

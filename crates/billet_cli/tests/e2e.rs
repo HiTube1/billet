@@ -1251,7 +1251,7 @@ fn v020_phase3_ffi_and_shared_libs() {
 use billet_rt
 
 extern "C" ("kernel32.dll", "libc.so.6") {
-    export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "time"
+    export raw proc get_tick_ms() -> u64 as "GetTickCount64" / "getpid"
 }
 
 proc main() : i32 {
@@ -1334,7 +1334,11 @@ proc main() : i32 {
             "caller build ({opt_flag}) failed:\n{}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let run = match Command::new(&exe_path).current_dir(&scratch).output() {
+        let mut run_cmd = Command::new(&exe_path);
+        run_cmd.current_dir(&scratch);
+        #[cfg(unix)]
+        run_cmd.env("LD_LIBRARY_PATH", &scratch);
+        let run = match run_cmd.output() {
             Ok(o) => o,
             Err(e) => panic!("run caller: {e}"),
         };

@@ -70,7 +70,7 @@ jobs:
           cp "dist/billet-v${VER}-x86_64-unknown-linux-musl.tar.gz" "$HOME/rpmbuild/SOURCES/"
           sed "s/^Version:.*/Version:        ${VER}/" packaging/linux/rpm/billet.spec > "$HOME/rpmbuild/SPECS/billet.spec"
           rpmbuild -bb "$HOME/rpmbuild/SPECS/billet.spec"
-          cp "$HOME/rpmbuild/RPMS/x86_64/"*.rpm dist/
+          find "$HOME/rpmbuild/RPMS" -name '*.rpm' -exec cp {} dist/ \;
 
           # Verify staged binaries & packaging
           cargo run -p xtask -j 2 -- verify-release --dir "$STAGE/bin"

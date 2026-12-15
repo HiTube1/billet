@@ -299,6 +299,23 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn validate_soname(val: &str) -> Result<String, String> {
+    if val.is_empty() {
+        return Err("`--soname` cannot be empty".into());
+    }
+    if val.contains('/') || val.contains('\\') || val.contains("..") {
+        return Err(format!(
+            "invalid `--soname` `{val}`: must be a bare filename without path separators or `..`"
+        ));
+    }
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "invalid `--soname` `{val}`: contains control characters or NUL byte"
+        ));
+    }
+    Ok(val.to_owned())
+}
+
 fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut target: Option<Target> = None;
     let mut opt: Option<OptLevel> = None;
@@ -307,6 +324,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut include_dirs: Vec<PathBuf> = Vec::new();
     let mut emit = EmitFlags::default();
     let mut emit_kind: Option<EmitKind> = None;
+    let mut soname_opt: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -341,6 +359,16 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                         ))
                     }
                 });
+                i += 2;
+            }
+            "--soname" => {
+                if soname_opt.is_some() {
+                    return Err("duplicate `--soname` flag".into());
+                }
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return Err("missing value after `--soname`".into());
+                };
+                soname_opt = Some(validate_soname(val)?);
                 i += 2;
             }
             "--target" => {
@@ -410,10 +438,12 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
 
-    let soname = out_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_owned);
+    let soname = soname_opt.or_else(|| {
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+    });
     let src = read_source_capped(&in_path)?;
     let bytes = driver::compile_bytes_with_options(
         &in_path.display().to_string(),
@@ -696,6 +726,80 @@ mod tests {
         assert!(
             !p.exists(),
             "TempFileGuard failed to remove temp file on drop"
+        );
+    }
+
+    #[test]
+    fn cli_soname_validation_and_parsing() {
+        assert_eq!(
+            validate_soname("libbillet_rt.so").as_deref(),
+            Ok("libbillet_rt.so")
+        );
+        assert_eq!(validate_soname("libfoo.so.1").as_deref(), Ok("libfoo.so.1"));
+
+        for bad in [
+            "",
+            "dir/libfoo.so",
+            "dir\\libfoo.so",
+            "../libfoo.so",
+            "lib..foo.so",
+            "lib\0foo.so",
+            "lib\x07foo.so",
+            "lib\x7ffoo.so",
+        ] {
+            assert!(
+                validate_soname(bad).is_err(),
+                "expected validate_soname to reject `{bad}`"
+            );
+        }
+
+        // Duplicate or missing --soname must fail closed.
+        let dup_args = vec![
+            "build".into(),
+            "--soname".into(),
+            "a.so".into(),
+            "--soname".into(),
+            "b.so".into(),
+            "in.blt".into(),
+        ];
+        assert!(run_cli(&dup_args).is_err());
+
+        let missing_args = vec!["build".into(), "--soname".into()];
+        assert!(run_cli(&missing_args).is_err());
+
+        let invalid_args = vec![
+            "build".into(),
+            "--soname".into(),
+            "../evil.so".into(),
+            "in.blt".into(),
+        ];
+        assert!(run_cli(&invalid_args).is_err());
+
+        // End-to-end --emit shared --soname embeds the requested SONAME into ELF64 .dynstr.
+        let tmp = std::env::temp_dir();
+        let src_path = tmp.join(format!("billet_soname_test_{}.blt", std::process::id()));
+        let out_path = tmp.join(format!("billet_soname_out_{}.so", std::process::id()));
+        let _src_guard = TempFileGuard(src_path.clone());
+        let _out_guard = TempFileGuard(out_path.clone());
+        assert!(fs::write(&src_path, "export proc add1(x: i64) -> i64 { ret x + 1 }\n").is_ok());
+        let build_args = vec![
+            "build".into(),
+            "--target".into(),
+            "linux-x64".into(),
+            "--emit".into(),
+            "shared".into(),
+            "--soname".into(),
+            "libcustom_soname_test.so".into(),
+            src_path.display().to_string(),
+            "-o".into(),
+            out_path.display().to_string(),
+        ];
+        assert_eq!(run_cli(&build_args), Ok(ExitCode::SUCCESS));
+        let elf = fs::read(&out_path).unwrap_or_default();
+        assert!(
+            elf.windows(b"libcustom_soname_test.so".len())
+                .any(|w| w == b"libcustom_soname_test.so"),
+            "expected ELF64 shared library to contain custom DT_SONAME"
         );
     }
 }

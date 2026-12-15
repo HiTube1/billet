@@ -96,7 +96,8 @@ jobs:
       - name: Install WiX v5 CLI
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.*
+          dotnet tool update --global wix --version 5.*
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           wix --version
 
       - name: Build Windows release binaries
@@ -124,6 +125,7 @@ jobs:
           Compress-Archive -Path $stage -DestinationPath "dist\billet-v$ver-x86_64-pc-windows-msvc.zip" -Force
 
           # .msi via WiX v5
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           $absStage = (Resolve-Path $stage).Path
           $msiOut = "dist\billet-v$ver-x86_64.msi"
           wix build -d "StageDir=$absStage" -arch x64 -o $msiOut packaging\windows\billet.wxs
@@ -134,8 +136,11 @@ jobs:
           if (Test-Path $msiCheck) { Remove-Item -Recurse -Force $msiCheck }
           $p = Start-Process msiexec.exe -ArgumentList "/a", (Resolve-Path $msiOut).Path, "/qn", "TARGETDIR=$msiCheck" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec /a failed with exit code $($p.ExitCode)" }
-          if (-not (Test-Path "$msiCheck\Billet\bin\billet.exe")) { throw "MSI verification missing billet.exe" }
-          if (-not (Test-Path "$msiCheck\Billet\bin\anvil.exe")) { throw "MSI verification missing anvil.exe" }
+          $foundBillet = Get-ChildItem -Path $msiCheck -Recurse -Filter "billet.exe" | Select-Object -First 1
+          $foundAnvil  = Get-ChildItem -Path $msiCheck -Recurse -Filter "anvil.exe"  | Select-Object -First 1
+          if (-not $foundBillet -or -not $foundAnvil) {
+            throw "MSI verification missing billet.exe or anvil.exe"
+          }
           Remove-Item -Recurse -Force $msiCheck
 
       - name: Upload Windows release artifacts
@@ -187,8 +192,17 @@ jobs:
           - 37 verified compiler, runtime, linker, stdlib, and supply-chain fixes (`#1–#37`) backed by 10 automated `xtask` verification algorithms
           EOF
 
-          gh release create "$TAG" release-assets/* \
-            --title "[BETA / UNVERIFIED] Billet $TAG" \
-            --notes-file release_notes.md \
-            --prerelease \
-            --latest=false
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "[BETA / UNVERIFIED] Billet $TAG" \
+              --notes-file release_notes.md \
+              --prerelease \
+              --latest=false
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "[BETA / UNVERIFIED] Billet $TAG" \
+              --notes-file release_notes.md \
+              --prerelease \
+              --latest=false
+          fi

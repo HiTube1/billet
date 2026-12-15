@@ -43,13 +43,12 @@ chmod 0644 %{buildroot}/etc/ld.so.conf.d/billet.conf
 %{_bindir}/anvil
 /usr/lib/billet/lib/std/*
 /usr/lib/billet/lib/sys/*
-/usr/lib/billet/lib/runtime/libbillet_rt.so
 /usr/lib/billet/lib/runtime/*
 /usr/lib/billet/assets/*
 /etc/ld.so.conf.d/billet.conf
 %doc %{_docdir}/%{name}/README.md
 %doc %{_docdir}/%{name}/CHANGELOG.md
-%doc %{_docdir}/%{name}/docs/*
-%doc %{_docdir}/%{name}/examples/*
+%doc %{_docdir}/%{name}/docs
+%doc %{_docdir}/%{name}/examples
 %license %{_docdir}/%{name}/LICENSE-MIT
 %license %{_docdir}/%{name}/LICENSE-APACHE

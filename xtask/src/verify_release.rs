@@ -117,7 +117,7 @@ pub fn run_verify_release(dist_dir: Option<&str>) -> ExitCode {
     let rpm_spec = Path::new("packaging/linux/rpm/billet.spec");
     if let Ok(text) = fs::read_to_string(rpm_spec) {
         for req in [
-            "libbillet_rt.so",
+            "/usr/lib/billet/lib/runtime/*",
             "/etc/ld.so.conf.d/billet.conf",
             "ldconfig",
             "LICENSE-MIT",

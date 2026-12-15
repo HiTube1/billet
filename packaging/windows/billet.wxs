@@ -38,10 +38,10 @@
     <Component Id="BilletEnvAndAssoc" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54001">
       <Environment Id="SetBilletHome" Name="BILLET_HOME" Value="[INSTALLFOLDER]" Permanent="no" Part="all" Action="set" System="yes" />
       <Environment Id="AddBilletPath" Name="PATH" Value="[BinDir]" Permanent="no" Part="last" Action="set" System="yes" />
-      <ProgId Id="Billet.SourceFile" Description="Billet Source File" Icon="BilletIcon.ico">
+      <ProgId Id="Billet.SourceFile" Description="Billet Source File" Icon="BilletIcoFile" IconIndex="0">
         <Extension Id="blt" ContentType="text/plain" />
       </ProgId>
-      <ProgId Id="Billet.LibraryInterface" Description="Billet bltL Library Interface" Icon="BilletIcon.ico">
+      <ProgId Id="Billet.LibraryInterface" Description="Billet bltL Library Interface" Icon="BilletIcoFile" IconIndex="0">
         <Extension Id="bltl" ContentType="text/plain" />
       </ProgId>
       <RegistryValue Root="HKLM" Key="Software\Billet\Toolchain" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
@@ -72,11 +72,17 @@
     <ComponentGroup Id="BilletDocComponents">
       <Files Directory="DocsDir" Include="$(var.StageDir)\docs\*" />
       <Files Directory="ExamplesDir" Include="$(var.StageDir)\examples\**" />
-      <Component Id="CompRootDocs" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54005">
+      <Component Id="CompReadmeMd" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54005">
         <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
-        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" />
-        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
-        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" />
+      </Component>
+      <Component Id="CompLicenseMit" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54006">
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="CompLicenseApache" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54007">
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="CompChangelogMd" Directory="INSTALLFOLDER" Guid="B5D32F09-8E3A-4D72-86B0-6E4020B54008">
+        <File Id="ChangelogMd" Source="$(var.StageDir)\CHANGELOG.md" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Package>

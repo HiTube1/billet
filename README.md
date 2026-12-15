@@ -12,6 +12,21 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/HiTube1/billet/actions/workflows/ci.yml">
+    <img src="https://github.com/HiTube1/billet/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <a href="https://github.com/HiTube1/billet/releases">
+    <img src="https://img.shields.io/github/v/release/HiTube1/billet?include_prereleases&label=release&color=E85D04" alt="Release" />
+  </a>
+  <a href="Cargo.toml">
+    <img src="https://img.shields.io/badge/Rust-std--only%20%7C%20zero%20deps-000000?logo=rust&logoColor=white" alt="Pure Rust Zero Dependencies" />
+  </a>
+  <a href="LICENSE-MIT">
+    <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563EB" alt="License: MIT / Apache-2.0" />
+  </a>
+</p>
+
 > [!WARNING]
 > **Current Pre-Release (`v0.2.0.54` — Beta / Unverified)**
 > `v0.2.0.54` introduces the standalone `bltl/` & `anvil/` workspace architecture, `anvil.spec`/`anvil.seal`, real `lib/sys/*` + `lib/std/*` library stack, full `PT_GNU_RELRO` + `DF_BIND_NOW`, and 37 compiler/runtime/security fixes. For the last verified stable release, see [v0.1.5.848](https://github.com/HiTube1/billet/releases/tag/v0.1.5.848).

@@ -154,8 +154,8 @@ jobs:
           dotnet tool update --global wix --version 5.*
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           wix --version
-          wix extension add --global WixToolset.UI.wixext/5.*
-          wix extension list --global
+          wix extension add -g WixToolset.UI.wixext
+          wix extension list -g
 
       - name: Build Windows release binaries (x86_64, x86, arm64) with embedded .ico
         shell: pwsh

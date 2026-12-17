@@ -17,7 +17,7 @@
     <img src="https://github.com/HiTube1/billet/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://github.com/HiTube1/billet/releases">
-    <img src="https://img.shields.io/github/v/release/HiTube1/billet?label=stable&color=E85D04" alt="Latest Stable Release" />
+    <img src="https://img.shields.io/github/v/release/HiTube1/billet?label=nearly%20stable&color=E85D04" alt="Nearly Stable Release" />
   </a>
   <a href="Cargo.toml">
     <img src="https://img.shields.io/badge/Rust-std--only%20%7C%20zero%20deps-000000?logo=rust&logoColor=white" alt="Pure Rust Zero Dependencies" />
@@ -28,15 +28,18 @@
 </p>
 
 > [!TIP]
-> **Latest Verified Stable Release: [`v0.2.3`](https://github.com/HiTube1/billet/releases/tag/v0.2.3)**
-> Audited cleanroom release fixing all 20 confirmed bugs from `v0.2.2` and verified by 101 automated `xtask` verification algorithms (`cargo xtask verify-all`). Earlier pre-releases `v0.2.0.98` and `v0.2.1` are marked **`[UNSTABLE]`** and superseded by `v0.2.3`.
+> **Nearly Stable Release: [`v0.2.4`](https://github.com/HiTube1/billet/releases/tag/v0.2.4)**
+> Review the [changes](CHANGELOG.md) and [safety limits](docs/SECURITY_MODEL.md#limits-and-trust-boundaries) before deploying. Native programs run with the permissions of their process.
 
-**Billet** is a cleanroom, zero-dependency, memory-safe x86-64 systems programming language built entirely in `#![forbid(unsafe_code)]` Rust (`std`-only, zero `crates.io` dependencies). It compiles directly to native Windows PE32+ (`.exe`, `.dll`) and Linux ELF64 (static/dynamic executables and `.so` shared libraries) without LLVM, GCC, or external linkers.
+> [!CAUTION]
+> **Unstable versions** include all earlier releases except `v0.1.5.848`. That legacy version predates the current fixes and has no security guarantee. Use `v0.2.4` for new projects.
+
+**Billet** is a cleanroom, zero-dependency x86-64 systems programming language built entirely in `#![forbid(unsafe_code)]` Rust (`std`-only, zero `crates.io` dependencies). It compiles directly to native Windows PE32+ (`.exe`, `.dll`) and Linux ELF64 (static/dynamic executables and `.so` shared libraries) without LLVM, GCC, or external linkers.
 
 ## Why Billet?
 
-- **Zero External Dependencies**: Both the `billet` compiler and the `anvil` package manager are 100% pure Rust `std` with `#![forbid(unsafe_code)]` and zero panics in production code.
-- **Memory Safety Without Garbage Collection**: Compile-time escape analysis prevents stack Use-After-Return (CWE-562), bounds-checked slices (`buf[start..end]`) trap with source file/line diagnostics (`__billet_trap_bounds`), and `raw { ... }` isolates low-level pointers and C FFI.
+- **Zero External Dependencies**: Both the `billet` compiler and the `anvil` package manager are 100% pure Rust `std` with `#![forbid(unsafe_code)]`.
+- **Memory Safety Without Garbage Collection**: Compile-time escape analysis rejects detected stack escapes (CWE-562), bounds-checked slices (`buf[start..end]`) trap with source file/line diagnostics (`__billet_trap_bounds`), and `raw { ... }` isolates low-level pointers and C FFI.
 - **Deterministic Native Binaries**: Identical byte-for-byte PE32+ and ELF64 outputs across working directories, with Win64 SEH `.pdata` + ASLR/DEP and Linux `W^X` + `PT_GNU_RELRO` + `DF_BIND_NOW`.
 - **Real Layered Standard Library**: `lib/sys/` wraps native OS primitives (`kernel32.dll` / Linux x86-64 `syscall`) and `lib/std/` (`io`, `fs`, `mem`, `str`, `math`, `os`) is written cleanly in Billet using `use sys.*`.
 

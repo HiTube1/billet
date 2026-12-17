@@ -212,7 +212,12 @@ pub fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
         ));
     }
     let norm = raw.replace('/', "\\");
-    if norm.starts_with("\\\\") || norm.starts_with("\\?") || norm.starts_with("\\.") {
+    if norm.starts_with("\\\\")
+        || norm.starts_with("\\?\\")
+        || norm.starts_with("\\.\\")
+        || norm == "\\?"
+        || norm == "\\."
+    {
         return Err(format!(
             "UNC or Windows device namespace path forbidden: `{raw}`"
         ));
@@ -251,19 +256,17 @@ pub fn validate_cli_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn is_symlink_or_reparse(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return true;
-                }
-            }
-            meta.file_type().is_symlink()
+    fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta))
+}
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
         }
-        Err(_) => false,
     }
+    meta.file_type().is_symlink()
 }
 
 pub fn confine_under_root(root: &Path, rel: &Path) -> Result<PathBuf, String> {
@@ -275,19 +278,22 @@ pub fn confine_under_root(root: &Path, rel: &Path) -> Result<PathBuf, String> {
         match comp {
             Component::Normal(seg) => {
                 cur.push(seg);
-                if fs::symlink_metadata(&cur).is_ok() {
-                    if is_symlink_or_reparse(&cur) {
-                        return Err(format!("symlink escape forbidden at `{}`", cur.display()));
-                    }
-                    let c = fs::canonicalize(&cur)
-                        .map_err(|e| format!("failed to canonicalize `{}`: {e}", cur.display()))?;
-                    if !c.starts_with(&canon_root) {
-                        return Err(format!(
-                            "path `{}` escapes project root `{}`",
-                            cur.display(),
-                            canon_root.display()
-                        ));
-                    }
+                let meta = match fs::symlink_metadata(&cur) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("cannot inspect {}: {e}", cur.display())),
+                };
+                if is_link(&meta) {
+                    return Err(format!("symlink escape forbidden at `{}`", cur.display()));
+                }
+                let c = fs::canonicalize(&cur)
+                    .map_err(|e| format!("failed to canonicalize `{}`: {e}", cur.display()))?;
+                if !c.starts_with(&canon_root) {
+                    return Err(format!(
+                        "path `{}` escapes project root `{}`",
+                        cur.display(),
+                        canon_root.display()
+                    ));
                 }
             }
             Component::CurDir => {}
@@ -386,5 +392,15 @@ mod tests {
         }
         assert!(is_valid_billet_ident("my_var"));
         assert!(!is_valid_billet_ident("u64"));
+    }
+}
+
+#[test]
+fn v024_bug19_validate_cli_path_allows_posix_hidden_dirs_blocks_device_ns() {
+    for path in ["/.cache/dep.zip", "/.config/a"] {
+        assert!(validate_cli_path(path).is_ok());
+    }
+    for path in [r"\\?\C:\a", r"\\.\nul", r"\?\a", r"\.\a", r"\?", r"\."] {
+        assert!(validate_cli_path(path).is_err());
     }
 }

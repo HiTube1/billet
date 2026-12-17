@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.2.3"
+VERSION="0.2.4"
 REPO="HiTube1/billet"
 if [[ "$(id -u)" -eq 0 ]]; then
     PREFIX="${BILLET_PREFIX:-/usr/local/lib/billet}"
@@ -19,10 +19,10 @@ CHECKSUMS_PATH=""
 
 usage() {
     cat <<'EOF'
-Billet Linux Installer (v0.2.3)
+Billet Linux Installer (v0.2.4)
 
 Usage: install.sh [OPTIONS]
-  --version VER        Release version to install (default: 0.2.3)
+  --version VER        Release version to install (default: 0.2.4)
   --prefix DIR         Installation directory (default: ~/.billet or /usr/local/lib/billet)
   --no-path            Do not modify ~/.bashrc, ~/.zshrc, or ~/.profile
   --reinstall, --force Overwrite existing installation non-interactively
@@ -40,6 +40,10 @@ require_arg() {
         echo "error: missing value for $1" >&2
         exit 2
     fi
+}
+
+match_checksum() {
+    awk -v f="$1" 'NF == 2 && ($2 == f || $2 == "*" f) { line = $0; c++ } END { if (c != 1) exit 1; print line }'
 }
 
 validate_prefix() {
@@ -288,8 +292,7 @@ fi
 
 if [[ -f "${TMP_DIR}/SHA256SUMS.txt" ]]; then
     echo "Verifying SHA-256 checksum..."
-    MATCH_LINE="$(awk -v f="${ARCHIVE_NAME}" '($2 == f || $2 == "*" f) { print; c++ } END { if (c != 1) exit 1 }' "${TMP_DIR}/SHA256SUMS.txt" || true)"
-    if [[ -z "$MATCH_LINE" ]]; then
+    if ! MATCH_LINE="$(match_checksum "$ARCHIVE_NAME" < "${TMP_DIR}/SHA256SUMS.txt")"; then
         echo "error: exact single entry for ${ARCHIVE_NAME} not found in SHA256SUMS.txt" >&2
         exit 1
     fi

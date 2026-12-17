@@ -761,6 +761,30 @@ fn ret_types_equal(
     }
 }
 
+fn same_initializer(a: &AstModule, x: ExprId, b: &AstModule, y: ExprId) -> bool {
+    // Only literal initializers and a single numeric negation are constant expressions.
+    fn literal(ast: &AstModule, id: ExprId) -> Option<(bool, &Expr)> {
+        match ast.expr(id)? {
+            Expr::Unary {
+                op: billet_ast::UnaryOp::Neg,
+                operand,
+            } => Some((true, ast.expr(*operand)?)),
+            expr => Some((false, expr)),
+        }
+    }
+    let (Some((neg_x, x)), Some((neg_y, y))) = (literal(a, x), literal(b, y)) else {
+        return false;
+    };
+    match (x, y) {
+        (Expr::IntLit(x), Expr::IntLit(y)) => x == y && (neg_x == neg_y || *x == 0),
+        (Expr::FloatLit(x), Expr::FloatLit(y)) => neg_x == neg_y && x.to_bits() == y.to_bits(),
+        (Expr::BoolLit(x), Expr::BoolLit(y)) => !neg_x && !neg_y && x == y,
+        (Expr::CharLit(x), Expr::CharLit(y)) => !neg_x && !neg_y && x == y,
+        (Expr::StrLit(x), Expr::StrLit(y)) => !neg_x && !neg_y && x == y,
+        _ => false,
+    }
+}
+
 fn verify_bltl_pairing(
     bltl: &AstModule,
     blt: &AstModule,
@@ -845,6 +869,37 @@ fn verify_bltl_pairing(
         }
     }
 
+    for (kind, name, span) in blt
+        .consts
+        .iter()
+        .filter(|c| c.is_export && !bltl.consts.iter().any(|d| d.is_export && d.name == c.name))
+        .map(|c| ("const", c.name, c.span))
+        .chain(
+            blt.datas
+                .iter()
+                .filter(|c| {
+                    c.is_export && !bltl.datas.iter().any(|d| d.is_export && d.name == c.name)
+                })
+                .map(|c| ("data", c.name, c.span)),
+        )
+        .chain(
+            blt.flags
+                .iter()
+                .filter(|c| {
+                    c.is_export && !bltl.flags.iter().any(|d| d.is_export && d.name == c.name)
+                })
+                .map(|c| ("flag", c.name, c.span)),
+        )
+    {
+        let name = interner.resolve(name);
+        diags.push(Diagnostic::error(
+            "E0222",
+            span,
+            format!(
+                "exported {kind} `{name}` in `{full_path}.blt` is missing from `{full_path}.bltl`"
+            ),
+        ));
+    }
     for decl in &bltl.datas {
         let Some(impl_data) = blt.datas.iter().find(|d| d.name == decl.name) else {
             continue;
@@ -935,6 +990,13 @@ fn verify_bltl_pairing(
                 "E0222",
                 impl_const.span,
                 format!("type mismatch for const `{name_str}` between `.bltl` and `.blt`"),
+            ));
+        } else if !same_initializer(bltl, decl.init, blt, impl_const.init) {
+            let name = interner.resolve(decl.name);
+            diags.push(Diagnostic::error(
+                "E0222",
+                impl_const.span,
+                format!("value mismatch for const `{name}` between .bltl and .blt"),
             ));
         }
     }

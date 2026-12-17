@@ -2,7 +2,7 @@ use std.fs
 use std.io
 
 proc main() : i32 {
-    val msg: byte[] = "Hello from Billet v0.2.3 native file I/O!"
+    val msg: byte[] = "Hello from Billet v0.2.4 native file I/O!"
     val written: u64 = fs.write_all("billet_demo.txt", msg) catch e {
         io.eprintln("write failed")
         ret 1

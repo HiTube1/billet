@@ -31,8 +31,9 @@ impl<'a> Sema<'a> {
                 self.check_const_fits(i128::from(v), ty, span);
                 ty
             }
-            Expr::FloatLit(_) => {
+            Expr::FloatLit(f) => {
                 if expected == Some(self.types.ty_f32) {
+                    self.check_float_literal(f, self.types.ty_f32, span);
                     self.types.ty_f32
                 } else {
                     self.types.ty_f64
@@ -693,7 +694,7 @@ impl<'a> Sema<'a> {
                 }
                 if let Some(&arg) = args.first() {
                     let expected = if let Some(Expr::IntLit(v)) = self.ast.expr(arg) {
-                        if self.types.is_int(target_ty) {
+                        if self.types.is_int(target_ty) || self.types.is_float(target_ty) {
                             if *v > i64::MAX as u64 {
                                 Some(self.types.ty_u64)
                             } else {

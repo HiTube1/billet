@@ -8,7 +8,31 @@ pub struct VerifyError {
 }
 
 pub fn verify_ir(module: IrModule) -> Result<VerifiedIr, VerifyError> {
-    for func in &module.funcs {
+    if module
+        .entry_proc
+        .is_some_and(|p| p.index() >= module.funcs.len())
+    {
+        return Err(VerifyError {
+            func: "<module>".into(),
+            message: "entry procedure out of range".into(),
+        });
+    }
+    let mut ids = HashSet::new();
+    for ext in &module.extern_funcs {
+        if ext.id.index() < module.funcs.len() || !ids.insert(ext.id) {
+            return Err(VerifyError {
+                func: ext.name.clone(),
+                message: "ambiguous extern procedure ID".into(),
+            });
+        }
+    }
+    for (idx, func) in module.funcs.iter().enumerate() {
+        if func.id.index() != idx {
+            return Err(VerifyError {
+                func: func.name.clone(),
+                message: "procedure ID does not match index".into(),
+            });
+        }
         verify_func(
             func,
             &module.funcs,
@@ -159,6 +183,24 @@ fn verify_func(
         return Err(err("function has no basic blocks".into()));
     }
 
+    if func
+        .blocks
+        .first()
+        .is_some_and(|entry| !entry.params.is_empty())
+    {
+        return Err(err(
+            "entry block cannot require incoming block arguments".into()
+        ));
+    }
+    for (idx, slot) in func.slots.iter().enumerate() {
+        if slot.id.index() != idx
+            || slot.size == 0
+            || !slot.align.is_power_of_two()
+            || slot.align > 16
+        {
+            return Err(err(format!("invalid stack slot {idx}: {slot:?}")));
+        }
+    }
     let num_blocks = func.blocks.len();
     let mut block_idx_map: HashMap<BlockId, usize> = HashMap::with_capacity(num_blocks);
     let mut block_param_counts: HashMap<BlockId, usize> = HashMap::with_capacity(num_blocks);
@@ -223,6 +265,11 @@ fn verify_func(
         }
     }
 
+    if def_site.keys().any(|r| r.raw() > func.next_vreg) {
+        return Err(err(
+            "register outside declared virtual register range".into()
+        ));
+    }
     let slot_count = func.slots.len();
     for (bi, bb) in func.blocks.iter().enumerate() {
         let is_reachable = rpo_pos.get(bi).copied().unwrap_or(usize::MAX) != usize::MAX;
@@ -311,7 +358,20 @@ fn verify_func(
                         return Err(err(format!("invalid unary width {width}")));
                     }
                 }
-                IrOp::Cast { src, .. } | IrOp::FloatCast { src, .. } => {
+                IrOp::Cast {
+                    src,
+                    from_width,
+                    to_width,
+                    ..
+                } => {
+                    if !matches!(from_width, 1 | 2 | 4 | 8) || !matches!(to_width, 1 | 2 | 4 | 8) {
+                        return Err(err(format!(
+                            "invalid cast widths {from_width} -> {to_width}"
+                        )));
+                    }
+                    check_use(src, use_pos)?;
+                }
+                IrOp::FloatCast { src, .. } => {
                     check_use(src, use_pos)?;
                 }
                 IrOp::BoundsCheck { idx, len } => {
@@ -325,6 +385,10 @@ fn verify_func(
                 } => {
                     let pidx = usize::try_from(proc_idx).unwrap_or(usize::MAX);
                     if let Some(callee) = all_funcs.get(pidx) {
+                        if inst.dst.is_some() && callee.ret_mode == billet_sema::ty::PassMode::Void
+                        {
+                            return Err(err("void call cannot define a register".into()));
+                        }
                         if usize::from(args_len) != callee.params.len() {
                             return Err(err(format!(
                                 "call to `{}` arg count {} != param count {}",
@@ -334,6 +398,9 @@ fn verify_func(
                             )));
                         }
                     } else if let Some(ext) = extern_funcs.iter().find(|e| e.id.index() == pidx) {
+                        if inst.dst.is_some() && ext.ret_mode == billet_sema::ty::PassMode::Void {
+                            return Err(err("void extern call cannot define a register".into()));
+                        }
                         if usize::from(args_len) != ext.param_modes.len() {
                             return Err(err(format!(
                                 "extern call to `{}` arg count {} != param count {}",
@@ -352,6 +419,23 @@ fn verify_func(
                     args_start,
                     args_len,
                 } => {
+                    use crate::SysCallKind as Sys;
+                    if inst.dst.is_some()
+                        && matches!(
+                            kind,
+                            Sys::MemZeroDyn
+                                | Sys::OsExit
+                                | Sys::IoWriteNewline { .. }
+                                | Sys::IoWriteBytes { .. }
+                                | Sys::IoWriteBool { .. }
+                                | Sys::IoWriteFloat { .. }
+                                | Sys::IoWriteInt { .. }
+                        )
+                    {
+                        return Err(err(format!(
+                            "void syscall {kind:?} cannot define a register"
+                        )));
+                    }
                     let expected = expected_syscall_arity(kind);
                     if usize::from(args_len) != expected {
                         return Err(err(format!(
@@ -433,7 +517,7 @@ fn verify_inst_dst_contract(
     Ok(())
 }
 
-const fn expected_syscall_arity(kind: crate::SysCallKind) -> usize {
+pub(crate) const fn expected_syscall_arity(kind: crate::SysCallKind) -> usize {
     use crate::SysCallKind;
     match kind {
         SysCallKind::IoWriteNewline { .. } | SysCallKind::OsArgsCount => 0,

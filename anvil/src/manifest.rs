@@ -1,5 +1,5 @@
 use crate::safe_path::{validate_pkg_name, validate_rel_path};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const FORBIDDEN_HOOK_KEYS: &[&str] = &[
@@ -77,6 +77,9 @@ pub struct SealEntry {
 impl Manifest {
     /// Parses `anvil.spec` (native block format) or legacy `billet.toml`.
     pub fn parse(src: &str) -> Result<Self, String> {
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let mut sections = BTreeSet::new();
+        let mut keys = BTreeSet::new();
         let mut section = String::new();
         let mut in_block = false;
         let mut name: Option<String> = None;
@@ -96,6 +99,11 @@ impl Manifest {
 
             // `spec 1` header line in anvil.spec
             if !in_block && section.is_empty() && line.starts_with("spec ") {
+                if !sections.is_empty() || !sections.insert("spec".to_owned()) {
+                    return Err(format!(
+                        "anvil.spec:{line_no}: duplicate or misplaced spec header"
+                    ));
+                }
                 let ver = line.trim_start_matches("spec ").trim();
                 if ver != "1" {
                     return Err(format!(
@@ -126,6 +134,9 @@ impl Manifest {
                         ));
                     }
                 }
+                if !sections.insert(section.clone()) {
+                    return Err(format!("anvil.spec:{line_no}: duplicate section {section}"));
+                }
                 in_block = true;
                 continue;
             }
@@ -147,6 +158,9 @@ impl Manifest {
                         ));
                     }
                 }
+                if !sections.insert(section.clone()) {
+                    return Err(format!("anvil.spec:{line_no}: duplicate section {section}"));
+                }
                 continue;
             }
 
@@ -162,6 +176,10 @@ impl Manifest {
                 ));
             }
 
+            // Legacy project.opt/target and build.opt/target set the same options.
+            if matches!(section.as_str(), "project" | "build") && !keys.insert(key.to_owned()) {
+                return Err(format!("anvil.spec:{line_no}: duplicate key {key}"));
+            }
             match section.as_str() {
                 "project" => match key {
                     "name" => {
@@ -342,6 +360,9 @@ pub fn render_seal(entries: &[SealEntry]) -> String {
 
 /// Parses and validates an `anvil.seal` file.
 pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut header = false;
+    let mut fields = BTreeSet::new();
     let mut entries = BTreeMap::new();
     let mut cur_name: Option<String> = None;
     let mut cur_source: Option<String> = None;
@@ -355,19 +376,18 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
         if line.is_empty() {
             continue;
         }
-        if cur_name.is_none() && line.starts_with("seal ") {
-            let ver = line.trim_start_matches("seal ").trim();
-            if ver != "1" {
-                return Err(format!(
-                    "anvil.seal:{line_no}: unsupported seal version `{ver}`"
-                ));
+        if !header {
+            if line != "seal 1" {
+                return Err(format!("anvil.seal:{line_no}: expected seal 1 header"));
             }
+            header = true;
             continue;
         }
         if cur_name.is_none() && line.starts_with("dep ") && line.ends_with('{') {
             let inner = line.trim_start_matches("dep ").trim_end_matches('{').trim();
             let name = parse_quoted_str(inner, line_no)?;
             validate_pkg_name(&name)?;
+            fields.clear();
             cur_name = Some(name);
             cur_source = None;
             cur_sha256 = None;
@@ -409,6 +429,9 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
                 return Err(format!("anvil.seal:{line_no}: expected `key = value`"));
             };
             let k = k_raw.trim();
+            if !fields.insert(k.to_owned()) {
+                return Err(format!("anvil.seal:{line_no}: duplicate field {k}"));
+            }
             let v = v_raw.trim();
             match k {
                 "source" => cur_source = Some(parse_quoted_str(v, line_no)?),
@@ -445,6 +468,9 @@ pub fn parse_seal(src: &str) -> Result<BTreeMap<String, SealEntry>, String> {
 
     if cur_name.is_some() {
         return Err("anvil.seal: unclosed `dep` block".into());
+    }
+    if !header {
+        return Err("anvil.seal: missing seal 1 header".into());
     }
     Ok(entries)
 }
@@ -597,6 +623,13 @@ fn parse_dep_inline_table(val: &str, line_no: usize) -> Result<DepSpec, String> 
             ));
         };
         let k = k.trim();
+        if (k == "sha256" && sha256.is_some())
+            || (k == "archive_sha256" && archive_sha256.is_some())
+        {
+            return Err(format!(
+                "anvil.spec:{line_no}: duplicate dependency field {k}"
+            ));
+        }
         let v = v.trim();
         if FORBIDDEN_HOOK_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
             return Err(format!(
@@ -755,5 +788,51 @@ mod tests {
         }
         let ok_spec = "spec 1\n\nproject {\n    name = \"demo\"\n    version = \"0.2.3-rc1+build.4\"\n    kind = \"app\"\n    entry = \"src/main.blt\"\n}\n";
         assert!(Manifest::parse(ok_spec).is_ok());
+    }
+}
+
+#[test]
+fn v024_bug9_manifest_rejects_duplicate_keys_in_project_and_build() {
+    let project = "project {\nname=\"demo\"\n}\n";
+    for extra in [
+        "build {\nopt=\"O0\"\nopt=\"O2\"\n}",
+        "build {\n}\nbuild {\n}",
+        "[package]\nname=\"other\"",
+        "project {\nname=\"other\"\n}",
+    ] {
+        assert!(
+            Manifest::parse(&format!("{project}{extra}")).is_err(),
+            "{extra}"
+        );
+    }
+    assert!(Manifest::parse("[project]\nname=\"a\"\nname=\"b\"").is_err());
+    let hash = "a".repeat(64);
+    for field in ["sha256", "archive_sha256"] {
+        let dep = format!("{{path=\"libs/x\",{field}=\"{hash}\",{field}=\"{hash}\"}}");
+        assert!(parse_dep_inline_table(&dep, 1).is_err());
+    }
+}
+#[test]
+fn v024_bug10_manifest_and_seal_accept_utf8_bom() {
+    assert!(Manifest::parse("\u{feff}spec 1\nproject {\nname=\"demo\"\n}").is_ok());
+    assert!(parse_seal("\u{feff}seal 1\n").is_ok());
+}
+#[test]
+fn v024_bug11_seal_requires_header_and_rejects_duplicate_fields() {
+    let hash = "a".repeat(64);
+    let fields = [
+        "source=\"libs/foo\"".to_owned(),
+        format!("sha256=\"{hash}\""),
+        format!("archive_sha256=\"{hash}\""),
+        "files=1".to_owned(),
+    ];
+    let block = format!("dep \"foo\" {{\n{}\n", fields.join("\n"));
+    let valid = format!("{block}}}\n");
+    assert!(parse_seal(&format!("seal 1\n{valid}")).is_ok());
+    for bad in ["", "seal 1\nseal 1", &valid, &format!("{valid}seal 1")] {
+        assert!(parse_seal(bad).is_err());
+    }
+    for field in fields {
+        assert!(parse_seal(&format!("seal 1\n{block}{field}\n}}")).is_err());
     }
 }

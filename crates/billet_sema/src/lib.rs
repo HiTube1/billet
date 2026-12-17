@@ -13,7 +13,7 @@ use scope::{LocalBinding, ScopeStack};
 use std::collections::{HashMap, HashSet};
 use ty::{DataId, FlagId, LocalId, ProcId, Ty, TyId, TypeArena};
 
-pub const MAX_TYPE_DEPTH: usize = 256;
+pub use billet_ast::MAX_TYPE_DEPTH;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SysIntrinsic {

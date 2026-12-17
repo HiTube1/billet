@@ -1,6 +1,9 @@
 use billet_span::{Span, SymId};
 use std::num::NonZeroU32;
 
+/// Maximum type depth, counting the named base as one level.
+pub const MAX_TYPE_DEPTH: usize = 256;
+
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]

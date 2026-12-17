@@ -405,6 +405,54 @@ impl<'a> Sema<'a> {
         }
     }
 
+    // A callee may copy a reference into another argument. Treat this as an
+    // indirect assignment to the backing storage, including local out arrays
+    // implicitly borrowed as mutable slices. An argument is not its own source.
+    fn propagate_call_writes(
+        &self,
+        callee: ExprId,
+        args: &[ExprId],
+        state: &mut EscapeState,
+        changed: &mut bool,
+    ) {
+        let Some(Resolution::Proc(pid)) = self.resolutions.get(&callee) else {
+            return;
+        };
+        let Some(sig) = self.proc_sigs.get(pid.index()) else {
+            return;
+        };
+        for (dst_idx, (&dst, &(_, ty))) in args.iter().zip(&sig.params).enumerate() {
+            if !self.ty_can_store_ref_through_mut(ty) {
+                continue;
+            }
+            let mut targets = self.expr_backing_locals(dst, &state.backing_locals);
+            if let Some(root) = self.expr_root_local(dst) {
+                targets.insert(root);
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            for (src_idx, (&src, &(_, src_ty))) in args.iter().zip(&sig.params).enumerate() {
+                if dst_idx == src_idx || !self.ty_can_contain_ref(src_ty) {
+                    continue;
+                }
+                let stack = self.expr_is_stack_derived(src, &state.stack_derived);
+                let caller =
+                    self.ty_can_contain_mut_ref(src_ty) && self.expr_is_caller_escaping(src, state);
+                let backing = self.expr_backing_locals(src, &state.backing_locals);
+                for &target in &targets {
+                    if stack && state.stack_derived.insert(target) {
+                        *changed = true;
+                    }
+                    if caller && state.caller_escaping.insert(target) {
+                        *changed = true;
+                    }
+                    Self::insert_backing(&mut state.backing_locals, target, &backing, changed);
+                }
+            }
+        }
+    }
+
     fn propagate_escape_expr(&self, expr_id: ExprId, state: &mut EscapeState, changed: &mut bool) {
         let Some(expr) = self.ast.expr(expr_id) else {
             return;
@@ -431,6 +479,7 @@ impl<'a> Sema<'a> {
                 for &a in args {
                     self.propagate_escape_expr(a, state, changed);
                 }
+                self.propagate_call_writes(*callee, args, state, changed);
             }
             Expr::Index { base, index } => {
                 self.propagate_escape_expr(*base, state, changed);

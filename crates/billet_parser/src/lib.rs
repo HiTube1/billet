@@ -18,6 +18,7 @@ pub fn parse(tokens: &TokenStream, interner: &StringInterner, diags: &mut DiagBa
         interner,
         pos: 0,
         depth: 0,
+        height: 0,
         ast: AstModule::new(),
         diags,
     };
@@ -30,6 +31,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) interner: &'a StringInterner,
     pub(crate) pos: usize,
     pub(crate) depth: usize,
+    // Maximum child height in this parser frame, including nodes built iteratively.
+    height: usize,
     pub(crate) ast: AstModule,
     pub(crate) diags: &'a mut DiagBag,
 }
@@ -147,17 +150,34 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         if self.depth >= MAX_PARSE_DEPTH {
-            self.error(
-                "E0102",
-                self.cur_span(),
-                "maximum syntactic nesting depth (96) exceeded",
-            );
+            self.nesting_error();
             return None;
         }
+        let parent_height = self.height;
+        self.height = 1;
         self.depth += 1;
         let res = f(self);
         self.depth -= 1;
+        self.height = parent_height.max(self.height + 1);
         res
+    }
+
+    fn nesting_error(&mut self) {
+        self.error(
+            "E0102",
+            self.cur_span(),
+            format!("maximum syntactic nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+        );
+    }
+
+    // Postfix and left-associative operators wrap the whole previous subtree.
+    fn wrap_subtree(&mut self) -> Option<()> {
+        if self.height + self.depth > MAX_PARSE_DEPTH {
+            self.nesting_error();
+            return None;
+        }
+        self.height += 1;
+        Some(())
     }
 
     fn parse_module(&mut self) {
@@ -631,6 +651,40 @@ proc main() : i32 {
         assert_eq!(ast.procs.len(), 2);
     }
 
+    #[test]
+    fn safety_depth_covers_iterative_and_recursive_syntax() {
+        for body in [
+            format!("val x = 0{}", " + 1".repeat(MAX_PARSE_DEPTH)),
+            format!("val x = a{}", ".field".repeat(MAX_PARSE_DEPTH)),
+            format!("val x = a{}", "[0]".repeat(MAX_PARSE_DEPTH)),
+            format!("val x = a{}", "()".repeat(MAX_PARSE_DEPTH)),
+            format!("{}if true {{}}", "if true {} else ".repeat(MAX_PARSE_DEPTH)),
+            format!("val x = (1{}){}", " + 1".repeat(55), " + 1".repeat(55)),
+        ] {
+            let src = format!("proc main() {{ {body} }}");
+            let (_, diags) = parse_src(src.as_bytes());
+            assert!(diags.items().iter().any(|d| d.code == "E0102"), "{body}");
+        }
+        let flat = format!("proc main() {{ {} }}", "f(1+2)\n".repeat(200));
+        assert!(!parse_src(flat.as_bytes()).1.has_errors());
+    }
+
+    #[test]
+    fn safety_type_depth_preserves_type_diagnostic() {
+        for suffix in ["*", "[]", "[1]", "?"] {
+            let src = |count| {
+                format!(
+                    "proc main() {{ val x: i32{} = zero }}",
+                    suffix.repeat(count)
+                )
+            };
+            assert!(!parse_src(src(billet_ast::MAX_TYPE_DEPTH - 1).as_bytes())
+                .1
+                .has_errors());
+            let (_, diags) = parse_src(src(billet_ast::MAX_TYPE_DEPTH).as_bytes());
+            assert!(diags.items().iter().any(|d| d.code == "E0204"));
+        }
+    }
     #[test]
     fn enforces_max_parse_depth() {
         let mut src = Vec::new();

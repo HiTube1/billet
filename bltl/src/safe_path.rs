@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,24 +66,22 @@ impl SafeRelPath {
         if raw.bytes().any(|b| b < 0x20 || b == 0x7F || b == b':') {
             return Err(PathError::IllegalChars);
         }
-        let norm = raw.replace('/', "\\");
-        if norm.starts_with("\\\\") || norm.starts_with("\\?") || norm.starts_with("\\.") {
+        let norm = raw.replace('\\', "/");
+        if norm.starts_with('/') {
             return Err(PathError::TraversalOrAbsolute);
         }
         let mut clean = PathBuf::new();
-        for comp in Path::new(raw).components() {
-            match comp {
-                Component::Normal(seg) => {
-                    if is_windows_reserved_device_name(&seg.to_string_lossy()) {
-                        return Err(PathError::IllegalChars);
-                    }
-                    clean.push(seg);
-                }
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(PathError::TraversalOrAbsolute);
-                }
+        for seg in norm.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
             }
+            if seg == ".." {
+                return Err(PathError::TraversalOrAbsolute);
+            }
+            if seg.ends_with(['.', ' ']) || is_windows_reserved_device_name(seg) {
+                return Err(PathError::IllegalChars);
+            }
+            clean.push(seg);
         }
         if clean.as_os_str().is_empty() {
             return Err(PathError::Empty);
@@ -377,4 +375,22 @@ mod tests {
         );
         assert!(SafeRelPath::parse("examples/port_parser.blt").is_ok());
     }
+}
+
+#[test]
+fn v024_bug20_safe_rel_path_rejects_backslash_traversal_and_trailing_dot_on_all_os() {
+    for path in [
+        r"..\evil.blt",
+        r"a\..\x",
+        "foo./x",
+        "foo ",
+        r"a\NUL.txt",
+        r"\root",
+    ] {
+        assert!(SafeRelPath::parse(path).is_err(), "{path}");
+    }
+    assert_eq!(
+        SafeRelPath::parse(r"a\b").map(|p| p.0),
+        Ok(Path::new("a").join("b"))
+    );
 }

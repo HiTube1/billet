@@ -345,8 +345,7 @@ fn emit_fs_open(
                 enc.xor_r32_r32(Reg::Rdx, Reg::Rdx); // O_RDONLY
                 enc.xor_r32_r32(Reg::R10, Reg::R10);
             }
-            enc.mov_r32_imm32(Reg::Rax, 257); // SYS_openat
-            enc.syscall();
+            super::emit_openat(enc)?;
             enc.cmp_r64_imm32(Reg::Rax, -4095);
             let jae_err = enc.jcc_rel32(CondCode::Ae);
             enc.mov_mem_r64(Reg::R12, 0, Reg::Rax);

@@ -17,9 +17,20 @@ impl<'a> Parser<'a> {
         let (name, name_span) = self.expect_ident("expected type name")?;
         let mut span = pending_mut.map_or(name_span, |ms| ms.merge(name_span));
         let mut ty = self.ast.alloc_type(TypeNode::Named(name), name_span)?;
+        let mut height = 1;
 
         // Postfix modifiers: `*`, `[N]`, `[]`, `?`, `!E`
         loop {
+            if matches!(
+                self.cur_kind(),
+                TokenKind::Star | TokenKind::LBracket | TokenKind::Question | TokenKind::Bang
+            ) {
+                if height >= billet_ast::MAX_TYPE_DEPTH {
+                    self.error("E0204", self.cur_span(), "type nesting depth exceeded");
+                    return None;
+                }
+                height += 1;
+            }
             match self.cur_kind() {
                 TokenKind::Star => {
                     let tok = self.bump();
@@ -45,7 +56,14 @@ impl<'a> Parser<'a> {
                             .alloc_type(TypeNode::Slice { elem: ty, is_mut }, span)?;
                     } else if self.cur_kind() == TokenKind::IntLit {
                         let len_tok = self.bump();
-                        let len = self.stream.int_value(len_tok).unwrap_or(0);
+                        let Some(len) = self.stream.int_value(len_tok) else {
+                            self.error(
+                                "E0110",
+                                self.stream.span_of(len_tok),
+                                "invalid array length",
+                            );
+                            return None;
+                        };
                         let close =
                             self.expect(TokenKind::RBracket, "expected `]` after array length")?;
                         span = span.merge(self.stream.span_of(close));

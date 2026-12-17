@@ -746,6 +746,46 @@ pub fn run_verify_bin() -> ExitCode {
     }
 }
 
+pub(crate) fn verify_shared_elf(so_bin: &[u8]) -> Result<(), String> {
+    if !so_bin.starts_with(b"\x7fELF\x02\x01\x01")
+        || read_u16(so_bin, 18)? != 62
+        || read_u64(so_bin, 32)? != 64
+        || read_u16(so_bin, 54)? != 56
+    {
+        return Err("invalid x86-64 shared ELF header".into());
+    }
+    if read_u16(so_bin, 16)? != 3 {
+        return Err("shared .so e_type != ET_DYN (3)".into());
+    }
+    if read_u64(so_bin, 24)? != 0 {
+        return Err("shared .so e_entry != 0".into());
+    }
+    let phnum = usize::from(read_u16(so_bin, 56)?);
+    let mut has_dynamic = false;
+    let mut has_relro = false;
+    let mut has_nx_stack = false;
+    for i in 0..phnum {
+        let ph_off = 64 + i * 56;
+        let p_type = read_u32(so_bin, ph_off)?;
+        let p_flags = read_u32(so_bin, ph_off + 4)?;
+        if (p_flags & 3) == 3 {
+            return Err("shared .so violates W^X".into());
+        }
+        if p_type == 2 {
+            has_dynamic = true;
+        } else if p_type == 0x6474_e552 {
+            has_relro = true;
+        } else if p_type == 0x6474_e551 && (p_flags & 1) == 0 {
+            has_nx_stack = true;
+        }
+    }
+    if !has_dynamic || !has_relro || !has_nx_stack {
+        return Err(format!(
+            "shared .so missing required headers (PT_DYNAMIC={has_dynamic}, PT_GNU_RELRO={has_relro}, NX_STACK={has_nx_stack})"
+        ));
+    }
+    Ok(())
+}
 fn verify_shared_libraries(checked: &mut usize) -> Result<(), String> {
     let shared_src = b"export proc add_u64(a: u64, b: u64) : u64 { ret a + b; }\nexport proc mul_i64(a: i64, b: i64) : i64 { ret a * b; }\n";
     let mut sources = SourceMap::new();
@@ -770,36 +810,7 @@ fn verify_shared_libraries(checked: &mut usize) -> Result<(), String> {
         .map_err(|e| format!("shared linux codegen: {e}"))?;
     let so_bin = link(&so_obj).map_err(|e| format!("shared linux link: {e}"))?;
     *checked += 1;
-    if read_u16(&so_bin, 16)? != 3 {
-        return Err("shared .so e_type != ET_DYN (3)".into());
-    }
-    if read_u64(&so_bin, 24)? != 0 {
-        return Err("shared .so e_entry != 0".into());
-    }
-    let phnum = usize::from(read_u16(&so_bin, 56)?);
-    let mut has_dynamic = false;
-    let mut has_relro = false;
-    let mut has_nx_stack = false;
-    for i in 0..phnum {
-        let ph_off = 64 + i * 56;
-        let p_type = read_u32(&so_bin, ph_off)?;
-        let p_flags = read_u32(&so_bin, ph_off + 4)?;
-        if (p_flags & 3) == 3 {
-            return Err("shared .so violates W^X".into());
-        }
-        if p_type == 2 {
-            has_dynamic = true;
-        } else if p_type == 0x6474_e552 {
-            has_relro = true;
-        } else if p_type == 0x6474_e551 && (p_flags & 1) == 0 {
-            has_nx_stack = true;
-        }
-    }
-    if !has_dynamic || !has_relro || !has_nx_stack {
-        return Err(format!(
-            "shared .so missing required headers (PT_DYNAMIC={has_dynamic}, PT_GNU_RELRO={has_relro}, NX_STACK={has_nx_stack})"
-        ));
-    }
+    verify_shared_elf(&so_bin)?;
     if !so_bin.windows(b"add_u64".len()).any(|w| w == b"add_u64") {
         return Err("shared .so missing exported symbol `add_u64`".into());
     }

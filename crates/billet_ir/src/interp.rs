@@ -22,6 +22,7 @@ pub enum InterpError {
     MissingEntry,
     StepLimitExceeded,
     StackOverflow,
+    OutputLimitExceeded,
     InvalidPointer(u64),
     RodataWrite(u64),
     UseAfterReturn(u64),
@@ -31,12 +32,26 @@ pub enum InterpError {
     Internal(String),
 }
 
+// Bound guest-controlled storage separately from the instruction budget.
+// Each guest byte also has initialization and pointer provenance metadata.
+const MAX_STACK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STACK_SLOTS: usize = 262_144;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn slot_buffer<T: Clone>(len: usize, value: T) -> Result<Vec<T>, InterpError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| InterpError::StackOverflow)?;
+    buffer.resize(len, value);
+    Ok(buffer)
+}
+
 struct Alloc {
     bytes: Vec<u8>,
     init: Vec<bool>,
     ptr_tag: Vec<bool>,
     readonly: bool,
-    freed: bool,
 }
 
 enum StepResult {
@@ -63,7 +78,11 @@ impl Default for InterpConfig {
 
 struct Machine<'a> {
     module: &'a IrModule,
-    allocs: Vec<Alloc>, // index 0 unused (null); 1..=rodata.len() are rodata; rest are stack slots
+    // IDs never repeat. An absent, previously issued ID denotes an expired frame.
+    allocs: HashMap<usize, Alloc>,
+    next_alloc_id: usize,
+    stack_bytes: usize,
+    stack_slots: usize,
     rodata_base_id: usize,
     stdout: String,
     stderr: String,
@@ -105,39 +124,7 @@ pub fn interpret_with_config(
         return Err(InterpError::MissingEntry);
     }
 
-    let mut allocs = Vec::with_capacity(1 + module.rodata.len() + 64);
-    allocs.push(Alloc {
-        bytes: Vec::new(),
-        init: Vec::new(),
-        ptr_tag: Vec::new(),
-        readonly: true,
-        freed: true,
-    });
-    for blob in &module.rodata {
-        allocs.push(Alloc {
-            bytes: blob.clone(),
-            init: vec![true; blob.len()],
-            ptr_tag: vec![false; blob.len()],
-            readonly: true,
-            freed: false,
-        });
-    }
-
-    let mut m = Machine {
-        module,
-        allocs,
-        rodata_base_id: 1,
-        stdout: String::new(),
-        stderr: String::new(),
-        steps: 0,
-        max_steps: config.max_steps,
-        allow_host_fs: config.allow_host_fs,
-        allow_host_env: config.allow_host_env,
-        call_depth: 0,
-        open_files: BTreeMap::new(),
-        next_fd: 3,
-    };
-
+    let mut m = Machine::new(module, config);
     let exit_code = match m.exec_func(entry_idx, &[], &[])? {
         StepResult::Exited(code) => code,
         StepResult::Returned(Some((v, _))) => i32::try_from(v & 0xFF).unwrap_or(0),
@@ -256,38 +243,92 @@ pub fn format_billet_float(v: f64) -> String {
 }
 
 impl<'a> Machine<'a> {
+    fn new(module: &'a IrModule, config: InterpConfig) -> Self {
+        let mut allocs = HashMap::new();
+        for (idx, blob) in module.rodata.iter().enumerate() {
+            allocs.insert(
+                idx + 1,
+                Alloc {
+                    bytes: blob.clone(),
+                    init: vec![true; blob.len()],
+                    ptr_tag: vec![false; blob.len()],
+                    readonly: true,
+                },
+            );
+        }
+
+        Machine {
+            module,
+            allocs,
+            rodata_base_id: 1,
+            next_alloc_id: module.rodata.len() + 1,
+            stack_bytes: 0,
+            stack_slots: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            steps: 0,
+            max_steps: config.max_steps,
+            allow_host_fs: config.allow_host_fs,
+            allow_host_env: config.allow_host_env,
+            call_depth: 0,
+            open_files: BTreeMap::new(),
+            next_fd: 3,
+        }
+    }
     fn alloc_stack(&mut self, size: u64) -> Result<usize, InterpError> {
         let sz = usize::try_from(size.max(1))
             .map_err(|_| InterpError::Internal("slot overflow".into()))?;
-        let id = self.allocs.len();
-        self.allocs.push(Alloc {
-            bytes: vec![0xAAu8; sz],
-            init: vec![false; sz],
-            ptr_tag: vec![false; sz],
-            readonly: false,
-            freed: false,
-        });
+        let total = self
+            .stack_bytes
+            .checked_add(sz)
+            .filter(|&v| v <= MAX_STACK_BYTES)
+            .ok_or(InterpError::StackOverflow)?;
+        if self.stack_slots >= MAX_STACK_SLOTS {
+            return Err(InterpError::StackOverflow);
+        }
+        let id = self.next_alloc_id;
+        let next = id
+            .checked_add(1)
+            .filter(|_| u32::try_from(id).is_ok())
+            .ok_or(InterpError::StackOverflow)?;
+        self.allocs
+            .try_reserve(1)
+            .map_err(|_| InterpError::StackOverflow)?;
+        self.allocs.insert(
+            id,
+            Alloc {
+                bytes: slot_buffer(sz, 0xaa)?,
+                init: slot_buffer(sz, false)?,
+                ptr_tag: slot_buffer(sz, false)?,
+                readonly: false,
+            },
+        );
+        self.next_alloc_id = next;
+        self.stack_bytes = total;
+        self.stack_slots += 1;
         Ok(id)
     }
 
     fn read_bytes(&self, ptr: u64, len: usize) -> Result<Vec<u8>, InterpError> {
-        Ok(self.read_bytes_with_ptr(ptr, len)?.0)
+        let (data, tagged) = self.read_bytes_with_ptr(ptr, len)?;
+        if tagged {
+            return Err(InterpError::PointerLeak(ptr));
+        }
+        Ok(data.to_vec())
     }
 
-    fn read_bytes_with_ptr(&self, ptr: u64, len: usize) -> Result<(Vec<u8>, bool), InterpError> {
+    fn read_bytes_with_ptr(&self, ptr: u64, len: usize) -> Result<(&[u8], bool), InterpError> {
         if len == 0 {
-            return Ok((Vec::new(), false));
+            return Ok((&[], false));
         }
         let (id, off) = split_ptr(ptr);
-        let Some(alloc) = self.allocs.get(id) else {
-            return Err(InterpError::InvalidPointer(ptr));
+        let Some(alloc) = self.allocs.get(&id) else {
+            return Err(if id != 0 && id < self.next_alloc_id {
+                InterpError::UseAfterReturn(ptr)
+            } else {
+                InterpError::InvalidPointer(ptr)
+            });
         };
-        if id == 0 {
-            return Err(InterpError::InvalidPointer(ptr));
-        }
-        if alloc.freed {
-            return Err(InterpError::UseAfterReturn(ptr));
-        }
         let end = off.checked_add(len).ok_or(InterpError::OutOfBounds {
             addr: ptr,
             size: len,
@@ -310,7 +351,7 @@ impl<'a> Machine<'a> {
             addr: ptr,
             size: len,
         })?;
-        Ok((slice.to_vec(), has_ptr))
+        Ok((slice, has_ptr))
     }
 
     fn write_bytes(&mut self, ptr: u64, data: &[u8]) -> Result<(), InterpError> {
@@ -323,36 +364,46 @@ impl<'a> Machine<'a> {
         data: &[u8],
         is_ptr: bool,
     ) -> Result<(), InterpError> {
-        if data.is_empty() {
+        self.write_region(ptr, data.len(), is_ptr, |dst| dst.copy_from_slice(data))
+    }
+
+    fn zero_bytes(&mut self, ptr: u64, len: usize) -> Result<(), InterpError> {
+        self.write_region(ptr, len, false, |dst| dst.fill(0))
+    }
+
+    fn write_region(
+        &mut self,
+        ptr: u64,
+        len: usize,
+        is_ptr: bool,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<(), InterpError> {
+        if len == 0 {
             return Ok(());
         }
         let (id, off) = split_ptr(ptr);
-        let Some(alloc) = self.allocs.get_mut(id) else {
-            return Err(InterpError::InvalidPointer(ptr));
+        let Some(alloc) = self.allocs.get_mut(&id) else {
+            return Err(if id != 0 && id < self.next_alloc_id {
+                InterpError::UseAfterReturn(ptr)
+            } else {
+                InterpError::InvalidPointer(ptr)
+            });
         };
-        if id == 0 {
-            return Err(InterpError::InvalidPointer(ptr));
-        }
-        if alloc.freed {
-            return Err(InterpError::UseAfterReturn(ptr));
-        }
         if alloc.readonly {
             return Err(InterpError::RodataWrite(ptr));
         }
-        let end = off
-            .checked_add(data.len())
-            .ok_or(InterpError::OutOfBounds {
-                addr: ptr,
-                size: data.len(),
-            })?;
+        let end = off.checked_add(len).ok_or(InterpError::OutOfBounds {
+            addr: ptr,
+            size: len,
+        })?;
         let dst = alloc
             .bytes
             .get_mut(off..end)
             .ok_or(InterpError::OutOfBounds {
                 addr: ptr,
-                size: data.len(),
+                size: len,
             })?;
-        dst.copy_from_slice(data);
+        write(dst);
         if let Some(init_dst) = alloc.init.get_mut(off..end) {
             init_dst.fill(true);
         }
@@ -374,15 +425,13 @@ impl<'a> Machine<'a> {
             return Ok(());
         }
         let (sid, soff) = split_ptr(src_ptr);
-        let Some(salloc) = self.allocs.get(sid) else {
-            return Err(InterpError::InvalidPointer(src_ptr));
+        let Some(salloc) = self.allocs.get(&sid) else {
+            return Err(if sid != 0 && sid < self.next_alloc_id {
+                InterpError::UseAfterReturn(src_ptr)
+            } else {
+                InterpError::InvalidPointer(src_ptr)
+            });
         };
-        if sid == 0 {
-            return Err(InterpError::InvalidPointer(src_ptr));
-        }
-        if salloc.freed {
-            return Err(InterpError::UseAfterReturn(src_ptr));
-        }
         let send = soff.checked_add(len).ok_or(InterpError::OutOfBounds {
             addr: src_ptr,
             size: len,
@@ -413,15 +462,13 @@ impl<'a> Machine<'a> {
             })?
             .to_vec();
         let (did, doff) = split_ptr(dst_ptr);
-        let Some(dalloc) = self.allocs.get_mut(did) else {
-            return Err(InterpError::InvalidPointer(dst_ptr));
+        let Some(dalloc) = self.allocs.get_mut(&did) else {
+            return Err(if did != 0 && did < self.next_alloc_id {
+                InterpError::UseAfterReturn(dst_ptr)
+            } else {
+                InterpError::InvalidPointer(dst_ptr)
+            });
         };
-        if did == 0 {
-            return Err(InterpError::InvalidPointer(dst_ptr));
-        }
-        if dalloc.freed {
-            return Err(InterpError::UseAfterReturn(dst_ptr));
-        }
         if dalloc.readonly {
             return Err(InterpError::RodataWrite(dst_ptr));
         }
@@ -464,21 +511,51 @@ impl<'a> Machine<'a> {
         args: &[i64],
         arg_is_ptr: &[bool],
     ) -> Result<StepResult, InterpError> {
-        self.call_depth += 1;
-        if self.call_depth > 256 {
+        if self.call_depth >= 256 {
             return Err(InterpError::StackOverflow);
         }
-        let func: &'a IrFunc = self
+        let func = self
             .module
             .funcs
             .get(func_idx)
             .ok_or_else(|| InterpError::Internal(format!("invalid func_idx {func_idx}")))?;
-
-        let mut slot_ids = Vec::with_capacity(func.slots.len());
-        for s in &func.slots {
-            slot_ids.push(self.alloc_stack(s.size)?);
+        if func.slots.len() > MAX_STACK_SLOTS - self.stack_slots {
+            return Err(InterpError::StackOverflow);
         }
+        let mut slot_ids = Vec::with_capacity(func.slots.len());
+        self.call_depth += 1;
+        let result = (|| {
+            for slot in &func.slots {
+                slot_ids.push(self.alloc_stack(slot.size)?);
+            }
+            self.exec_frame(func, args, arg_is_ptr, &slot_ids)
+        })();
+        // Release even a partially constructed frame and preserve the ID high-water mark.
+        for id in slot_ids {
+            if let Some(slot) = self.allocs.remove(&id) {
+                self.stack_bytes -= slot.bytes.len();
+                self.stack_slots -= 1;
+            }
+        }
+        self.call_depth -= 1;
+        result
+    }
 
+    fn charge_step(&mut self) -> Result<(), InterpError> {
+        if self.steps >= self.max_steps {
+            return Err(InterpError::StepLimitExceeded);
+        }
+        self.steps += 1;
+        Ok(())
+    }
+
+    fn exec_frame(
+        &mut self,
+        func: &'a IrFunc,
+        args: &[i64],
+        arg_is_ptr: &[bool],
+        slot_ids: &[usize],
+    ) -> Result<StepResult, InterpError> {
         let mut regs: HashMap<VReg, i64> = HashMap::new();
         let mut ptr_vregs: HashSet<VReg> = HashSet::new();
         for (idx, (p, &val)) in func.params.iter().zip(args.iter()).enumerate() {
@@ -494,23 +571,14 @@ impl<'a> Machine<'a> {
         }
 
         let mut cur_bb = 0usize;
-        let result = loop {
+        loop {
             let Some(bb) = func.blocks.get(cur_bb) else {
                 break Err(InterpError::Internal("invalid basic block".into()));
             };
             let mut early_exit: Option<StepResult> = None;
 
             for inst in &bb.insts {
-                self.steps += 1;
-                if self.steps > self.max_steps {
-                    for &sid in &slot_ids {
-                        if let Some(a) = self.allocs.get_mut(sid) {
-                            a.freed = true;
-                        }
-                    }
-                    self.call_depth -= 1;
-                    return Err(InterpError::StepLimitExceeded);
-                }
+                self.charge_step()?;
 
                 let get = |r: &HashMap<VReg, i64>, v: VReg| -> Result<i64, InterpError> {
                     r.get(&v)
@@ -548,7 +616,7 @@ impl<'a> Machine<'a> {
                         loaded_is_ptr = has_ptr;
                         let mut buf = [0u8; 8];
                         if let Some(dst) = buf.get_mut(..bytes.len()) {
-                            dst.copy_from_slice(&bytes);
+                            dst.copy_from_slice(bytes);
                         }
                         let raw = i64::from_le_bytes(buf);
                         Some(normalize_int(raw, width, signed))
@@ -574,8 +642,7 @@ impl<'a> Machine<'a> {
                         let dptr = u64::from_ne_bytes(get(&regs, dst)?.to_ne_bytes());
                         let len = usize::try_from(size)
                             .map_err(|_| InterpError::Internal("memzero size overflow".into()))?;
-                        let zeros = vec![0u8; len];
-                        self.write_bytes(dptr, &zeros)?;
+                        self.zero_bytes(dptr, len)?;
                         None
                     }
                     IrOp::BinOp {
@@ -669,8 +736,12 @@ impl<'a> Machine<'a> {
                         let mut call_vals = Vec::with_capacity(arg_vregs.len());
                         for &av in arg_vregs {
                             let val = get(&regs, av)?;
-                            if matches!(kind, SysCallKind::IoWriteInt { .. })
-                                && ptr_vregs.contains(&av)
+                            if matches!(
+                                kind,
+                                SysCallKind::IoWriteInt { .. }
+                                    | SysCallKind::IoWriteFloat { .. }
+                                    | SysCallKind::IoWriteBool { .. }
+                            ) && ptr_vregs.contains(&av)
                             {
                                 return Err(InterpError::PointerLeak(u64::from_ne_bytes(
                                     val.to_ne_bytes(),
@@ -692,7 +763,10 @@ impl<'a> Machine<'a> {
                     regs.insert(d, v);
                     let is_ptr = match inst.op {
                         IrOp::StackAddr(_) | IrOp::ConstRodata(_) => true,
-                        IrOp::Copy(s) | IrOp::Cast { src: s, .. } => ptr_vregs.contains(&s),
+                        IrOp::Copy(s)
+                        | IrOp::Cast { src: s, .. }
+                        | IrOp::FloatCast { src: s, .. }
+                        | IrOp::Unary { src: s, .. } => ptr_vregs.contains(&s),
                         IrOp::Load { .. } | IrOp::LoadVol { .. } => loaded_is_ptr,
                         IrOp::Call { .. } => call_ret_is_ptr,
                         IrOp::BinOp {
@@ -715,6 +789,7 @@ impl<'a> Machine<'a> {
                 break Ok(ex);
             }
 
+            self.charge_step()?;
             match &bb.term {
                 Terminator::Jump { target, args } => {
                     let Some(&next_idx) = bb_idx_map.get(target) else {
@@ -799,16 +874,7 @@ impl<'a> Machine<'a> {
                     break Ok(self.emit_trap(None, "explicit trap"));
                 }
             }
-        };
-
-        // Mark all local stack slots as freed on function return (use-after-return detection!)
-        for &sid in &slot_ids {
-            if let Some(a) = self.allocs.get_mut(sid) {
-                a.freed = true;
-            }
         }
-        self.call_depth -= 1;
-        result
     }
 
     fn eval_binop(
@@ -935,26 +1001,70 @@ impl<'a> Machine<'a> {
         Ok(res)
     }
 
+    fn check_output_size(&self, len: usize) -> Result<(), InterpError> {
+        if self
+            .stdout
+            .len()
+            .checked_add(self.stderr.len())
+            .and_then(|used| used.checked_add(len))
+            .is_none_or(|n| n > MAX_OUTPUT_BYTES)
+        {
+            return Err(InterpError::OutputLimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn output(&mut self, stderr: bool, text: &str) -> Result<(), InterpError> {
+        self.check_output_size(text.len())?;
+        let out = if stderr {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        out.try_reserve(text.len())
+            .map_err(|_| InterpError::OutputLimitExceeded)?;
+        out.push_str(text);
+        Ok(())
+    }
+
+    fn slice_descriptor(&self, ptr: u64) -> Result<(u64, usize), InterpError> {
+        let (data, _) = self.read_bytes_with_ptr(ptr, 16)?;
+        let (base, len) = data.split_at(8);
+        let word = |s: &[u8]| {
+            s.try_into()
+                .map(u64::from_le_bytes)
+                .map_err(|_| InterpError::Internal("malformed slice descriptor".into()))
+        };
+        let len = usize::try_from(word(len)?)
+            .map_err(|_| InterpError::Internal("slice length overflow".into()))?;
+        Ok((word(base)?, len))
+    }
+
     fn exec_syscall(
         &mut self,
         kind: SysCallKind,
         args: &[i64],
     ) -> Result<Result<Option<i64>, StepResult>, InterpError> {
+        if args.len() != crate::verify::expected_syscall_arity(kind) {
+            return Err(InterpError::Internal(format!(
+                "wrong argument count for {kind:?}"
+            )));
+        }
         let arg_u64 = |i: usize| -> u64 {
             u64::from_ne_bytes(args.get(i).copied().unwrap_or(0).to_ne_bytes())
+        };
+        let byte_len = |n: u64| {
+            usize::try_from(n).map_err(|_| InterpError::Internal("byte count overflow".into()))
         };
         let arg_i64 = |i: usize| -> i64 { args.get(i).copied().unwrap_or(0) };
         match kind {
             SysCallKind::IoWriteBytes { stderr } => {
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(0);
+                let len = byte_len(arg_u64(1))?;
+                self.check_output_size(len)?;
                 let data = self.read_bytes(ptr, len)?;
                 let text = String::from_utf8_lossy(&data);
-                if stderr {
-                    self.stderr.push_str(&text);
-                } else {
-                    self.stdout.push_str(&text);
-                }
+                self.output(stderr, &text)?;
                 Ok(Ok(None))
             }
             SysCallKind::IoWriteInt { stderr, signed } => {
@@ -963,11 +1073,7 @@ impl<'a> Machine<'a> {
                 } else {
                     format!("{}", arg_u64(0))
                 };
-                if stderr {
-                    self.stderr.push_str(&text);
-                } else {
-                    self.stdout.push_str(&text);
-                }
+                self.output(stderr, &text)?;
                 Ok(Ok(None))
             }
             SysCallKind::IoWriteFloat { stderr, is_f32 } => {
@@ -980,36 +1086,23 @@ impl<'a> Machine<'a> {
                     f64::from_bits(bits)
                 };
                 let text = format_billet_float(v);
-                if stderr {
-                    self.stderr.push_str(&text);
-                } else {
-                    self.stdout.push_str(&text);
-                }
+                self.output(stderr, &text)?;
                 Ok(Ok(None))
             }
             SysCallKind::IoWriteBool { stderr } => {
                 let s = if arg_i64(0) != 0 { "true" } else { "false" };
-                if stderr {
-                    self.stderr.push_str(s);
-                } else {
-                    self.stdout.push_str(s);
-                }
+                self.output(stderr, s)?;
                 Ok(Ok(None))
             }
             SysCallKind::IoWriteNewline { stderr } => {
-                if stderr {
-                    self.stderr.push('\n');
-                } else {
-                    self.stdout.push('\n');
-                }
+                self.output(stderr, "\n")?;
                 Ok(Ok(None))
             }
             SysCallKind::IoRead => Ok(Ok(Some(0))),
             SysCallKind::MemZeroDyn => {
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(0);
-                let zeros = vec![0u8; len];
-                self.write_bytes(ptr, &zeros)?;
+                let len = byte_len(arg_u64(1))?;
+                self.zero_bytes(ptr, len)?;
                 Ok(Ok(None))
             }
             SysCallKind::MemCopyDyn => {
@@ -1018,10 +1111,10 @@ impl<'a> Machine<'a> {
                 let sptr = arg_u64(2);
                 let slen = arg_u64(3);
                 let n = dlen.min(slen);
-                let len = usize::try_from(n).unwrap_or(0);
-                // Safe memmove semantics: read into temp buffer then write
-                let data = self.read_bytes(sptr, len)?;
-                self.write_bytes(dptr, &data)?;
+                let len = byte_len(n)?;
+                // Validate initialized input before copying. Preserve pointer tags even for overlapping slices.
+                self.read_bytes_with_ptr(sptr, len)?;
+                self.copy_bytes_preserve_init(sptr, dptr, len)?;
                 Ok(Ok(Some(i64::from_ne_bytes(n.to_ne_bytes()))))
             }
             SysCallKind::MemEqDyn => {
@@ -1032,7 +1125,7 @@ impl<'a> Machine<'a> {
                 if alen != blen {
                     return Ok(Ok(Some(0)));
                 }
-                let len = usize::try_from(alen).unwrap_or(0);
+                let len = byte_len(alen)?;
                 let da = self.read_bytes(aptr, len)?;
                 let db = self.read_bytes(bptr, len)?;
                 Ok(Ok(Some(i64::from(da == db))))
@@ -1046,7 +1139,7 @@ impl<'a> Machine<'a> {
                     return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
                 }
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                let len = byte_len(arg_u64(1))?;
                 let out_ptr = arg_u64(2);
                 if len >= 4096 {
                     return Ok(Ok(Some(4))); // 1 + InvalidPath(3)
@@ -1077,7 +1170,7 @@ impl<'a> Machine<'a> {
             SysCallKind::FsRead => {
                 let fd = arg_u64(0);
                 let buf_ptr = arg_u64(1);
-                let buf_len = usize::try_from(arg_u64(2)).unwrap_or(usize::MAX);
+                let buf_len = byte_len(arg_u64(2))?;
                 let out_n_ptr = arg_u64(3);
                 let Some(file) = self.open_files.get_mut(&fd) else {
                     return Ok(Ok(Some(5))); // 1 + IoError(4)
@@ -1099,7 +1192,7 @@ impl<'a> Machine<'a> {
             SysCallKind::FsWrite => {
                 let fd = arg_u64(0);
                 let data_ptr = arg_u64(1);
-                let data_len = usize::try_from(arg_u64(2)).unwrap_or(0);
+                let data_len = byte_len(arg_u64(2))?;
                 let out_n_ptr = arg_u64(3);
                 let data = self.read_bytes(data_ptr, data_len)?;
                 let Some(file) = self.open_files.get_mut(&fd) else {
@@ -1127,7 +1220,7 @@ impl<'a> Machine<'a> {
                     return Ok(Ok(Some(0)));
                 }
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                let len = byte_len(arg_u64(1))?;
                 if len >= 4096 {
                     return Ok(Ok(Some(0)));
                 }
@@ -1145,7 +1238,7 @@ impl<'a> Machine<'a> {
                     return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
                 }
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                let len = byte_len(arg_u64(1))?;
                 if len >= 4096 {
                     return Ok(Ok(Some(4)));
                 }
@@ -1166,7 +1259,7 @@ impl<'a> Machine<'a> {
                     return Ok(Ok(Some(2))); // 1 + PermissionDenied(1)
                 }
                 let ptr = arg_u64(0);
-                let len = usize::try_from(arg_u64(1)).unwrap_or(usize::MAX);
+                let len = byte_len(arg_u64(1))?;
                 if len >= 4096 {
                     return Ok(Ok(Some(4)));
                 }
@@ -1195,7 +1288,7 @@ impl<'a> Machine<'a> {
                 }
                 let idx = usize::try_from(arg_u64(0)).unwrap_or(usize::MAX);
                 let out_ptr = arg_u64(1);
-                let out_len = usize::try_from(arg_u64(2)).unwrap_or(0);
+                let out_len = byte_len(arg_u64(2))?;
                 let out_n_ptr = arg_u64(3);
                 let Some(arg) = std::env::args_os().nth(idx) else {
                     return Ok(Ok(Some(2))); // 1 + OutOfRange(1)
@@ -1213,34 +1306,8 @@ impl<'a> Machine<'a> {
                 let k_slice = arg_u64(0);
                 let o_slice = arg_u64(1);
                 let out_n_ptr = arg_u64(2);
-                let k_meta = self.read_bytes(k_slice, 16)?;
-                let o_meta = self.read_bytes(o_slice, 16)?;
-                let k_ptr = u64::from_le_bytes(
-                    k_meta
-                        .get(0..8)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 8]),
-                );
-                let k_len = usize::try_from(u64::from_le_bytes(
-                    k_meta
-                        .get(8..16)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 8]),
-                ))
-                .unwrap_or(usize::MAX);
-                let o_ptr = u64::from_le_bytes(
-                    o_meta
-                        .get(0..8)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 8]),
-                );
-                let o_len = usize::try_from(u64::from_le_bytes(
-                    o_meta
-                        .get(8..16)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 8]),
-                ))
-                .unwrap_or(0);
+                let (k_ptr, k_len) = self.slice_descriptor(k_slice)?;
+                let (o_ptr, o_len) = self.slice_descriptor(o_slice)?;
                 if k_len >= 4096 {
                     return Ok(Ok(Some(3))); // 1 + NotFound(2)
                 }
@@ -1271,7 +1338,7 @@ impl<'a> Machine<'a> {
                     return Ok(Ok(Some(4))); // 1 + IoError(3)
                 }
                 let out_ptr = arg_u64(0);
-                let out_len = usize::try_from(arg_u64(1)).unwrap_or(0);
+                let out_len = byte_len(arg_u64(1))?;
                 let out_n_ptr = arg_u64(2);
                 let Ok(cwd) = std::env::current_dir() else {
                     return Ok(Ok(Some(4))); // 1 + IoError(3)
@@ -1357,6 +1424,262 @@ mod tests {
     use crate::verify::verify_ir;
     use crate::{IrBlock, IrFunc, IrInst, IrModule, SlotId, StackSlot};
     use billet_sema::ty::{PassMode, ProcId};
+
+    fn safety_module() -> IrModule {
+        let pid = ProcId::from_index(0).expect("proc");
+        IrModule {
+            funcs: vec![IrFunc {
+                id: pid,
+                name: "main".into(),
+                is_export: false,
+                params: vec![],
+                has_sret: false,
+                ret_mode: PassMode::Void,
+                slots: vec![StackSlot {
+                    id: SlotId::from_index(0).expect("slot"),
+                    size: 8,
+                    align: 8,
+                }],
+                blocks: vec![IrBlock {
+                    id: BlockId::from_index(0).expect("block"),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Ret(None),
+                }],
+                call_args: vec![],
+                next_vreg: 0,
+            }],
+            extern_funcs: vec![],
+            rodata: vec![],
+            entry_proc: Some(pid),
+        }
+    }
+
+    #[test]
+    fn safety_empty_block_transfers_consume_fuel() {
+        let mut module = safety_module();
+        let f = module.funcs.first_mut().expect("func");
+        let mut second = f.blocks.first().expect("entry").clone();
+        second.id = BlockId::from_index(1).expect("return");
+        f.blocks.first_mut().expect("entry").term = Terminator::Jump {
+            target: second.id,
+            args: vec![],
+        };
+        f.blocks.push(second);
+        let verified = verify_ir(module).expect("valid jump");
+        assert_eq!(
+            interpret_with_limit(&verified, 1),
+            Err(InterpError::StepLimitExceeded)
+        );
+        assert_eq!(
+            interpret_with_limit(&verified, 2)
+                .expect("enough fuel")
+                .exit_code,
+            0
+        );
+    }
+
+    #[test]
+    fn safety_freed_frames_keep_distinct_addresses() {
+        let module = safety_module();
+        let mut m = Machine::new(&module, InterpConfig::default());
+        let expired = make_ptr(m.next_alloc_id, 0);
+        for _ in 0..500 {
+            assert!(m.exec_func(0, &[], &[]).is_ok());
+        }
+        assert!(m.allocs.is_empty());
+        assert_eq!((m.stack_slots, m.stack_bytes, m.call_depth), (0, 0, 0));
+        let current = make_ptr(m.alloc_stack(8).expect("slot"), 0);
+        assert_ne!(current, expired);
+        assert_eq!(
+            m.zero_bytes(expired, 1),
+            Err(InterpError::UseAfterReturn(expired))
+        );
+        assert_eq!(
+            m.read_bytes(expired, 1),
+            Err(InterpError::UseAfterReturn(expired))
+        );
+    }
+
+    #[test]
+    fn safety_rejects_excessive_frame_before_allocation() {
+        let mut module = safety_module();
+        module
+            .funcs
+            .first_mut()
+            .expect("func")
+            .slots
+            .push(StackSlot {
+                id: SlotId::from_index(1).expect("slot"),
+                size: u64::try_from(MAX_STACK_BYTES).expect("limit"),
+                align: 8,
+            });
+        let mut m = Machine::new(&module, InterpConfig::default());
+        assert!(matches!(
+            m.exec_func(0, &[], &[]),
+            Err(InterpError::StackOverflow)
+        ));
+        assert_eq!((m.stack_slots, m.stack_bytes, m.call_depth), (0, 0, 0));
+        assert!(m.allocs.is_empty());
+    }
+
+    #[test]
+    fn safety_output_budget_shared_between_streams() {
+        let module = safety_module();
+        let mut m = Machine::new(&module, InterpConfig::default());
+        m.output(false, "abc").expect("stdout");
+        m.output(true, "d").expect("stderr");
+        assert_eq!(m.check_output_size(MAX_OUTPUT_BYTES - 4), Ok(()));
+        assert_eq!(
+            m.check_output_size(MAX_OUTPUT_BYTES - 3),
+            Err(InterpError::OutputLimitExceeded)
+        );
+        assert_eq!(
+            m.check_output_size(usize::MAX),
+            Err(InterpError::OutputLimitExceeded)
+        );
+        assert!(matches!(
+            m.exec_syscall(SysCallKind::IoWriteBytes { stderr: false }, &[0, -1]),
+            Err(InterpError::OutputLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn safety_memmove_preserves_pointer_tags() {
+        let module = safety_module();
+        let mut m = Machine::new(&module, InterpConfig::default());
+        let slot = m.alloc_stack(12).expect("slot");
+        let src = make_ptr(slot, 0);
+        let dst = make_ptr(slot, 4);
+        m.write_bytes_with_ptr(src, &src.to_le_bytes(), true)
+            .expect("store");
+        let arg = |n: u64| i64::from_ne_bytes(n.to_ne_bytes());
+        assert!(matches!(
+            m.exec_syscall(SysCallKind::MemCopyDyn, &[arg(dst), 8, arg(src), 8]),
+            Ok(Ok(Some(8)))
+        ));
+        assert_eq!(
+            m.read_bytes_with_ptr(dst, 8),
+            Ok((src.to_le_bytes().as_slice(), true))
+        );
+        assert!(matches!(
+            m.exec_syscall(SysCallKind::IoWriteBytes { stderr: false }, &[arg(dst), 8]),
+            Err(InterpError::PointerLeak(_))
+        ));
+        assert!(m.stdout.is_empty());
+        m.zero_bytes(dst, 8).expect("clear");
+        assert_eq!(m.read_bytes(dst, 8), Ok(vec![0; 8]));
+    }
+
+    #[test]
+    fn safety_ir_checks_layout_and_ids() {
+        let base = safety_module();
+        assert!(verify_ir(base.clone()).is_ok());
+        let mut bad = base.clone();
+        bad.entry_proc = ProcId::from_index(1);
+        assert!(verify_ir(bad).is_err());
+        for (id, size, align) in [(0, 8, 0), (0, 8, 3), (0, 8, 32), (0, 0, 1), (1, 8, 8)] {
+            let mut bad = base.clone();
+            let f = bad.funcs.first_mut().expect("func");
+            f.slots = vec![StackSlot {
+                id: SlotId::from_index(id).expect("slot"),
+                size,
+                align,
+            }];
+            assert!(verify_ir(bad).is_err());
+        }
+        let mut bad = base.clone();
+        bad.funcs.first_mut().expect("func").id = ProcId::from_index(1).expect("proc");
+        assert!(verify_ir(bad).is_err());
+        let mut bad = base;
+        let f = bad.funcs.first_mut().expect("func");
+        f.next_vreg = 1;
+        f.blocks
+            .first_mut()
+            .expect("block")
+            .params
+            .push(VReg::from_index(0).expect("vreg"));
+        assert!(verify_ir(bad).is_err());
+    }
+
+    #[test]
+    fn safety_ir_checks_casts_and_void_results() {
+        let src = VReg::from_index(0).expect("src");
+        let dst = VReg::from_index(1).expect("dst");
+        let check = |op, next_vreg| {
+            let mut module = safety_module();
+            let f = module.funcs.first_mut().expect("func");
+            f.next_vreg = next_vreg;
+            f.blocks.first_mut().expect("entry").insts = vec![
+                IrInst {
+                    dst: Some(src),
+                    op: IrOp::ConstInt(1),
+                    trap_loc: None,
+                },
+                IrInst {
+                    dst: Some(dst),
+                    op,
+                    trap_loc: None,
+                },
+            ];
+            verify_ir(module)
+        };
+        let cast = |from_width, to_width| IrOp::Cast {
+            src,
+            from_width,
+            from_signed: false,
+            to_width,
+            to_signed: true,
+        };
+        assert!(check(cast(4, 8), 2).is_ok());
+        assert!(check(cast(4, 8), 1).is_err());
+        assert!(check(cast(0, 8), 2).is_err());
+        assert!(check(cast(8, 3), 2).is_err());
+        assert!(check(
+            IrOp::SysCall {
+                kind: SysCallKind::IoWriteNewline { stderr: false },
+                args_start: 0,
+                args_len: 0
+            },
+            2
+        )
+        .is_err());
+        assert!(check(
+            IrOp::Call {
+                proc_idx: 0,
+                args_start: 0,
+                args_len: 0
+            },
+            2
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn v024_bug17_interp_mem_zero_oob_huge_len_no_oom() {
+        let module = IrModule {
+            funcs: vec![],
+            extern_funcs: vec![],
+            rodata: vec![],
+            entry_proc: None,
+        };
+        let mut m = Machine::new(&module, InterpConfig::default());
+        let ptr = make_ptr(m.alloc_stack(4).expect("stack slot"), 0);
+        let arg = i64::from_ne_bytes(ptr.to_ne_bytes());
+        assert!(matches!(
+            m.exec_syscall(SysCallKind::MemZeroDyn, &[arg, -1]),
+            Err(InterpError::OutOfBounds { .. } | InterpError::Internal(_))
+        ));
+        assert!(matches!(
+            m.read_bytes(ptr, 4),
+            Err(InterpError::UninitRead { .. })
+        ));
+        assert!(matches!(
+            m.exec_syscall(SysCallKind::MemZeroDyn, &[arg, 4]),
+            Ok(Ok(None))
+        ));
+        assert_eq!(m.read_bytes(ptr, 4).expect("initialized bytes"), [0; 4]);
+    }
 
     #[test]
     fn pointer_leak_detected_across_store_load_cast() {

@@ -519,6 +519,13 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn project_dir(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(relative);
+    let dir = confine_under_root(root, rel)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    confine_under_root(root, rel)
+}
+
 fn cmd_add(args: &[String]) -> Result<(), String> {
     let root = find_project_root()?;
     let mut manifest = load_manifest(&root)?;
@@ -605,11 +612,10 @@ fn cmd_add(args: &[String]) -> Result<(), String> {
     };
     validate_pkg_name(&dep_name)?;
 
-    let libs_dir = root.join("libs");
-    fs::create_dir_all(&libs_dir).map_err(|e| format!("mkdir libs failed: {e}"))?;
+    let libs_dir = project_dir(&root, "libs")?;
     let dest_dir = libs_dir.join(&dep_name);
     let staging_dir = libs_dir.join(format!(".staging-{dep_name}-{}", unique_nonce()));
-    fs::create_dir_all(&staging_dir).map_err(|e| format!("failed to create staging dir: {e}"))?;
+    fs::create_dir(&staging_dir).map_err(|e| format!("failed to create staging dir: {e}"))?;
 
     let stage_result: Result<DepSpec, String> = (|| {
         if let Some(arch) = &archive_path {
@@ -732,8 +738,7 @@ fn build_project(
     let profile = if release { "release" } else { "debug" };
     let opt = if release { "O2" } else { manifest.opt.as_str() };
 
-    let out_dir = root.join("out").join(profile);
-    fs::create_dir_all(&out_dir).map_err(|e| format!("failed to create out dir: {e}"))?;
+    let out_dir = project_dir(root, &format!("out/{profile}"))?;
 
     match manifest.kind {
         PkgKind::App => {
@@ -950,8 +955,7 @@ fn cmd_test(args: &[String]) -> Result<(), String> {
         }
     }
     test_files.sort();
-    let out_tests = root.join("out").join("tests");
-    fs::create_dir_all(&out_tests).map_err(|e| format!("mkdir out/tests failed: {e}"))?;
+    let out_tests = project_dir(&root, "out/tests")?;
 
     let t0 = Instant::now();
     let mut passed = 0usize;
@@ -1013,9 +1017,7 @@ fn cmd_pkg(args: &[String]) -> Result<(), String> {
     let dest = match out_path {
         Some(p) => p,
         None => {
-            let out_dir = root.join("out");
-            fs::create_dir_all(&out_dir)
-                .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+            let out_dir = project_dir(&root, "out")?;
             let pkg_file = format!("{}-{}.zip", manifest.name, manifest.version);
             confine_under_root(&out_dir, Path::new(&pkg_file))?
         }

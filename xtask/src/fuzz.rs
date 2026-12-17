@@ -50,7 +50,14 @@ fn host_target() -> Target {
     }
 }
 
-fn collect_seeds() -> Vec<Vec<u8>> {
+fn corpus_files(dir: &str) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.sort();
+    Ok(files)
+}
+fn collect_seeds() -> std::io::Result<Vec<Vec<u8>>> {
     let mut seeds = Vec::new();
     for dir in [
         "examples",
@@ -60,17 +67,10 @@ fn collect_seeds() -> Vec<Vec<u8>> {
         "lib/std",
         "lib/runtime",
     ] {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
+        for p in corpus_files(dir)? {
             let ext = p.extension().and_then(|s| s.to_str());
             if ext == Some("blt") || ext == Some("bltl") {
-                if let Ok(b) = fs::read(&p) {
-                    seeds.push(b);
-                }
+                seeds.push(fs::read(&p)?);
             }
         }
     }
@@ -88,7 +88,7 @@ fn collect_seeds() -> Vec<Vec<u8>> {
     for s in extra {
         seeds.push(s.to_vec());
     }
-    seeds
+    Ok(seeds)
 }
 
 fn mutate_bytes(seed: &[u8], rng: &mut Rng) -> Vec<u8> {
@@ -197,11 +197,15 @@ fn run_pipeline_no_panic(src: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("verify_ir(pre-opt) failed on valid sema output: {e:?}"))?;
         let verified_opt = opt::optimize(verified, OptLevel::O2)
             .map_err(|e| format!("opt/verify_ir(post-opt) failed: {e:?}"))?;
-        if let Ok(obj_w) = compile(&verified_opt, Target::Win64) {
-            let _ = link(&obj_w);
-        }
-        if let Ok(obj_l) = compile(&verified_opt, Target::LinuxX64) {
-            let _ = link(&obj_l);
+        for target in [Target::Win64, Target::LinuxX64] {
+            // A valid library has no executable entry. Use the shared linker in that case.
+            let kind = if verified_opt.module().entry_proc.is_some() {
+                billet_codegen_x64::EmitKind::Executable
+            } else {
+                billet_codegen_x64::EmitKind::SharedLib
+            };
+            let obj = billet_codegen_x64::compile_with_kind(&verified_opt, target, kind)?;
+            link(&obj).map_err(|e| format!("link {target:?}: {e}"))?;
         }
         Ok(())
     }));
@@ -945,7 +949,13 @@ fn run_v015_adversarial_suites(rng: &mut Rng) -> Result<usize, String> {
 
 pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
     let mut rng = Rng::new(seed);
-    let seeds = collect_seeds();
+    let seeds = match collect_seeds() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read seeds: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if seeds.is_empty() {
         eprintln!("fuzz: no seed .blt files found");
         return ExitCode::FAILURE;
@@ -953,19 +963,26 @@ pub fn run_fuzz(seed: u64, iters: usize) -> ExitCode {
 
     // 1. First verify Differential Oracle on all existing examples + tests/pass + tests/abi.
     for dir in ["examples", "tests/pass", "tests/abi"] {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
+        let paths = match corpus_files(dir) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("read {dir}: {e}");
+                return ExitCode::FAILURE;
+            }
         };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
         for p in paths {
             if p.extension().and_then(|s| s.to_str()) == Some("blt") {
-                if let Ok(src) = fs::read(&p) {
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("test.blt");
-                    if let Err(e) = run_differential_source(name, &src) {
-                        eprintln!("fuzz corpus oracle FAIL: {e}");
+                let src = match fs::read(&p) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("read {}: {e}", p.display());
                         return ExitCode::FAILURE;
                     }
+                };
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("test.blt");
+                if let Err(e) = run_differential_source(name, &src) {
+                    eprintln!("fuzz corpus oracle FAIL: {e}");
+                    return ExitCode::FAILURE;
                 }
             }
         }

@@ -380,6 +380,17 @@ impl<'a> Sema<'a> {
         }
     }
 
+    // Narrowing is the range check: values above f32::MAX can still round to a finite f32.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test IEEE rounding at the f32 overflow boundary"
+    )]
+    pub(super) fn check_float_literal(&mut self, f: f64, ty: TyId, span: Span) {
+        if ty == self.types.ty_f32 && !(f as f32).is_finite() {
+            self.error("E0207", span, "float literal overflows f32");
+        }
+    }
+
     fn eval_const_init(&mut self, expr_id: ExprId, ty: TyId, span: Span) -> Option<ConstVal> {
         let expr = self.ast.expr(expr_id)?.clone();
         match expr {
@@ -414,6 +425,7 @@ impl<'a> Sema<'a> {
             }
             Expr::FloatLit(f) => {
                 if self.types.is_float(ty) {
+                    self.check_float_literal(f, ty, span);
                     self.set_expr_ty(expr_id, ty);
                     Some(ConstVal::Float(f))
                 } else {
@@ -443,6 +455,7 @@ impl<'a> Sema<'a> {
                 }
                 Expr::FloatLit(f) => {
                     if self.types.is_float(ty) {
+                        self.check_float_literal(f, ty, span);
                         self.set_expr_ty(expr_id, ty);
                         Some(ConstVal::Float(-f))
                     } else {
@@ -573,7 +586,7 @@ impl<'a> Sema<'a> {
                 self.error(
                     "E0215",
                     span,
-                    "optional type `T?` is planned for v0.2 and not yet constructible in v0.1",
+                    "optional type `T?` is not yet supported in Billet",
                 );
                 self.types.ty_error
             }
@@ -581,6 +594,14 @@ impl<'a> Sema<'a> {
                 let ok_t = self.resolve_type_in_ctx(ok, TypeContext::Return);
                 let err_t =
                     self.resolve_type_in_ctx(err, TypeContext::Value("error union error type"));
+                if matches!(self.types.get(err_t), Ty::ErrorUnion { .. }) {
+                    self.error(
+                        "E0207",
+                        span,
+                        "chained error unions (T!E1!E2) are not supported",
+                    );
+                    return self.types.ty_error;
+                }
                 let eu_ty = self.types.intern(Ty::ErrorUnion {
                     ok: ok_t,
                     err: err_t,

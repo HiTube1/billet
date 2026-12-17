@@ -123,7 +123,7 @@ pub fn run_version_check() -> ExitCode {
         &format!("title Billet {ver}"),
         &mut failures,
     );
-    // 10-11. GitHub workflows read VERSION dynamically and auto-select --prerelease
+    // 10-11. GitHub workflows read VERSION dynamically for release checks
     check_contains(
         ".github/workflows/ci.yml",
         "tr -d '\\r\\n' < VERSION",
@@ -147,10 +147,12 @@ pub fn run_version_check() -> ExitCode {
     );
 
     if failures.is_empty() {
-        let kind = if is_prerelease_version(&ver) {
+        let kind = if ver == "0.2.4" {
+            "nearly stable"
+        } else if is_prerelease_version(&ver) {
             "prerelease"
         } else {
-            "stable"
+            "release"
         };
         println!(
             "xtask version-check: PASS (VERSION={ver}, cargo={cargo_ver}, msi={msi_ver}, channel={kind}, 14+ surfaces synchronized)"

@@ -134,8 +134,7 @@ fn emit_os_args_count(
             enc.mov_r64_r64(Reg::Rsi, Reg::Rsp);
             enc.xor_r32_r32(Reg::Rdx, Reg::Rdx);
             enc.xor_r32_r32(Reg::R10, Reg::R10);
-            enc.mov_r32_imm32(Reg::Rax, 257); // SYS_openat
-            enc.syscall();
+            super::emit_openat(enc)?;
             enc.cmp_r64_imm32(Reg::Rax, -4095);
             let jae_fail = enc.jcc_rel32(CondCode::Ae);
             enc.mov_r64_r64(Reg::Rbx, Reg::Rax);
@@ -452,8 +451,7 @@ fn emit_os_arg(
             enc.mov_r64_r64(Reg::Rsi, Reg::Rsp);
             enc.xor_r32_r32(Reg::Rdx, Reg::Rdx);
             enc.xor_r32_r32(Reg::R10, Reg::R10);
-            enc.mov_r32_imm32(Reg::Rax, 257); // SYS_openat
-            enc.syscall();
+            super::emit_openat(enc)?;
             enc.cmp_r64_imm32(Reg::Rax, -4095);
             let jae_proc_oor = enc.jcc_rel32(CondCode::Ae);
             enc.mov_r64_r64(Reg::Rbx, Reg::Rax); // fd
@@ -849,6 +847,8 @@ fn emit_os_env(
             let jz_empty = enc.jcc_rel32(CondCode::E);
             enc.cmp_r64_imm32(Reg::Rax, 203); // ERROR_ENVVAR_NOT_FOUND
             let je_nf = enc.jcc_rel32(CondCode::E);
+            let io_error = enc.pos();
+            enc.patch_rel32_local(jz_va_fail, io_error)?;
             enc.mov_r32_imm32(Reg::Rax, 4); // 1 + IoError(3)
             let j_done_io = enc.jmp_rel32();
 
@@ -868,7 +868,6 @@ fn emit_os_env(
             enc.patch_rel32_local(jae_small_s1, small)?;
             enc.patch_rel32_local(ja_small_s2, small)?;
             enc.patch_rel32_local(jne_small, small)?;
-            enc.patch_rel32_local(jz_va_fail, small)?;
             enc.patch_rel32_local(j_va_to_small, small)?;
             enc.mov_r32_imm32(Reg::Rax, 1); // 1 + BufferTooSmall(0)
 
@@ -1001,8 +1000,7 @@ fn emit_os_env(
             enc.mov_r64_r64(Reg::Rsi, Reg::Rsp);
             enc.xor_r32_r32(Reg::Rdx, Reg::Rdx);
             enc.xor_r32_r32(Reg::R10, Reg::R10);
-            enc.mov_r32_imm32(Reg::Rax, 257);
-            enc.syscall();
+            super::emit_openat(enc)?;
             enc.cmp_r64_imm32(Reg::Rax, -4095);
             let jae_proc_nf = enc.jcc_rel32(CondCode::Ae);
             enc.mov_r64_r64(Reg::Rbx, Reg::Rax); // fd
@@ -1399,6 +1397,7 @@ fn emit_os_cwd(
             enc.patch_rel32_local(jz_err_s, err)?;
             enc.patch_rel32_local(jz_err, err)?;
             enc.patch_rel32_local(j_va_to_err, err)?;
+            enc.patch_rel32_local(jz_va_fail, err)?;
             enc.mov_r32_imm32(Reg::Rax, 4); // 1 + IoError(3)
             let j_done2 = enc.jmp_rel32();
 
@@ -1406,7 +1405,6 @@ fn emit_os_cwd(
             enc.patch_rel32_local(jae_small_s1, small)?;
             enc.patch_rel32_local(ja_small_s2, small)?;
             enc.patch_rel32_local(jne_small, small)?;
-            enc.patch_rel32_local(jz_va_fail, small)?;
             enc.patch_rel32_local(j_va_to_small, small)?;
             enc.mov_r32_imm32(Reg::Rax, 1); // 1 + BufferTooSmall(0)
 

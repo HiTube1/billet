@@ -3,26 +3,41 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "expected source directory {}",
+            dir.display()
+        )));
+    }
+    for item in fs::read_dir(dir)? {
+        let entry = item?;
         let p = entry.path();
-        if p.is_dir() {
-            if p.file_name().and_then(|s| s.to_str()) == Some("tests") {
-                continue;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if entry.file_name() != "tests" {
+                collect_rs_files(&p, out)?;
             }
-            collect_rs_files(&p, out);
+        } else if !kind.is_file() {
+            return Err(std::io::Error::other(format!(
+                "unexpected source entry {}",
+                p.display()
+            )));
         } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
             out.push(p);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn audit_rejects_missing_source_directory() {
+    assert!(collect_rs_files(Path::new("Cargo.toml/missing"), &mut Vec::new()).is_err());
 }
 
 /// Strips `//` line comments and string/char literals while preserving `"https://..."` safety.
 /// Returns `(code_without_strings_or_comments, string_literals_extracted)`.
-fn strip_comments_and_strings(line: &str) -> (String, Vec<String>) {
+pub(crate) fn strip_comments_and_strings(line: &str) -> (String, Vec<String>) {
     let bytes = line.as_bytes();
     let mut code = String::with_capacity(line.len());
     let mut strings = Vec::new();
@@ -119,7 +134,9 @@ pub fn run_audit() -> ExitCode {
     let mut violations: Vec<String> = Vec::new();
     let mut rs_files: Vec<PathBuf> = Vec::new();
     for root in ["crates", "bltl", "anvil", "xtask"] {
-        collect_rs_files(Path::new(root), &mut rs_files);
+        if let Err(e) = collect_rs_files(Path::new(root), &mut rs_files) {
+            violations.push(format!("cannot enumerate {root}: {e}"));
+        }
     }
     rs_files.sort();
 
@@ -297,10 +314,13 @@ pub fn run_audit() -> ExitCode {
         "fn stmt_always_diverges(",
     ];
     let mut sema_files = Vec::new();
-    collect_rs_files(Path::new("crates/billet_sema/src"), &mut sema_files);
+    if let Err(e) = collect_rs_files(Path::new("crates/billet_sema/src"), &mut sema_files) {
+        violations.push(format!("cannot enumerate sema: {e}"));
+    }
     sema_files.sort();
     for sp in &sema_files {
         let Ok(text) = fs::read_to_string(sp) else {
+            violations.push(format!("failed to read {}", sp.display()));
             continue;
         };
         let mut active_fn: Option<&str> = None;
@@ -364,7 +384,14 @@ pub fn run_audit() -> ExitCode {
     let mut manifests: Vec<PathBuf> = Vec::new();
     match fs::read_dir("crates") {
         Ok(crate_dirs) => {
-            for e in crate_dirs.flatten() {
+            for item in crate_dirs {
+                let e = match item {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        violations.push(format!("failed to enumerate crates: {e}"));
+                        continue;
+                    }
+                };
                 let mf = e.path().join("Cargo.toml");
                 if mf.is_file() {
                     manifests.push(mf);
@@ -375,9 +402,7 @@ pub fn run_audit() -> ExitCode {
     }
     for extra_mf in ["bltl/Cargo.toml", "anvil/Cargo.toml", "xtask/Cargo.toml"] {
         let p = PathBuf::from(extra_mf);
-        if p.is_file() {
-            manifests.push(p);
-        }
+        manifests.push(p);
     }
     manifests.sort();
 
@@ -417,7 +442,14 @@ pub fn run_audit() -> ExitCode {
     let fail_dir = Path::new("tests/fail");
     match fs::read_dir(fail_dir) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for item in entries {
+                let entry = match item {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        violations.push(format!("failed to enumerate audit input: {e}"));
+                        continue;
+                    }
+                };
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("blt") {
                     match fs::read_to_string(&p) {
@@ -454,7 +486,14 @@ pub fn run_audit() -> ExitCode {
     // Forbid `inc sys.` anywhere inside lib/std/ (must use `use sys.*` via bltL).
     match fs::read_dir("lib/std") {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for item in entries {
+                let entry = match item {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        violations.push(format!("failed to enumerate audit input: {e}"));
+                        continue;
+                    }
+                };
                 let p = entry.path();
                 if p.is_file() {
                     match fs::read_to_string(&p) {
@@ -548,7 +587,14 @@ pub fn run_audit() -> ExitCode {
     let mut md_files = vec![PathBuf::from("README.md")];
     match fs::read_dir("docs") {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for item in entries {
+                let entry = match item {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        violations.push(format!("failed to enumerate audit input: {e}"));
+                        continue;
+                    }
+                };
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("md") {
                     md_files.push(p);

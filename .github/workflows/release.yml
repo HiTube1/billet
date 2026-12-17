@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -256,6 +256,8 @@ jobs:
             dist/*.msi
 
   publish:
+    permissions:
+      contents: write
     name: Publish GitHub Release
     needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
@@ -269,6 +271,9 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Install archive verification tools
+        run: sudo apt-get update && sudo apt-get install -y rpm unzip
+
       - name: Generate and verify SHA256SUMS.txt
         run: |
           set -euo pipefail
@@ -279,14 +284,22 @@ jobs:
               echo "ERROR: missing RPM artifact billet-${VER}-1.x86_64.rpm" >&2
               exit 1
             fi
-            sha256sum *.tar.gz *.deb *.rpm *.zip *.msi > SHA256SUMS.txt
+            expected=(
+              billet-v"${VER}"-windows-{x86_64,x86,arm64}.zip
+              billet-v"${VER}"-windows-{x86_64,x86}.msi
+              billet-v"${VER}"-linux-{x86_64,x86,arm64}-musl.tar.gz
+              billet_"${VER}"_{amd64,i386,arm64}.deb
+              "billet-${VER}-1.x86_64.rpm"
+            )
+            diff -u <(printf '%s\n' "${expected[@]}" | sort) <(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+            sha256sum "${expected[@]}" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           cargo run -p xtask -j 2 -- release-truth-final-gate --dir release-assets
           cargo run -p xtask -j 2 -- arch-matrix-all-5-formats --dir release-assets
 
-      - name: Publish GitHub Release (Stable Latest for 3-part / Pre-Release for 4-part)
+      - name: Publish release and label historical versions
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -298,66 +311,47 @@ jobs:
             exit 1
           fi
 
-          if echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            IS_STABLE=1
-            HEADER="# Billet v${VER} — Verified Stable Release"
-            SUMMARY="**Billet v${VER}** is the audited, hardened stable release of the Billet systems programming language, \`bltL\` native library interface format, and \`Anvil\` package manager — 100% pure Rust \`std\` (\`#![forbid(unsafe_code)]\`, zero external \`crates.io\` dependencies)."
-          else
-            IS_STABLE=0
-            HEADER="# [UNVERIFIED] Billet v${VER} — Pre-release"
-            SUMMARY="> **WARNING: UNVERIFIED PRE-RELEASE.** Not intended for production use."
+          if [[ "$TAG" != v0.2.4 ]]; then
+            echo "Review the release channel and notes for $TAG before publishing" >&2
+            exit 1
           fi
 
-          cat > release_notes.md <<EOF
-          ${HEADER}
+          cat > release_notes.md <<'EOF'
+          ## Billet v0.2.4 · Nearly Stable
 
-          ${SUMMARY}
+          - The compiler checks reference lifetimes across mutable arguments and limits parser nesting.
+          - The interpreter limits stack use, output and execution steps. Host environment access is disabled by default.
+          - Anvil checks package paths and archive contents. The Linux installer requires a unique checksum entry.
 
-          ## Highlights in \`v${VER}\`
-          - **20 Confirmed Security, Compiler, Runtime, Installer & Verification Fixes (\`#1–#20\`):**
-            - **Anvil Supply Chain & CLI Safety:** Strict SemVer validation on `version` (`validate_version`) + path confinement in `anvil pkg` (`#1`), 1-to-1 synchronization of all 30 Billet keywords between `billet_lexer` and `anvil` (`#8`), EPIPE-safe stdout output in `anvil` and `billet test` (`#12–#13`).
-            - **Compiler, `bltL`, IR & Sandbox:** Default fail-closed host-env isolation in `interp.rs` (`allow_host_env: false`, `#2`), exact raw-byte `sys.io.write_stdout` / `std.io.println` / `std.io.eprintln` (`#4`), transitive `use` alias conflict detection (`E0220`) + strict `.bltl`/`.blt` pairing for `export proc`/`data`/`flag`/`const` + canonical `use` load order (`#5`), natural literal typing in integer casts (`#6`), and `void!E` rejection across all value slots (`E0207`, `#7`).
-            - **x86-64 Runtime & Packaging:** Linux `.so` `/proc/self/cmdline` fallback for `os.args_count`/`os.arg` (`#9`), streaming 4096B `/proc/self/environ` reader (`#10`), exact 4096B boundary handling via Win64 `VirtualAlloc`/`VirtualFree` & Linux 4112B `os.cwd` (`#11`), `install.sh` backslash/angle-bracket prefix rejection + exact `awk -v f=` `SHA256SUMS.txt` matching (`#3`, `#14`), and fail-closed `xtask` packaging/release gates (`#15–#20`).
-          - **101 Automated Verification Algorithms (\`#1–#101\`, 74 `xtask verify-all` gates):** Full coverage across compiler frontend/sema, `bltL` module graph & FFI, 3-way `interp == -O0 == -O2` differential oracle, x86-64 regalloc/Win64 `.pdata`/`_chkstk`/linkers, runtime stdio/buffers/EINTR/EPIPE, Anvil archive/seal security, and multi-format packaging/installers.
+          Review the [changelog](https://github.com/HiTube1/billet/blob/v0.2.4/CHANGELOG.md) and [safety limits](https://github.com/HiTube1/billet/blob/v0.2.4/docs/SECURITY_MODEL.md). Native programs retain the privileges of the process. Isolate untrusted programs.
 
-          ## Multi-Architecture Downloads
-          > \`x86_64\` covers **both Intel 64-bit and AMD64**, \`x86\` covers **32-bit Intel/AMD**, and \`arm64\` covers **64-bit ARM**.
-
-          | OS | Architecture | Artifacts |
-          |---|---|---|
-          | **Windows** | \`x86_64\` (Intel/AMD 64-bit) | \`billet-v${VER}-windows-x86_64.msi\`, \`billet-v${VER}-windows-x86_64.zip\` |
-          | **Windows** | \`x86\` (Intel/AMD 32-bit) | \`billet-v${VER}-windows-x86.msi\`, \`billet-v${VER}-windows-x86.zip\` |
-          | **Windows** | \`arm64\` (Windows ARM64) | \`billet-v${VER}-windows-arm64.zip\` |
-          | **Linux (musl)** | \`x86_64\` (Intel/AMD 64-bit) | \`billet-v${VER}-linux-x86_64-musl.tar.gz\`, \`billet_${VER}_amd64.deb\`, \`billet-${VER}-1.x86_64.rpm\` |
-          | **Linux (musl)** | \`x86\` (Intel/AMD 32-bit) | \`billet-v${VER}-linux-x86-musl.tar.gz\`, \`billet_${VER}_i386.deb\` |
-          | **Linux (musl)** | \`arm64\` (ARM64 / AArch64) | \`billet-v${VER}-linux-arm64-musl.tar.gz\`, \`billet_${VER}_arm64.deb\` |
-          | **Checksums** | All | \`SHA256SUMS.txt\` |
+          Choose a package for your host and verify it against `SHA256SUMS.txt`. The target for generated native code is x86-64.
           EOF
 
-          if [[ "$IS_STABLE" -eq 1 ]]; then
-            TITLE="Billet $TAG"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease=false --latest
-              gh release upload "$TAG" release-assets/* --clobber
-            else
-              gh release create "$TAG" release-assets/* --title "$TITLE" --notes-file release_notes.md --latest
-            fi
-
-            # Mark prior unstable releases as [UNSTABLE / SUPERSEDED]
-            for old_tag in v0.2.2 v0.2.1 v0.2.0.98 v0.2.0.54 v0.2.0; do
-              if [[ "$old_tag" != "$TAG" ]] && gh release view "$old_tag" >/dev/null 2>&1; then
-                gh release edit "$old_tag" \
-                  --title "[UNSTABLE / SUPERSEDED] Billet ${old_tag}" \
-                  --prerelease \
-                  --latest=false
-              fi
-            done
+          TITLE="Billet $TAG — Nearly Stable"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease=false --latest
           else
-            TITLE="[UNVERIFIED] Billet $TAG"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --prerelease --latest=false
-              gh release upload "$TAG" release-assets/* --clobber
-            else
-              gh release create "$TAG" release-assets/* --title "$TITLE" --notes-file release_notes.md --prerelease --latest=false
-            fi
+            gh release create "$TAG" release-assets/* --verify-tag --title "$TITLE" --notes-file release_notes.md --latest
           fi
+
+          # Keep v0.1.5.848 unchanged. Only update known historical releases.
+          for old in v0.2.3 v0.2.2 v0.2.1 v0.2.0.98 v0.2.0.54 v0.2.0 v0.1.5.844 v0.1.5.155 v0.1.{4..0}; do
+            gh release view "$old" --json body --jq '.body' > previous.md
+            if ! grep -qF '<!-- billet-status-024 -->' previous.md; then
+              {
+                echo '> [!CAUTION]'
+                echo '> **Unstable release.** Use [Billet v0.2.4](https://github.com/HiTube1/billet/releases/tag/v0.2.4) instead.'
+                echo
+                echo '<!-- billet-status-024 -->'
+                echo '<details><summary>Original release notes (historical)</summary>'
+                echo
+                cat previous.md
+                printf '\n\n</details>\n'
+              } > historical.md
+            else
+              cp previous.md historical.md
+            fi
+            gh release edit "$old" --title "[UNSTABLE] Billet $old" --notes-file historical.md --prerelease=false --latest=false
+          done

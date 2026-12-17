@@ -299,3 +299,79 @@ fn emit_chkstk(enc: &mut Encoder, symbols: &mut BTreeMap<String, u32>) -> Result
     enc.ret();
     Ok(())
 }
+
+// Linux preserves the openat arguments in RDI, RSI, RDX and R10 across syscall.
+fn emit_openat(enc: &mut Encoder) -> Result<(), String> {
+    let retry = enc.pos();
+    enc.mov_r32_imm32(Reg::Rax, 257);
+    enc.syscall();
+    enc.cmp_r64_imm32(Reg::Rax, -4);
+    let interrupted = enc.jcc_rel32(CondCode::E);
+    enc.patch_rel32_local(interrupted, retry)
+}
+
+#[cfg(test)]
+mod v024_tests {
+    use super::*;
+    #[test]
+    fn v024_bug2_win64_virtualalloc_null_maps_to_io_error() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut enc = Encoder::new();
+        let mut relocs = Vec::new();
+        let mut unwind = Vec::new();
+        os::emit_all_os(
+            Target::Win64,
+            &mut enc,
+            &mut BTreeMap::new(),
+            &mut relocs,
+            &mut unwind,
+        )?;
+        let mut count = 0;
+        for r in relocs {
+            if matches!(r.kind,RelocKind::Win64ImportRipRel32{ref func,..} if func=="VirtualAlloc")
+            {
+                count += 1;
+                let pos = usize::try_from(r.patch_off)? + 4;
+                assert_eq!(
+                    enc.buf.get(pos..pos + 5),
+                    Some([0x48, 0x85, 0xc0, 0x0f, 0x84].as_slice())
+                );
+                let disp = i32::from_le_bytes(
+                    enc.buf
+                        .get(pos + 5..pos + 9)
+                        .ok_or("missing branch")?
+                        .try_into()?,
+                );
+                let dst = pos + 9 + usize::try_from(disp)?;
+                assert_eq!(
+                    enc.buf.get(dst..dst + 5),
+                    Some([0xb8, 4, 0, 0, 0].as_slice())
+                );
+            }
+        }
+        assert_eq!(count, 2);
+        Ok(())
+    }
+    #[test]
+    fn v024_bug18_linux_openat_eintr_retry() -> Result<(), Box<dyn std::error::Error>> {
+        let mut enc = Encoder::new();
+        for emit in [os::emit_all_os, fs::emit_all_fs] {
+            emit(
+                Target::LinuxX64,
+                &mut enc,
+                &mut BTreeMap::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )?;
+        }
+        // mov eax,257 / syscall / cmp rax,-4 / je back to mov
+        let retry = [
+            0xb8, 1, 1, 0, 0, 0x0f, 5, 0x48, 0x83, 0xf8, 0xfc, 0x0f, 0x84, 0xef, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(
+            enc.buf.windows(retry.len()).filter(|w| *w == retry).count(),
+            5
+        );
+        Ok(())
+    }
+}

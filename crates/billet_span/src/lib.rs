@@ -119,6 +119,11 @@ impl SourceFile {
             .unwrap_or(self.bytes.len())
             .min(self.bytes.len());
         let prefix = self.bytes.get(start_usize..end_usize).unwrap_or(&[]);
+        let prefix = if idx == 0 {
+            prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix)
+        } else {
+            prefix
+        };
         let char_count = String::from_utf8_lossy(prefix).chars().count();
         let col = u32::try_from(char_count)
             .unwrap_or(u32::MAX)
@@ -147,6 +152,11 @@ impl SourceFile {
             .and_then(|&v| usize::try_from(v).ok())
             .unwrap_or(self.bytes.len());
         let slice = self.bytes.get(start..end).unwrap_or(&[]);
+        let slice = if idx == 0 {
+            slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(slice)
+        } else {
+            slice
+        };
         let slice = slice.strip_suffix(b"\n").unwrap_or(slice);
         slice.strip_suffix(b"\r").unwrap_or(slice)
     }

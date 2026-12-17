@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
             self.bump(); // `else`
             self.skip_newlines();
             if self.cur_kind() == TokenKind::If {
-                let nested = self.parse_if()?;
+                let nested = self.parse_stmt()?;
                 end = self.ast.stmt_span(nested).unwrap_or(end);
                 Some(ElseBranch::If(nested))
             } else {

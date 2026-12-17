@@ -161,7 +161,11 @@ pub fn lex(
     let mut lexer = Lexer {
         file,
         src,
-        pos: 0,
+        pos: if src.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        },
         tokens: Vec::new(),
         int_lits: Vec::new(),
         float_lits: Vec::new(),

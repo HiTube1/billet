@@ -213,6 +213,7 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
     let mut total_bytes = 0u64;
     let mut seen_lower = std::collections::BTreeSet::new();
 
+    let mut entries_seen = 0usize;
     while off + 512 <= bytes.len() {
         let Some(hdr) = bytes.get(off..off + 512) else {
             break;
@@ -268,6 +269,12 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
             .checked_add(padded)
             .ok_or_else(|| "tar offset overflow".to_owned())?;
 
+        entries_seen += 1;
+        if entries_seen > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+            ));
+        }
         if typeflag == b'5' {
             if !full_name.is_empty() && full_name != "." && full_name != "./" {
                 let rel = validate_rel_path(full_name.trim_end_matches('/'))?;
@@ -295,11 +302,7 @@ pub fn extract_tar_safe(bytes: &[u8], dest_root: &Path) -> Result<usize, String>
         }
 
         count += 1;
-        if count > MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
-                "archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
-            ));
-        }
+
         total_bytes = total_bytes
             .checked_add(size)
             .ok_or_else(|| "archive byte count overflow".to_owned())?;
@@ -1038,6 +1041,28 @@ fn cstr_utf8(field: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn v024_bug14_tar_dir_entries_enforced_by_max_archive_entries() {
+        let mut hdr = [0u8; 512];
+        hdr[0] = b'.';
+        hdr[156] = b'5';
+        hdr[148..156].fill(b' ');
+        write_octal(&mut hdr, 124, 12, 0);
+        let sum = hdr.iter().map(|&b| u64::from(b)).sum();
+        write_octal(&mut hdr, 148, 7, sum);
+        let file = build_tar(&BTreeMap::from([("empty".to_owned(), vec![])])).expect("build tar");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../target/tar-{}", std::process::id()));
+        fs::create_dir(&dir).expect("create");
+        let mut tar = hdr.repeat(MAX_ARCHIVE_ENTRIES);
+        assert!(extract_tar_safe(&tar, &dir).is_err());
+        tar.extend_from_slice(&file);
+        assert!(extract_tar_safe(&tar, &dir)
+            .expect_err("entry limit")
+            .contains("maximum entry count"));
+        assert_eq!(extract_tar_safe(&tar[512..], &dir), Ok(1));
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
     #[test]
     fn tar_roundtrip_and_rejects_tar_slip_and_symlinks() {
         let mut files = BTreeMap::new();

@@ -40,7 +40,14 @@ pub fn run_verify_arch_matrix(dist_dir: Option<&str>) -> ExitCode {
         } else {
             match fs::read_dir(dir) {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
+                    for item in entries {
+                        let entry = match item {
+                            Ok(entry) => entry,
+                            Err(e) => {
+                                failures.push(format!("cannot enumerate {dir_str}: {e}"));
+                                continue;
+                            }
+                        };
                         let p = entry.path();
                         if !p.is_file() {
                             continue;
@@ -76,6 +83,20 @@ pub fn run_verify_arch_matrix(dist_dir: Option<&str>) -> ExitCode {
     }
     println!("verify-arch-matrix PASS: archive binary/DLL/SO architecture matrix verified");
     ExitCode::SUCCESS
+}
+
+fn archive_entry(
+    item: std::io::Result<fs::DirEntry>,
+) -> std::io::Result<(std::path::PathBuf, bool)> {
+    let entry = item?;
+    let kind = entry.file_type()?;
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "unexpected link or special file {}",
+            entry.path().display()
+        )));
+    }
+    Ok((entry.path(), kind.is_dir()))
 }
 
 fn verify_windows_zip_arch(zip_path: &Path, name: &str, failures: &mut Vec<String>) {
@@ -126,13 +147,24 @@ fn verify_windows_zip_arch(zip_path: &Path, name: &str, failures: &mut Vec<Strin
 
     let mut stack = vec![tmp.clone()];
     let mut saw_dll = false;
+    let (mut billet, mut anvil) = (false, false);
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failures.push(format!("{name}: cannot read {}: {e}", dir.display()));
+                continue;
+            }
         };
-        for entry in rd.flatten() {
-            let ep = entry.path();
-            if ep.is_dir() {
+        for item in entries {
+            let (ep, is_dir) = match archive_entry(item) {
+                Ok(value) => value,
+                Err(e) => {
+                    failures.push(format!("{name}: invalid archive entry: {e}"));
+                    continue;
+                }
+            };
+            if is_dir {
                 stack.push(ep);
                 continue;
             }
@@ -145,6 +177,8 @@ fn verify_windows_zip_arch(zip_path: &Path, name: &str, failures: &mut Vec<Strin
                     ));
                 }
             }
+            billet |= ep.ends_with("bin/billet.exe");
+            anvil |= ep.ends_with("bin/anvil.exe");
             if fname.ends_with(".exe") || fname.ends_with(".dll") {
                 match fs::read(&ep) {
                     Ok(bytes) => {
@@ -163,6 +197,11 @@ fn verify_windows_zip_arch(zip_path: &Path, name: &str, failures: &mut Vec<Strin
             }
         }
     }
+    if !billet || !anvil {
+        failures.push(format!(
+            "{name}: both bin/billet.exe and bin/anvil.exe are required"
+        ));
+    }
     if want_machine == 0x8664 && !saw_dll {
         failures.push(format!(
             "{name}: missing billet_rt.dll in windows-x86_64 archive"
@@ -176,11 +215,12 @@ fn read_pe_machine(bytes: &[u8]) -> Option<u16> {
         return None;
     }
     let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    let sig = bytes.get(pe_off..pe_off + 4)?;
+    let header = bytes.get(pe_off..)?.get(..6)?;
+    let sig = &header[..4];
     if sig != b"PE\0\0" {
         return None;
     }
-    let m = bytes.get(pe_off + 4..pe_off + 6)?;
+    let m = &header[4..];
     Some(u16::from_le_bytes([m[0], m[1]]))
 }
 
@@ -217,7 +257,7 @@ fn verify_extracted_linux_tree(
 ) {
     let mut stack = vec![root.to_path_buf()];
     let mut saw_rt_so = false;
-    let mut saw_bin = false;
+    let (mut billet, mut anvil) = (false, false);
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -229,9 +269,15 @@ fn verify_extracted_linux_tree(
                 continue;
             }
         };
-        for entry in entries.flatten() {
-            let ep = entry.path();
-            if ep.is_dir() {
+        for item in entries {
+            let (ep, is_dir) = match archive_entry(item) {
+                Ok(value) => value,
+                Err(e) => {
+                    failures.push(format!("{name}: invalid archive entry: {e}"));
+                    continue;
+                }
+            };
+            if is_dir {
                 let dname = ep.file_name().and_then(|s| s.to_str()).unwrap_or_default();
                 if dname == "assets" {
                     failures.push(format!(
@@ -251,9 +297,8 @@ fn verify_extracted_linux_tree(
                 }
             }
             if fname == "billet" || fname == "anvil" || fname.ends_with(".so") {
-                if fname == "billet" || fname == "anvil" {
-                    saw_bin = true;
-                }
+                billet |= ep.ends_with("bin/billet");
+                anvil |= ep.ends_with("bin/anvil");
                 match fs::read(&ep) {
                     Ok(bytes) => {
                         if let Some(em) = read_elf_machine(&bytes) {
@@ -276,7 +321,7 @@ fn verify_extracted_linux_tree(
             }
         }
     }
-    if !saw_bin {
+    if !billet || !anvil {
         failures.push(format!("{name}: missing billet/anvil binary in archive"));
     }
     if is_x86_64 && !saw_rt_so {
@@ -493,7 +538,7 @@ pub fn run_sync_version(check_only: bool) -> ExitCode {
                 } else if !text.contains(&format!("VERSION=\"{ver}\"")) {
                     failures.push(format!("{p}: missing `VERSION=\"{ver}\"`"));
                 }
-                for stale in ["0.2.0", "0.2.1", "0.2.2"] {
+                for stale in ["0.2.0", "0.2.1", "0.2.2", "0.2.3"] {
                     if ver != stale && text.contains(stale) {
                         failures.push(format!("{p}: contains stale hardcoded version `{stale}`"));
                     }
@@ -684,8 +729,14 @@ pub fn run_self_check() -> ExitCode {
 
     match fs::read_dir(xtask_src) {
         Ok(entries) => {
-            for entry in entries.flatten() {
-                let p = entry.path();
+            for entry in entries {
+                let p = match entry {
+                    Ok(e) => e.path(),
+                    Err(e) => {
+                        failures.push(format!("xtask/src: {e}"));
+                        continue;
+                    }
+                };
                 if p.extension().and_then(|s| s.to_str()) != Some("rs") {
                     continue;
                 }
@@ -693,6 +744,9 @@ pub fn run_self_check() -> ExitCode {
                 scanned += 1;
                 match fs::read_to_string(&p) {
                     Ok(text) => {
+                        if let Err(e) = audit_gate_source(&text) {
+                            failures.push(format!("xtask/src/{fname}: {e}"));
+                        }
                         for (idx, line) in text.lines().enumerate() {
                             let line_no = idx + 1;
                             let trimmed = line.trim();
@@ -704,19 +758,6 @@ pub fn run_self_check() -> ExitCode {
                             if fname != "util.rs" && trimmed.contains(needle) {
                                 failures.push(format!(
                                     "xtask/src/{fname}:{line_no}: forbidden direct temp_dir join (use create_private_temp_dir)"
-                                ));
-                            }
-                            // Forbid fail-open `if let Ok(` around critical reads/commands in audit/packaging/release gates
-                            if (fname == "audit.rs"
-                                || fname == "verify_packaging.rs"
-                                || fname == "verify_release.rs")
-                                && (trimmed.contains("if let Ok(")
-                                    && (trimmed.contains("fs::read")
-                                        || trimmed.contains("Command::new")
-                                        || trimmed.contains("ensure_workspace_bin")))
-                            {
-                                failures.push(format!(
-                                    "xtask/src/{fname}:{line_no}: forbidden fail-open `if let Ok(` (must handle Err explicitly)"
                                 ));
                             }
                         }
@@ -858,24 +899,18 @@ pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
                 failures
                     .push("README.md stable badge must NOT contain `?include_prereleases`".into());
             }
-            if !ver.is_empty() {
-                let has_current = readme.contains(&format!("Latest Stable Release: [`v{ver}`]"))
-                    || readme.contains(&format!("Latest Verified Stable Release: [`v{ver}`]"));
-                if !has_current {
-                    failures.push(format!(
-                        "README.md must advertise `Latest Stable Release: [`v{ver}`]` (or `Latest Verified Stable Release:`)"
-                    ));
-                }
-            }
-            for stale in ["v0.2.0.98", "v0.2.1", "v0.2.2"] {
-                if format!("v{ver}") != stale
-                    && (readme.contains(&format!("Latest Stable Release: [`{stale}`]"))
-                        || readme.contains(&format!("Latest Verified Stable Release: [`{stale}`]")))
-                {
-                    failures.push(format!(
-                        "README.md must NOT advertise stale `{stale}` as Latest Stable Release"
-                    ));
-                }
+            let label = format!("Nearly Stable Release: [`v{ver}`](https://github.com/HiTube1/billet/releases/tag/v{ver})");
+            if ver.is_empty()
+                || !readme.contains(&label)
+                || readme.matches("Nearly Stable Release:").count() != 1
+                || readme.contains("Latest Stable Release:")
+                || readme.contains("Verified Stable Release:")
+                || !readme.contains("> [!CAUTION]")
+                || !readme.contains("except `v0.1.5.848`")
+            {
+                failures.push(format!(
+                    "README.md must show {label} and the legacy exception"
+                ));
             }
         }
         Err(e) => failures.push(format!("cannot read README.md: {e}")),
@@ -889,11 +924,12 @@ pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
                         .into(),
                 );
             }
-            if !yml.contains("IS_STABLE") {
-                failures.push(
-                    "release.yml must gate `Verified Stable Release` title/body on IS_STABLE"
-                        .into(),
-                );
+            if !yml.contains("Nearly Stable")
+                || !yml.contains("--prerelease=false --latest")
+                || !yml.contains("> [!CAUTION]")
+                || yml.contains("Verified Stable Release")
+            {
+                failures.push("release.yml must publish the nearly stable channel and warn on unstable releases".into());
             }
         }
         Err(e) => failures.push(format!("cannot read .github/workflows/release.yml: {e}")),
@@ -927,4 +963,78 @@ pub fn run_release_truth_gate(dist_dir: Option<&str>) -> ExitCode {
         "release-truth-gate PASS: README.md, release.yml, and RPM artifact truth invariants OK"
     );
     ExitCode::SUCCESS
+}
+
+// Inspect code rather than the diagnostic strings describing these rules.
+fn audit_gate_source(text: &str) -> Result<(), String> {
+    let mut code = String::new();
+    for line in text.lines() {
+        let stripped = crate::audit::strip_comments_and_strings(line).0;
+        code.extend(stripped.split_whitespace());
+    }
+    for pattern in [
+        "ifletOk(",
+        ".unwrap_or(true)",
+        ".unwrap()",
+        ".expect(",
+        "todo!(",
+        "unimplemented!(",
+        "assert!(true)",
+        "assert_eq!(1,1)",
+    ] {
+        if code.contains(pattern) {
+            return Err(format!("forbidden verification pattern {pattern}"));
+        }
+    }
+    for gate in code.split("fnrun_").skip(1) {
+        if let Some((name, body)) = gate.split_once('{') {
+            if body.starts_with('}')
+                || body.starts_with("ExitCode::SUCCESS}")
+                || body.starts_with("returnExitCode::SUCCESS;}")
+                || body.starts_with("Ok(())}")
+            {
+                return Err(format!("empty verification function run_{name}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sdk_needs_both_binaries() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = create_private_temp_dir("billet_sdk_test")?;
+    let bin = tmp.join("bin");
+    fs::create_dir(&bin)?;
+    let mut elf = [0u8; 20];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    elf[18] = 3;
+    fs::write(bin.join("billet"), elf)?;
+    let check = || {
+        let mut failures = Vec::new();
+        verify_extracted_linux_tree(&tmp, "sdk", 3, false, true, &mut failures);
+        failures
+    };
+    let incomplete = check();
+    fs::write(bin.join("anvil"), elf)?;
+    let complete = check();
+    fs::remove_dir_all(&tmp)?;
+    assert!(incomplete
+        .iter()
+        .any(|e| e.contains("missing billet/anvil")));
+    assert!(complete.is_empty(), "{complete:?}");
+    Ok(())
+}
+
+#[test]
+fn v024_bug5_meta_audit_rejects_silent_skips_and_stubs() {
+    for src in [
+        "if let Ok(x) = read() {}",
+        "ok.unwrap_or(true)",
+        "fn run_fake() -> ExitCode { ExitCode::SUCCESS }",
+        "fn run_empty() {}",
+        "todo!()",
+    ] {
+        assert!(audit_gate_source(src).is_err(), "{src}");
+    }
+    assert!(audit_gate_source("let _ = fs::remove_file(p);").is_ok());
 }

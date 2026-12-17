@@ -178,28 +178,138 @@ proc main() -> i32 {
 }
 
 /// Algorithm #83 (`linux-so-large-env-stream`)
+fn check_stream(src: &str) -> Result<(), String> {
+    let (_, body) = src.split_once("fn emit_os_env(").ok_or("missing os.env")?;
+    let (body, _) = body.split_once("fn emit_os_cwd(").ok_or("missing os.cwd")?;
+    let compact: String = body.split_whitespace().collect();
+    if compact.contains("sub_r64_imm32(Reg::Rsp,16384)") || !body.contains("/proc/self/environ") {
+        return Err("expected streaming environ reader".into());
+    }
+    let mut rest = compact.as_str();
+    for step in [
+        "super::emit_openat(enc)?;",
+        "letproc_read_loop=enc.pos();",
+        "enc.mov_r32_imm32(Reg::Rdx,4096);",
+        "enc.xor_r32_r32(Reg::Rax,Reg::Rax);",
+        "enc.syscall();",
+        "enc.patch_rel32_local(j_proc_read,proc_read_loop)?;",
+    ] {
+        rest = rest
+            .split_once(step)
+            .ok_or_else(|| format!("missing environ step {step}"))?
+            .1;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_env(tmp: &std::path::Path) -> Result<(), String> {
+    let c = write_new_file(
+        tmp,
+        "probe.c",
+        br#"#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 6;
+    void *so = dlopen(argv[1], RTLD_NOW);
+    if (!so) { fprintf(stderr, "%s\n", dlerror()); return 7; }
+    int (*probe)(void) = (int (*)(void))dlsym(so, "probe_env");
+    int result = probe ? probe() : 8;
+    return dlclose(so) == 0 ? result : 9;
+}
+"#,
+        false,
+    )?;
+    let exe = tmp.join("probe");
+    let build = Command::new("cc")
+        .arg(c)
+        .arg("-ldl")
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !build.status.success() {
+        return Err(String::from_utf8_lossy(&build.stderr).into_owned());
+    }
+    let value = format!("A{}B{}C", "x".repeat(4095), "y".repeat(4903));
+    let status = Command::new(exe)
+        .arg(tmp.join("env.so"))
+        .env("BILLET_PADDING", "p".repeat(20000))
+        .env("BILLET_LARGE", value)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("os.env probe failed: {status}"));
+    }
+    Ok(())
+}
+
+const ENV_SRC: &str = r#"inc sys.os
+export proc probe_env() -> i32 {
+ var buf: byte[9001] = zero
+ val n: u64 = os.env("BILLET_LARGE",buf) catch e { ret 1 }
+ if n != 9001 {ret 2}
+ if buf[0] != 'A' {ret 3}
+ if buf[4096] != 'B' {ret 4}
+ if buf[9000] != 'C' {ret 5}
+ ret 0
+}
+"#;
+
+fn verify_env_so(tmp: &std::path::Path) -> Result<(), String> {
+    let src = fs::read_to_string("crates/billet_codegen_x64/src/runtime/os.rs")
+        .map_err(|e| e.to_string())?;
+    check_stream(&src)?;
+    let input = write_new_file(tmp, "env.blt", ENV_SRC.as_bytes(), false)?;
+    let dest = tmp.join("env.so");
+    let result = Command::new(ensure_workspace_bin("billet")?)
+        .args([
+            "build",
+            "-I",
+            "lib",
+            "--target",
+            "linux-x64",
+            "--emit",
+            "shared",
+        ])
+        .arg(input)
+        .arg("-o")
+        .arg(&dest)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+    }
+    let bytes = fs::read(&dest).map_err(|e| e.to_string())?;
+    crate::verify_bin::verify_shared_elf(&bytes)?;
+    if !bytes.windows(9).any(|w| w == b"probe_env") {
+        return Err("missing probe_env export".into());
+    }
+    #[cfg(target_os = "linux")]
+    probe_env(tmp)?;
+    Ok(())
+}
+
 pub fn run_linux_so_large_env_stream() -> ExitCode {
-    let os_rs = match fs::read_to_string("crates/billet_codegen_x64/src/runtime/os.rs") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("linux-so-large-env-stream FAIL: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if !os_rs.contains("/proc/self/environ") || !os_rs.contains("4096") {
-        eprintln!(
-            "linux-so-large-env-stream FAIL: streaming /proc/self/environ chunk loop missing"
-        );
+    let result = create_private_temp_dir("billet_env_so").and_then(|tmp| {
+        let result = verify_env_so(&tmp);
+        fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
+        result
+    });
+    if let Err(e) = result {
+        eprintln!("linux-so-large-env-stream FAIL: {e}");
         return ExitCode::FAILURE;
     }
-    if os_rs.contains("sub_rsp_imm32(16384)") {
-        eprintln!(
-            "linux-so-large-env-stream FAIL: legacy 16384-byte fixed stack buffer still present"
-        );
-        return ExitCode::FAILURE;
-    }
-    println!("linux-so-large-env-stream PASS: streaming /proc/self/environ verified");
+    println!("linux-so-large-env-stream PASS: streaming reader and shared ELF verified");
     ExitCode::SUCCESS
+}
+
+#[test]
+fn v024_bug3_stream_gate_detects_fixed_buffer() {
+    let src = include_str!("../../crates/billet_codegen_x64/src/runtime/os.rs");
+    assert!(check_stream(src).is_ok());
+    assert!(check_stream(&src.replace("4152", "16384")).is_err());
+    assert!(check_stream(&src.replace("4096", "8192")).is_err());
 }
 
 /// Algorithm #84 (`cli-epipe-enospc-sweep`)
@@ -263,34 +373,91 @@ pub fn run_stdlib_math_str_edges() -> ExitCode {
 }
 
 /// Algorithm #86 (`syscall-eintr-audit`)
-pub fn run_syscall_eintr_audit() -> ExitCode {
-    let mut failures = Vec::new();
-    for p in [
-        "crates/billet_codegen_x64/src/runtime/io.rs",
-        "crates/billet_codegen_x64/src/runtime/fs.rs",
-        "crates/billet_codegen_x64/src/runtime/os.rs",
-    ] {
-        let text = match fs::read_to_string(p) {
-            Ok(s) => s,
-            Err(e) => {
-                failures.push(format!("read {p}: {e}"));
-                continue;
-            }
+fn audit_syscalls(src: &str) -> Result<usize, String> {
+    let mut checked = 0;
+    let code: String = src
+        .lines()
+        .map(|l| crate::audit::strip_comments_and_strings(l).0)
+        .collect();
+    let compact: String = code.split_whitespace().collect();
+    for (at, call) in compact.match_indices("enc.syscall()") {
+        let (before, after) = compact.split_at(at);
+        let prev = before
+            .trim_end_matches('}')
+            .trim_end_matches(';')
+            .rsplit([';', '{', '}'])
+            .next()
+            .ok_or("missing syscall number")?;
+        let id = if prev == "enc.xor_r32_r32(Reg::Rax,Reg::Rax)" {
+            "0"
+        } else {
+            prev.strip_prefix("enc.mov_r32_imm32(Reg::Rax,")
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or_else(|| format!("unknown syscall setup {prev}"))?
         };
-        if text.contains("enc.syscall()") && !text.contains("-4") && !text.contains("EINTR") {
-            failures.push(format!(
-                "{p}: contains enc.syscall() without -4/EINTR retry handling"
-            ));
+        let tail = after.strip_prefix(call).ok_or("syscall parse")?;
+        match id {
+            "0" | "1" | "257" | "u32::from(is_write)" => {
+                let retry = tail
+                    .strip_prefix(";enc.cmp_r64_imm32(Reg::Rax,-4);let")
+                    .ok_or_else(|| format!("missing EINTR compare for {id}"))?;
+                let (branch, rest) = retry
+                    .split_once("=enc.jcc_rel32(CondCode::E);enc.patch_rel32_local(")
+                    .ok_or("missing EINTR jump")?;
+                let (patch, suffix) = rest.split_once(')').ok_or("missing EINTR patch")?;
+                if !suffix.starts_with("?;") && !suffix.starts_with('}') {
+                    return Err("retry patch errors must propagate".into());
+                }
+                let (jump, label) = patch.split_once(',').ok_or("missing retry label")?;
+                let body = before.rsplit("fn").next().ok_or("missing function")?;
+                if branch.contains(';')
+                    || branch != jump
+                    || !body.contains(&format!("let{label}=enc.pos();"))
+                {
+                    return Err(format!("invalid retry branch for {id}"));
+                }
+                checked += 1;
+            }
+            "3" | "60" | "79" | "269" | "263" | "258" => {}
+            _ => return Err(format!("unclassified syscall {id}")),
         }
     }
-    if !failures.is_empty() {
-        for f in &failures {
-            eprintln!("syscall-eintr-audit FAIL: {f}");
+    Ok(checked)
+}
+fn check_runtime() -> Result<(), String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crates/billet_codegen_x64/src/runtime");
+    let mut files = vec![root.with_extension("rs")];
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let p = entry.map_err(|e| e.to_string())?.path();
+        if p.extension().is_some_and(|ext| ext == "rs") {
+            files.push(p);
         }
+    }
+    let mut count = 0;
+    for p in files {
+        let src = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        count += audit_syscalls(&src).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    if count < 7 {
+        return Err(format!("only {count} retry sites found"));
+    }
+    Ok(())
+}
+pub fn run_syscall_eintr_audit() -> ExitCode {
+    if let Err(e) = check_runtime() {
+        eprintln!("syscall-eintr-audit FAIL: {e}");
         return ExitCode::FAILURE;
     }
-    println!("syscall-eintr-audit PASS: runtime io/fs/os EINTR (-4) retry handling verified");
+    println!("syscall-eintr-audit PASS: read, write and openat retry branches verified");
     ExitCode::SUCCESS
+}
+#[test]
+fn v024_bug4_syscall_audit_requires_local_retry() {
+    let src = include_str!("../../crates/billet_codegen_x64/src/runtime/io.rs");
+    assert_eq!(audit_syscalls(src), Ok(2));
+    assert_eq!(check_runtime(), Ok(()));
+    assert!(audit_syscalls(&src.replacen("Reg::Rax, -4)", "Reg::Rax, -5)", 1)).is_err());
 }
 
 /// Algorithm #87 (`fs-err-path-matrix`)

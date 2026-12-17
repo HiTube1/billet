@@ -148,153 +148,169 @@ pub fn run_anvil_fuzz() -> ExitCode {
     // 2. Test app project + DEFLATE zip add + bad --sha256 rollback + seal tamper detection
     checks += 1;
     let app_dir = tmp.join("app_sec");
-    if let Ok((true, _, _)) = run_cmd(&anvil, &tmp, &["new", "app_sec", "--kind", "app"]) {
-        // Create a valid DEFLATE zip containing a bltL library
-        let zip_path = tmp.join("deflate_dep.zip");
-        let zip_bytes = build_deflate_zip(
-            "include/deflate_dep.bltl",
-            b"lib deflate_dep\nexport const VAL: i64 = 77\n",
-        );
-        let _ = fs::write(&zip_path, &zip_bytes);
-        let good_sha = sha256_hex(&zip_bytes);
-
-        // Add with valid SHA-256 (DEFLATE method 8)
-        checks += 1;
-        match run_cmd(
-            &anvil,
-            &app_dir,
-            &[
-                "add",
-                &zip_path.to_string_lossy(),
-                "--name",
-                "deflate_dep",
-                "--sha256",
-                &good_sha,
-            ],
-        ) {
-            Ok((true, _, _)) => {}
-            Ok((false, out, err)) => {
-                failures.push(format!("anvil add DEFLATE zip failed: {out}\n{err}"));
+    match run_cmd(&anvil, &tmp, &["new", "app_sec", "--kind", "app"]) {
+        Ok((true, _, _)) => {
+            // Create a valid DEFLATE zip containing a bltL library
+            let zip_path = tmp.join("deflate_dep.zip");
+            let zip_bytes = build_deflate_zip(
+                "include/deflate_dep.bltl",
+                b"lib deflate_dep\nexport const VAL: i64 = 77\n",
+            );
+            if let Err(e) = fs::write(&zip_path, &zip_bytes) {
+                failures.push(format!("write Anvil test fixture: {e}"));
             }
-            Err(e) => failures.push(e),
-        }
+            let good_sha = sha256_hex(&zip_bytes);
 
-        // Now re-add with WRONG --sha256 and assert existing libs/deflate_dep survives intact!
-        checks += 1;
-        let bad_sha = "0".repeat(64);
-        match run_cmd(
-            &anvil,
-            &app_dir,
-            &[
-                "add",
-                &zip_path.to_string_lossy(),
-                "--name",
-                "deflate_dep",
-                "--sha256",
-                &bad_sha,
-            ],
-        ) {
-            Ok((false, _, _)) => {
-                let intact = app_dir
-                    .join("libs")
-                    .join("deflate_dep")
-                    .join("include")
-                    .join("deflate_dep.bltl")
-                    .is_file();
-                if !intact {
-                    failures.push(
-                        "atomic rollback failed: existing dep deleted on bad --sha256".into(),
-                    );
-                }
-            }
-            Ok((true, _, _)) => {
-                failures.push("anvil add accepted mismatched --sha256!".into());
-            }
-            Err(e) => failures.push(e),
-        }
-
-        // Tamper with sealed file and assert `anvil build` rejects it!
-        checks += 1;
-        let dep_file = app_dir
-            .join("libs")
-            .join("deflate_dep")
-            .join("include")
-            .join("deflate_dep.bltl");
-        let _ = fs::write(&dep_file, b"lib deflate_dep\nexport const VAL: i64 = 999\n");
-        match run_cmd(&anvil, &app_dir, &["build"]) {
-            Ok((false, _, _)) => {}
-            Ok((true, _, _)) => {
-                failures
-                    .push("anvil build succeeded despite tampered anvil.seal dependency!".into());
-            }
-            Err(e) => failures.push(e),
-        }
-
-        // Restore pinned dependency file, reseal, and verify `anvil verify` + `anvil test` succeed
-        let _ = fs::write(&dep_file, b"lib deflate_dep\nexport const VAL: i64 = 77\n");
-        checks += 1;
-        if let Ok((true, _, _)) = run_cmd(&anvil, &app_dir, &["seal"]) {
-            match run_cmd(&anvil, &app_dir, &["test"]) {
-                Ok((true, out, _)) if out.contains("[anvil] PASS") => {}
-                Ok((_, out, err)) => {
-                    failures.push(format!(
-                        "anvil test did not print [anvil] PASS: {out}\n{err}"
-                    ));
+            // Add with valid SHA-256 (DEFLATE method 8)
+            checks += 1;
+            match run_cmd(
+                &anvil,
+                &app_dir,
+                &[
+                    "add",
+                    &zip_path.to_string_lossy(),
+                    "--name",
+                    "deflate_dep",
+                    "--sha256",
+                    &good_sha,
+                ],
+            ) {
+                Ok((true, _, _)) => {}
+                Ok((false, out, err)) => {
+                    failures.push(format!("anvil add DEFLATE zip failed: {out}\n{err}"));
                 }
                 Err(e) => failures.push(e),
             }
-        } else {
-            failures.push("anvil seal failed".into());
-        }
 
-        // 3. Cross-target `anvil run` rejection (#27)
-        checks += 1;
-        let foreign_target = if cfg!(windows) { "linux-x64" } else { "win64" };
-        let spec_path = app_dir.join("anvil.spec");
-        if let Ok(spec_text) = fs::read_to_string(&spec_path) {
-            let patched = if spec_text.contains("target =") {
-                spec_text.replace(
-                    "target = \"host\"",
-                    &format!("target = \"{foreign_target}\""),
-                )
-            } else if spec_text.contains("build {") {
-                spec_text.replace(
-                    "build {",
-                    &format!("build {{\n    target = \"{foreign_target}\""),
-                )
-            } else {
-                format!("{spec_text}\nbuild {{\n    target = \"{foreign_target}\"\n}}\n")
-            };
-            let _ = fs::write(&spec_path, patched);
-            match run_cmd(&anvil, &app_dir, &["run"]) {
+            // Now re-add with WRONG --sha256 and assert existing libs/deflate_dep survives intact!
+            checks += 1;
+            let bad_sha = "0".repeat(64);
+            match run_cmd(
+                &anvil,
+                &app_dir,
+                &[
+                    "add",
+                    &zip_path.to_string_lossy(),
+                    "--name",
+                    "deflate_dep",
+                    "--sha256",
+                    &bad_sha,
+                ],
+            ) {
+                Ok((false, _, _)) => {
+                    let intact = app_dir
+                        .join("libs")
+                        .join("deflate_dep")
+                        .join("include")
+                        .join("deflate_dep.bltl")
+                        .is_file();
+                    if !intact {
+                        failures.push(
+                            "atomic rollback failed: existing dep deleted on bad --sha256".into(),
+                        );
+                    }
+                }
+                Ok((true, _, _)) => {
+                    failures.push("anvil add accepted mismatched --sha256!".into());
+                }
+                Err(e) => failures.push(e),
+            }
+
+            // Tamper with sealed file and assert `anvil build` rejects it!
+            checks += 1;
+            let dep_file = app_dir
+                .join("libs")
+                .join("deflate_dep")
+                .join("include")
+                .join("deflate_dep.bltl");
+            if let Err(e) = fs::write(&dep_file, b"lib deflate_dep\nexport const VAL: i64 = 999\n")
+            {
+                failures.push(format!("write Anvil test fixture: {e}"));
+            }
+            match run_cmd(&anvil, &app_dir, &["build"]) {
                 Ok((false, _, _)) => {}
                 Ok((true, _, _)) => {
-                    failures.push("anvil run did not reject foreign target!".into());
+                    failures.push(
+                        "anvil build succeeded despite tampered anvil.seal dependency!".into(),
+                    );
+                }
+                Err(e) => failures.push(e),
+            }
+
+            // Restore pinned dependency file, reseal, and verify `anvil verify` + `anvil test` succeed
+            if let Err(e) = fs::write(&dep_file, b"lib deflate_dep\nexport const VAL: i64 = 77\n") {
+                failures.push(format!("write Anvil test fixture: {e}"));
+            }
+            checks += 1;
+            match run_cmd(&anvil, &app_dir, &["seal"]) {
+                Ok((true, _, _)) => match run_cmd(&anvil, &app_dir, &["test"]) {
+                    Ok((true, out, _)) if out.contains("[anvil] PASS") => {}
+                    Ok((_, out, err)) => {
+                        failures.push(format!(
+                            "anvil test did not print [anvil] PASS: {out}\n{err}"
+                        ));
+                    }
+                    Err(e) => failures.push(e),
+                },
+                Ok((false, out, err)) => failures.push(format!("anvil seal failed: {out} {err}")),
+                Err(e) => failures.push(e),
+            }
+
+            // 3. Cross-target `anvil run` rejection (#27)
+            checks += 1;
+            let foreign_target = if cfg!(windows) { "linux-x64" } else { "win64" };
+            let spec_path = app_dir.join("anvil.spec");
+            match fs::read_to_string(&spec_path) {
+                Err(e) => failures.push(format!("read anvil.spec: {e}")),
+                Ok(spec_text) => {
+                    let patched = if spec_text.contains("target =") {
+                        spec_text.replace(
+                            "target = \"host\"",
+                            &format!("target = \"{foreign_target}\""),
+                        )
+                    } else if spec_text.contains("build {") {
+                        spec_text.replace(
+                            "build {",
+                            &format!("build {{\n    target = \"{foreign_target}\""),
+                        )
+                    } else {
+                        format!("{spec_text}\nbuild {{\n    target = \"{foreign_target}\"\n}}\n")
+                    };
+                    if let Err(e) = fs::write(&spec_path, patched) {
+                        failures.push(format!("write Anvil test fixture: {e}"));
+                    }
+                    match run_cmd(&anvil, &app_dir, &["run"]) {
+                        Ok((false, _, _)) => {}
+                        Ok((true, _, _)) => {
+                            failures.push("anvil run did not reject foreign target!".into());
+                        }
+                        Err(e) => failures.push(e),
+                    }
+                }
+            }
+            // 4. Reject path traversal in archive entry (../escape.bltl)
+            checks += 1;
+            let evil_zip = tmp.join("evil_traversal.zip");
+            if let Err(e) = fs::write(
+                &evil_zip,
+                build_deflate_zip("../escape.bltl", b"lib evil\n"),
+            ) {
+                failures.push(format!("write Anvil test fixture: {e}"));
+            }
+            match run_cmd(
+                &anvil,
+                &app_dir,
+                &["add", &evil_zip.to_string_lossy(), "--name", "evil"],
+            ) {
+                Ok((false, _, _)) => {}
+                Ok((true, _, _)) => {
+                    failures.push("anvil add accepted ../ path traversal ZIP entry!".into());
                 }
                 Err(e) => failures.push(e),
             }
         }
-
-        // 4. Reject path traversal in archive entry (../escape.bltl)
-        checks += 1;
-        let evil_zip = tmp.join("evil_traversal.zip");
-        let _ = fs::write(
-            &evil_zip,
-            build_deflate_zip("../escape.bltl", b"lib evil\n"),
-        );
-        match run_cmd(
-            &anvil,
-            &app_dir,
-            &["add", &evil_zip.to_string_lossy(), "--name", "evil"],
-        ) {
-            Ok((false, _, _)) => {}
-            Ok((true, _, _)) => {
-                failures.push("anvil add accepted ../ path traversal ZIP entry!".into());
-            }
-            Err(e) => failures.push(e),
-        }
-    } else {
-        failures.push("anvil new app_sec failed".into());
+        Ok((false, out, err)) => failures.push(format!("anvil new app_sec failed: {out} {err}")),
+        Err(e) => failures.push(e),
     }
 
     let _ = fs::remove_dir_all(&tmp);

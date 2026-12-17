@@ -48,16 +48,19 @@ impl<'a> Parser<'a> {
             if POSTFIX_BP >= min_bp {
                 match self.cur_kind() {
                     TokenKind::LParen => {
+                        self.wrap_subtree()?;
                         lhs = self.parse_call(lhs)?;
                         continue;
                     }
                     TokenKind::LBracket => {
+                        self.wrap_subtree()?;
                         lhs = self.parse_index(lhs)?;
                         continue;
                     }
                     TokenKind::Dot => {
                         self.bump();
                         self.skip_newlines();
+                        self.wrap_subtree()?;
                         let (field, fspan) =
                             if matches!(self.cur_kind(), TokenKind::Zero | TokenKind::Cmp) {
                                 let tok = self.bump();
@@ -81,6 +84,7 @@ impl<'a> Parser<'a> {
                     }
                     TokenKind::Catch => {
                         self.bump();
+                        self.wrap_subtree()?;
                         let (err_binding, _) =
                             self.expect_ident("expected error binding identifier after `catch`")?;
                         self.skip_newlines();
@@ -110,6 +114,7 @@ impl<'a> Parser<'a> {
             }
             self.bump();
             self.skip_newlines();
+            self.wrap_subtree()?;
             let rhs = self.parse_expr(r_bp, allow_struct_lit)?;
             let lspan = self.ast.expr_span(lhs).unwrap_or(self.cur_span());
             let rspan = self.ast.expr_span(rhs).unwrap_or(lspan);

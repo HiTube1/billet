@@ -192,18 +192,21 @@ proc main() -> i32 {{
     // On Unix, also verify `billet --version > /dev/full` fails with non-zero exit code (Bug #21).
     #[cfg(unix)]
     if Path::new("/dev/full").exists() {
-        if let Ok(full_file) = fs::OpenOptions::new().write(true).open("/dev/full") {
-            let out = Command::new(&billet)
-                .arg("--version")
-                .stdout(full_file)
-                .output();
-            match out {
-                Ok(o) if !o.status.success() => {}
-                Ok(o) => failures.push(format!(
-                    "billet --version > /dev/full unexpectedly exited 0 (code={:?})",
-                    o.status.code()
-                )),
-                Err(e) => failures.push(format!("failed to test /dev/full: {e}")),
+        match fs::OpenOptions::new().write(true).open("/dev/full") {
+            Err(e) => failures.push(format!("open /dev/full: {e}")),
+            Ok(full_file) => {
+                let out = Command::new(&billet)
+                    .arg("--version")
+                    .stdout(full_file)
+                    .output();
+                match out {
+                    Ok(o) if !o.status.success() => {}
+                    Ok(o) => failures.push(format!(
+                        "billet --version > /dev/full unexpectedly exited 0 (code={:?})",
+                        o.status.code()
+                    )),
+                    Err(e) => failures.push(format!("failed to test /dev/full: {e}")),
+                }
             }
         }
     }

@@ -2,7 +2,41 @@
 
 All notable changes to Billet will be documented in this file.
 
-## [0.2.3] - 2026-12-15 (Verified Stable Release)
+## [0.2.4] - 2026-12-17 (Nearly Stable)
+
+### Additional safety checks
+- Track local references written through mutable output arguments, including aliases and implicit array-to-slice conversions.
+- Apply the parser nesting limit to operator chains, postfix types and else-if chains.
+- Validate IR identifiers, slot alignment, cast widths, entry-block parameters and results of void calls.
+- Charge control transfers against the interpreter step budget. Bound guest stack and output, reclaim expired frames, and preserve pointer tags across dynamic copies. See [interpreter limits](docs/SECURITY_MODEL.md#limits-and-trust-boundaries).
+
+### Compiler and modules
+- Accept the full u64 literal range for explicit f32 and f64 casts (#1).
+- Skip a leading UTF-8 BOM in sources and interfaces while preserving byte offsets and visible columns (#8).
+- Reject chained error unions (#12), refresh E0215 for optional types (#13) and diagnose overflowing f32 literals in values and constants (#15).
+- Compare constant initializers across interfaces and implementations (#6) and diagnose undeclared exported constants, data and flags (#7).
+- Validate both path separators, device names and trailing dots or spaces on every host (#20).
+
+### Runtime and interpreter
+- Return IoError on Win64 environment and working directory allocation failures (#2).
+- Check memory lengths and clear validated regions in place in the interpreter (#17).
+- Retry interrupted Linux openat calls in filesystem and procfs helpers (#18).
+
+### Anvil
+- Reject duplicate manifest sections, options and dependency fields (#9). Accept UTF-8 BOMs in manifests and seals (#10).
+- Require one leading seal header and unique fields per dependency (#11).
+- Include directories in the tar entry limit (#14), reject links in managed dependency and output paths (#16) and accept hidden POSIX paths (#19).
+
+### Verification and packaging
+- Reject incomplete SDK archives, unexpected links, unreadable source trees and missing release assets. Require both Billet and Anvil in the SDK bin directory.
+- Build a Linux shared library for the large environment gate and run a multi-chunk probe on Linux (#3).
+- Audit individual syscall retries and exercise Bash prefix and checksum validation. Reject duplicate checksum matches (#4).
+- Check all xtask sources for silent skips and empty gates. Report failed test setup, corpus reads, compilation and linking (#5).
+
+> [!CAUTION]
+> Versions below are unstable except for the legacy `v0.1.5.848`. The notes describe each release at the time it shipped.
+
+## [0.2.3] - 2026-12-15 (Unstable)
 
 ### Audited Cleanroom Release — 20 Confirmed Bug Fixes (`#1–#20`) & 50 New `xtask` Verification Algorithms (`#52–#101`)
 - **Security & Supply Chain (`#1, #2, #3`):**
@@ -23,7 +57,7 @@ All notable changes to Billet will be documented in this file.
   - Anchored `SHA256SUMS.txt` lookup in `install.sh` with exact `awk -v f="${ARCHIVE_NAME}"`, synced `docs/ANVIL.md` and `docs/bltL.md`, and eliminated all stub/dead/fail-open checks across `xtask`.
   - Implemented 50 new specialized verification algorithms (`#52–#101`) across `verify_compiler_ext.rs`, `verify_bltl_ext.rs`, `verify_codegen_ext.rs`, `verify_runtime_ext.rs`, `verify_anvil_ext.rs`, and `verify_pkg_ext.rs`, bringing `cargo xtask verify-all` to `101/101`.
 
-## [0.2.2] - 2026-12-15 (Verified Stable Release)
+## [0.2.2] - 2026-12-15 (Unstable)
 
 ### Audited Cleanroom Release — 32 Confirmed Fixes (`#1–#32`), 7 Architectural Refactorings, 10 Proactive Defenses & 20 New `xtask` Verification Algorithms (`#32–#51`)
 - **Release Hygiene & Packaging (`#5, #6, #7, #23, #24, #29, #30, #31, #32`):**
@@ -46,9 +80,9 @@ All notable changes to Billet will be documented in this file.
   - Verified PNG chunk CRC-32 and zlib Adler-32 in `png_codec.rs`; added `bltl/src/safe_path.rs` to `xtask audit`; switched all `xtask` temp dirs to `create_private_temp_dir`; preserved `target/coverage/billet.profdata` in `cov.rs`.
   - Added 20 new `xtask` verification algorithms (`diff-ints`, `sema-matrix`, `bltl-scope`, `link-audit`, `rt-boundary`, `anvil-archive-fuzz`, `anvil-seal-mutate`, `anvil-e2e-names`, `verify-arch-matrix`, `sync-version`, `verify-installers`, `self-check`, `opt-trap-preserve`, `win64-stack-probe`, `bltl-graph-stress`, `manifest-roundtrip`, `repro-determinism`, `examples-gate`, `pkg-fhs-lint`, `release-truth-gate`) unified under `cargo xtask verify-all` (24 gates).
 
-## [0.2.1] - 2026-12-15 (Unstable / Pre-release — Superseded by v0.2.2)
+## [0.2.1] - 2026-12-15 (Unstable)
 
-### Audited Stable Release — 33 Confirmed Fixes (`#1–#33`) & 31 Automated Verification Algorithms
+### Historical changes — 33 Confirmed Fixes (`#1–#33`) & 31 Automated Verification Algorithms
 - **Single-Source Versioning (`VERSION` + `xtask version-check`):** Unified version `0.2.1` across `Cargo.toml`, `build.rs`, `billet`/`anvil`, `billet.wxs`, `billet.spec`, `README.md`, `CHANGELOG.md`, `docs/GETTING_STARTED.md`, and `examples/file_io`.
 - **Block A — Installers, Packaging & Icons (`#1, #3, #4, #5, #8, #9, #11, #12`):**
   - Hardened `packaging/linux/install.sh` with prefix destruction guards, `printf '%q'` quoting, `.billet-install` marker + file-by-file uninstall, and symlink/mode-preserving shell RC updates.
